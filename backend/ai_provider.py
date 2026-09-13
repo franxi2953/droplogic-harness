@@ -2068,6 +2068,7 @@ def model_response_metrics(
         **provider_retry_metrics(data, elapsed_seconds),
         "context_compaction_strategy": payload_context_compaction_strategy(payload),
     }
+    metrics.update(next_guides_metadata(data))
     if payload is not None:
         request_chars = encoded_json_length(payload)
         metrics.update(
@@ -2125,6 +2126,7 @@ def chat_model_response_metrics(
         **provider_retry_metrics(data, elapsed_seconds),
         "context_compaction_strategy": payload_context_compaction_strategy(payload),
     }
+    metrics.update(next_guides_metadata(data))
     if payload is not None:
         request_chars = encoded_json_length(payload)
         metrics.update(
@@ -2174,6 +2176,7 @@ def anthropic_model_response_metrics(
         **provider_retry_metrics(data, elapsed_seconds),
         "context_compaction_strategy": payload_context_compaction_strategy(payload),
     }
+    metrics.update(next_guides_metadata(data))
     if payload is not None:
         request_chars = encoded_json_length(payload)
         metrics.update(
@@ -2822,6 +2825,76 @@ def extract_reasoning_summary(data: dict[str, Any]) -> list[str]:
                     if text:
                         summaries.append(str(text))
     return summaries
+
+
+NEXT_GUIDES_METADATA_PATTERN = re.compile(r"(?im)^\s*NEXT_GUIDES\s*:\s*(\[[^\r\n]*\])\s*$")
+
+
+def next_guides_metadata(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize guide declarations exposed by DGX, Responses, Chat, or Claude."""
+    direct_candidates: list[tuple[Any, str]] = []
+    containers: list[tuple[dict[str, Any], str]] = [(data, "provider_metadata")]
+    if isinstance(data.get("dgx_routing"), dict):
+        containers.append((data["dgx_routing"], "dgx_routing"))
+        if isinstance(data["dgx_routing"].get("handoff"), dict):
+            containers.append((data["dgx_routing"]["handoff"], "dgx_handoff"))
+    message = None
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+    if isinstance(message, dict):
+        containers.append((message, "native_response"))
+    for output in data.get("output", []) or []:
+        if isinstance(output, dict):
+            containers.append((output, "native_response"))
+            for content in output.get("content", []) or []:
+                if isinstance(content, dict):
+                    containers.append((content, "native_response"))
+    for container, source in containers:
+        for key in ("next_guides", "guide_paths"):
+            if key in container:
+                direct_candidates.append((container.get(key), source))
+    for value, source in direct_candidates:
+        if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
+            paths: list[str] = []
+            for item in value:
+                path = item.strip().replace("\\", "/")
+                if path not in paths:
+                    paths.append(path)
+            return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
+        if value is not None:
+            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
+    text_candidates: list[tuple[str, str]] = []
+    for container, source in containers:
+        for key in ("content", "text", "reasoning_content", "reasoning", "thinking"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip():
+                text_candidates.append((value, source))
+            elif isinstance(value, list):
+                for item in value:
+                    if not isinstance(item, dict):
+                        continue
+                    for nested_key in ("text", "thinking", "reasoning_content", "reasoning"):
+                        nested = item.get(nested_key)
+                        if isinstance(nested, str) and nested.strip():
+                            text_candidates.append((nested, source))
+    for value, source in text_candidates:
+        matches = NEXT_GUIDES_METADATA_PATTERN.findall(value)
+        if not matches:
+            continue
+        try:
+            parsed = json.loads(matches[-1])
+        except json.JSONDecodeError:
+            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
+        if not isinstance(parsed, list) or not all(isinstance(item, str) and item.strip() for item in parsed):
+            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
+        paths = []
+        for item in parsed:
+            guide_path = item.strip().replace("\\", "/")
+            if guide_path not in paths:
+                paths.append(guide_path)
+        return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
+    return {"next_guides": [], "next_guides_status": "missing", "next_guides_source": None}
 
 
 def reasoning_summary_metrics(data: dict[str, Any]) -> dict[str, Any]:

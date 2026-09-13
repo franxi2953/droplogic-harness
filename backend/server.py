@@ -3797,6 +3797,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                         "alert": self.guide_declaration_alert(missing_declaration, allowed_paths),
                     }
                 )
+                metadata_status = str(metrics.get("next_guides_status") or "missing")
+                metadata_paths = metrics.get("next_guides")
+                if metadata_status == "declared" and isinstance(metadata_paths, list):
+                    await self.apply_agent_guide_declaration(
+                        guide_context_state,
+                        guide_declaration_state,
+                        f"{NEXT_GUIDES_MARKER}: {json.dumps(metadata_paths, ensure_ascii=True)}",
+                        round_index=round_index,
+                        source=str(metrics.get("next_guides_source") or "provider_metadata"),
+                    )
+                elif metadata_status == "invalid":
+                    guide_declaration_state.update(
+                        {
+                            "status": "invalid",
+                            "source": str(metrics.get("next_guides_source") or "provider_metadata"),
+                            "alert": (
+                                f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
+                                "IN THIS RESPONSE, EMIT EXACTLY ONE CORRECTED STANDALONE NEXT_GUIDES JSON ARRAY LINE."
+                            ),
+                        }
+                    )
                 metrics["ai_profile"] = self.ai.status().get("profile")
                 metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
                 metrics["guide_context_revision"] = guide_context_state["revision"]
