@@ -6588,10 +6588,11 @@ function timelineSceneIsRunRelevant(scene) {
 }
 
 function timelineHasPlanOrExecutionEventsThisRun() {
-  return timelineActiveRunEvents().some((event) => {
+  return timelineHistoricalRunEvents().some((event) => {
     const tool = String(event?.tool || "").toLowerCase();
     const type = String(event?.type || "").toLowerCase();
     return timelineToolIsPlanOrExecution(tool)
+      || timelineToolIsProtocolLifecycle(tool)
       || type.startsWith("matrix_selection_plan")
       || type.startsWith("matrix_waypoint_plan")
       || type === "matrix_plan_tail_trimmed";
@@ -6646,6 +6647,10 @@ function timelineActiveRunEvents() {
   const events = state.events || [];
   const resetIndex = timelineLastPlanResetEventIndex(events);
   return resetIndex >= 0 ? events.slice(resetIndex + 1) : events;
+}
+
+function timelineHistoricalRunEvents() {
+  return state.events || [];
 }
 
 function timelineLastPlanResetEventIndex(events = state.events || []) {
@@ -7862,6 +7867,7 @@ function timelineEventIsSemantic(event) {
   const tool = String(event?.tool || "").toLowerCase();
   if (!event) return false;
   if (timelineToolIsPlanOrExecution(tool)) return true;
+  if (timelineToolIsProtocolLifecycle(tool)) return true;
   if (tool === "move_stage" || tool.includes("capture") || tool.includes("photo") || tool.includes("image")) return true;
   if (/photo|capture|snapshot|stage_position|calibration_move|preset_applied|timeline_|goal_|matrix_/.test(type)) return true;
   if (targetTemperatureFromEvent(event) !== null) return true;
@@ -8277,9 +8283,14 @@ function timelinePlanEvents(scene, timeline, count) {
     .filter(Boolean);
   const seen = new Set(events.map((event) => `plan:${event?.id || event?.event_id || event?.label || ""}:${event?.frame_span?.join("-") || ""}`));
   const hasPlanPrimitiveEvents = events.length > 0;
-  for (const runEvent of timelineActiveRunEvents()) {
+  const activePlanEvents = new Set(timelineActiveRunEvents());
+  for (const runEvent of timelineHistoricalRunEvents()) {
     const marker = timelineToolMarkerFromRunEvent(runEvent, count, {
-      includeToolMarkers: !hasPlanPrimitiveEvents,
+      includeToolMarkers: (
+        !hasPlanPrimitiveEvents
+        || !activePlanEvents.has(runEvent)
+        || timelineToolIsProtocolLifecycle(String(runEvent?.tool || "").toLowerCase())
+      ),
     });
     if (!marker) continue;
     const key = `run:${marker.id}:${marker.frame_span?.join("-") || ""}:${marker.start_time || ""}`;
@@ -8310,19 +8321,26 @@ function timelinePlanActionMarker(event, executedFrame) {
 }
 
 function timelineToolMarkerFromRunEvent(event, count, options = {}) {
-  if (options.includeToolMarkers === false) return null;
   if (event?.type !== "mcp_tool_result" && event?.type !== "dashboard_tool_result") return null;
   const tool = String(event?.tool || "").toLowerCase();
-  if (!timelineToolIsPlanOrExecution(tool)) return null;
+  const lifecycle = timelineToolIsProtocolLifecycle(tool);
+  if (options.includeToolMarkers === false && !lifecycle) return null;
+  if (!timelineToolIsPlanOrExecution(tool) && !lifecycle) return null;
   const frame = timelineToolEventFrame(event);
-  if (!Number.isFinite(frame) || !Number.isFinite(count) || count <= 0) return null;
-  const bounded = Math.trunc(clamp(frame, 0, count - 1));
-  const span = timelineToolEventFrameSpan(event, bounded, count);
+  const bounded = Number.isFinite(frame) && Number.isFinite(count) && count > 0
+    ? Math.trunc(clamp(frame, 0, count - 1))
+    : 0;
+  const span = timelineToolEventFrameSpan(event, bounded, Math.max(1, Number(count) || 0));
   const toolTime = timelineToolEventTimeSpan(event, tool);
+  const resetBoundary = lifecycle && timelineToolResetsProtocolEpoch(tool, event);
   return {
     id: `run-${event.t || event.ts || ""}-${tool}`,
-    type: timelineToolIsExecution(tool) ? "execution_tool" : "plan_tool",
-    label: formatTimelineEventType(tool),
+    type: resetBoundary
+      ? "protocol_reset_boundary"
+      : (timelineToolIsExecution(tool) ? "execution_tool" : (lifecycle ? "protocol_state_tool" : "plan_tool")),
+    label: resetBoundary
+      ? `Reset · ${formatTimelineEventType(tool)}`
+      : formatTimelineEventType(tool),
     frame_span: span,
     frame_count: Math.max(1, Math.abs(span[1] - span[0]) + 1),
     start_time: toolTime.start,
@@ -8352,6 +8370,31 @@ function timelineToolIsExecution(tool) {
     "pause_plan",
     "stop_plan",
   ].includes(String(tool || "").toLowerCase());
+}
+
+function timelineToolIsProtocolLifecycle(tool) {
+  return [
+    "load_system",
+    "restart_system",
+    "set_matrix_cells",
+    "clear_droplet_state",
+    "create_droplet",
+    "add_droplets",
+    "delete_droplet",
+    "update_droplet_target",
+    "update_droplet_targets",
+    "update_droplet_position",
+    "correct_droplet_position",
+    "set_execution_view_mode",
+  ].includes(String(tool || "").toLowerCase());
+}
+
+function timelineToolResetsProtocolEpoch(tool, event) {
+  const normalized = String(tool || "").toLowerCase();
+  if (normalized === "clear_droplet_state") return timelineEventClearsCurrentPlan(event);
+  if (normalized !== "load_system" && normalized !== "restart_system") return false;
+  if (event?.arguments?.reset_matrix === true) return true;
+  return eventPayloadRoots(event).some((root) => root?.reset_matrix === true);
 }
 
 function timelineToolEventTimeSpan(event, tool) {
