@@ -29,8 +29,8 @@ It is intentionally separate from the `droplogic` Python package: DropLogic rema
 - **Main Control**: large live streamer with source, overlay, histogram, and display-level controls; matrix visualizer; temperature chart; and BoxMini state panels with per-priority command queues.
 - **Agent Chat**: a Codex/OpenAI-compatible control loop with thinking summaries, tool calls, retries, cancellation, copy buttons, and run history.
 - **Local Audio Input**: browser microphone capture sent to a local speech-to-text model before text is placed into the agent prompt.
-- **Context Analysis**: per-request token charts, context breakdown histograms, compaction events, retry diagnostics, and tool-output size badges.
-- **Run Records**: append-only `events.jsonl` histories, artifacts, visualizer frames, and persistent context checkpoints.
+- **Context Analysis**: per-request token charts, context breakdown histograms, compaction events, retry diagnostics, and tool-output size badges. The **Save full context** control is enabled by default; each model round is stored as a JSON artifact and can be previewed from the chart or opened in full by clicking its point.
+- **Run Records**: append-only `events.jsonl` histories, model-context JSON artifacts, visualizer frames, and persistent context checkpoints.
 - **MCP Proxy Mode**: agents can keep using the DropLogic MCP tool surface while Dashboard observes, records, and displays the same session.
 
 ## Quick Start
@@ -346,6 +346,7 @@ Dashboard tracks the size of every model request and compacts old context aggres
 - pinned guide context is sent from the configured context roots, large JSON pinned files are sent as structured summaries, and other large pinned files are sent as heading indexes with the full file still available through `read_context_file`;
 - before each agent turn, Dashboard can select up to five detailed `agent-guide/*.md` shards from the available BoxMini guide catalog and append them as turn-scoped guide expansions that are not retained for future turns;
 - persistent context checkpoints keep old conversations reloadable without replaying huge logs.
+- when full-context capture is enabled, exact provider payloads are written under `artifacts/model_context/rounds/`; the chart stores only a small preview and file reference so the complete payload does not inflate future model context.
 
 This is especially important for BoxMini runs, where matrix state and visualizer data can otherwise explode a provider request.
 

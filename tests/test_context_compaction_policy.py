@@ -4,7 +4,14 @@ import json
 import unittest
 from pathlib import Path
 
-from backend.context_builder import build_model_context, compact_old_tool_event, latest_tool_results_by_tool, old_tool_event_indices
+from backend.context_builder import (
+    build_authoritative_current_state,
+    build_historical_timeline,
+    build_model_context,
+    compact_old_tool_event,
+    latest_tool_results_by_tool,
+    old_tool_event_indices,
+)
 from backend.config import DROPLOGIC_ROOT
 from backend.pinned_context import (
     build_guide_expansion_context,
@@ -15,6 +22,89 @@ from backend.pinned_context import (
 
 
 class ContextCompactionPolicyTests(unittest.TestCase):
+    def test_current_state_supersedes_run_start_false_after_successful_load(self) -> None:
+        events = [
+            {
+                "type": "timeline_default_off",
+                "t": 1.0,
+                "ts": "2026-09-13T13:54:58+00:00",
+                "reason": "mcp_not_running",
+                "system_loaded": False,
+            },
+            {
+                "type": "mcp_tool_call",
+                "t": 2.0,
+                "ts": "2026-09-13T13:57:23+00:00",
+                "tool": "load_system",
+                "arguments": {"system": "boxmini", "reset_matrix": True},
+            },
+            {
+                "type": "mcp_tool_result",
+                "t": 3.0,
+                "ts": "2026-09-13T13:57:24+00:00",
+                "tool": "load_system",
+                "call_event_id": 2.0,
+                "ok": True,
+                "result": {"ok": True},
+            },
+        ]
+        for index in range(140):
+            events.append(
+                {
+                    "type": "agent_note",
+                    "t": 4.0 + index,
+                    "ts": f"2026-09-13T14:{index // 60:02d}:{index % 60:02d}+00:00",
+                    "message": "long-running protocol step " + ("x" * 300),
+                }
+            )
+
+        compacted = build_model_context(events, target_chars=20_000, recent_event_target=20)
+        current = build_authoritative_current_state(events)
+        historical = build_historical_timeline(events)
+
+        self.assertTrue(compacted.compacted)
+        self.assertIs(current["facts"]["system_loaded"]["value"], True)
+        self.assertEqual(current["facts"]["loaded_system"]["value"], "boxmini")
+        self.assertEqual(current["facts"]["system_loaded"]["source"], "successful_tool:load_system")
+        run_start = next(
+            event for event in historical["events"]
+            if event.get("type") == "timeline_default_off"
+        )
+        self.assertEqual(run_start["_temporal_semantics"], "past_event")
+        self.assertEqual(run_start["_state_relevance"], "superseded_historical_state")
+        self.assertEqual(run_start["_superseded_by"]["tool"], "load_system")
+
+    def test_older_live_snapshot_cannot_override_newer_confirmed_tool_result(self) -> None:
+        events = [
+            {
+                "type": "mcp_tool_call",
+                "t": 1.0,
+                "ts": "2026-09-13T15:36:26+00:00",
+                "tool": "load_system",
+                "arguments": {"system": "boxmini"},
+            },
+            {
+                "type": "mcp_tool_result",
+                "t": 2.0,
+                "ts": "2026-09-13T15:36:27+00:00",
+                "tool": "load_system",
+                "call_event_id": 1.0,
+                "ok": True,
+                "result": {"ok": True},
+            },
+        ]
+        stale_live = {
+            "updated_at": "2026-09-13T15:36:20+00:00",
+            "runtime": {"system_loaded": False},
+            "scene": {"timeline": {"paused": True}},
+        }
+
+        current = build_authoritative_current_state(events, stale_live)
+
+        self.assertIs(current["facts"]["system_loaded"]["value"], True)
+        self.assertEqual(current["facts"]["system_loaded"]["observed_at"], "2026-09-13T15:36:27+00:00")
+        self.assertEqual(current["dashboard_live_snapshot"]["observed_at"], "2026-09-13T15:36:20+00:00")
+
     def test_old_tool_events_keep_only_latest_result_per_tool(self) -> None:
         events = []
         for index in range(10):

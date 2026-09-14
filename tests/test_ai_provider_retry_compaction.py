@@ -28,6 +28,9 @@ from backend.ai_provider import (
     chat_model_response_metrics,
     context_compaction_strategy,
     compact_chat_transcript,
+    current_state_message,
+    historical_context_message,
+    request_context_message,
     decode_response_event_stream,
     enforce_chat_payload_budget,
     extract_chat_reasoning,
@@ -226,6 +229,118 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertIn("context safety", messages[2]["content"])
         self.assertEqual(messages[-1]["tool_call_id"], "call_19")
 
+    def test_chat_compaction_protects_replaceable_current_state_not_frozen_history(self) -> None:
+        current = {
+            "section": "CURRENT_STATE",
+            "facts": {"system_loaded": {"value": True, "observed_at": "2026-09-13T13:57:24+00:00"}},
+        }
+        history = {
+            "section": "HISTORICAL_TIMELINE",
+            "events_are_past": True,
+            "events": [
+                {
+                    "type": "timeline_default_off",
+                    "system_loaded": False,
+                    "ts": "2026-09-13T13:54:58+00:00",
+                    "_temporal_semantics": "past_event",
+                    "padding": "x" * 30_000,
+                }
+            ],
+        }
+        messages = [
+            {"role": "system", "content": "instructions"},
+            current_state_message(current),
+            historical_context_message(history),
+            request_context_message("continue the protocol"),
+        ]
+        for index in range(20):
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": "reasoning " + ("y" * 2_000),
+                        "tool_calls": [
+                            {
+                                "id": f"call_{index}",
+                                "type": "function",
+                                "function": {"name": "status", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": f"call_{index}", "content": '{"ok":true}'},
+                ]
+            )
+
+        removed = compact_chat_transcript(messages, max_chars=12_000)
+        encoded = json.dumps(messages)
+        current_payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+
+        self.assertGreater(removed, 0)
+        self.assertIs(current_payload["facts"]["system_loaded"]["value"], True)
+        self.assertIn("continue the protocol", encoded)
+        self.assertNotIn('"system_loaded": false', encoded)
+        self.assertEqual(messages[-1]["tool_call_id"], "call_19")
+
+    def test_chat_tool_round_replaces_current_state_after_tool_result(self) -> None:
+        async def exercise() -> list[dict]:
+            provider = AiProvider(
+                AiConfig(
+                    base_url="https://example.invalid/v1",
+                    model="dgx-auto",
+                    api_key="test-key",
+                    wire_api="chat_completions",
+                )
+            )
+            requests: list[dict] = []
+            responses = [
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "load", "type": "function", "function": {"name": "load_system", "arguments": '{"system":"boxmini"}'}}
+                    ]}}]
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "loaded"}}]},
+            ]
+            loaded = False
+
+            async def fake_post(payload: dict, **_: object) -> dict:
+                requests.append(deepcopy(payload))
+                return responses.pop(0)
+
+            async def call_tool(_: str, __: dict) -> dict:
+                nonlocal loaded
+                loaded = True
+                return {"ok": True}
+
+            def state_provider() -> dict:
+                return {
+                    "section": "CURRENT_STATE",
+                    "facts": {"system_loaded": {"value": loaded, "observed_at": "2026-09-13T15:36:27+00:00"}},
+                }
+
+            provider._post_chat_completion = fake_post  # type: ignore[method-assign]
+            await provider.ask_with_tools(
+                prompt="load it",
+                events=[{"type": "timeline_default_off", "system_loaded": False}],
+                tools=[{"name": "load_system", "inputSchema": {"type": "object", "properties": {}}}],
+                call_tool=call_tool,
+                current_state_provider=state_provider,
+            )
+            return requests
+
+        requests = asyncio.run(exercise())
+        first_state = next(
+            item for item in requests[0]["messages"]
+            if item.get("content", "").startswith("CURRENT_STATE")
+        )
+        second_state = next(
+            item for item in requests[1]["messages"]
+            if item.get("content", "").startswith("CURRENT_STATE")
+        )
+
+        self.assertIn('"value": false', first_state["content"])
+        self.assertIn('"value": true', second_state["content"])
+        self.assertNotIn('"value": false', second_state["content"])
+
     def test_goal_completion_stops_chat_tool_loop_without_followup_model_call(self) -> None:
         async def exercise() -> tuple[dict, list[dict]]:
             provider = AiProvider(
@@ -422,14 +537,17 @@ class RetryPayloadCompactionTests(unittest.TestCase):
                 ("The status is safe; report completion.", 1),
             ],
         )
-        assistant = requests[1]["messages"][2]
+        assistant = next(
+            message for message in requests[1]["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        )
         self.assertEqual(
             requests[0]["chat_template_kwargs"],
             {"enable_thinking": True, "preserve_thinking": True},
         )
         self.assertEqual(assistant["reasoning_content"], "Inspect the stage before moving it.")
         self.assertEqual(assistant["tool_calls"][0]["id"], "call_status")
-        self.assertEqual(requests[1]["messages"][3]["role"], "tool")
+        self.assertEqual(requests[1]["messages"][-1]["role"], "tool")
 
     def test_native_response_compaction_is_transport_specific(self) -> None:
         responses_config = AiConfig(
@@ -628,12 +746,12 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         replayed = requests[2]["input"]
         self.assertEqual(
             [item.get("type") or item.get("role") for item in replayed],
-            ["reasoning", "function_call", "function_call_output", "message", "user"],
+            ["reasoning", "function_call", "function_call_output", "message", "user", "user", "user"],
         )
         self.assertEqual(replayed[0]["encrypted_content"], "opaque-first")
         self.assertEqual(replayed[3]["phase"], "final_answer")
-        self.assertIn("User request:\nsecond", replayed[-1]["content"])
-        self.assertNotIn("User request:\nfirst", replayed[-1]["content"])
+        self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-1]["content"])
+        self.assertNotIn("CURRENT_USER_REQUEST:\nfirst", replayed[-1]["content"])
         self.assertEqual(last_response_id, "resp_second_complete")
 
     def test_anthropic_messages_payload_returns_all_expected_detail_keys(self) -> None:

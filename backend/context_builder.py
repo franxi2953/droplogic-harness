@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,16 @@ STATE_SNAPSHOT_TOOLS = {
     "timeline_status",
 }
 STATE_SNAPSHOT_KEEP_RECENT = 1
+STATE_MUTATION_TOOLS = {
+    "load_system",
+    "restart_system",
+    "close_system",
+    "resume_timeline",
+    "pause_timeline",
+    "start_plan",
+    "stop_plan",
+    "emergency_stop",
+}
 RECENT_TOOL_EVENT_ALWAYS_KEEP = 4
 RECENT_TOOL_RESULT_MAX_AGE_EVENTS = 80
 RECENT_PENDING_TOOL_CALL_MAX_AGE_EVENTS = 20
@@ -50,6 +61,331 @@ class ModelContext:
     events: list[dict[str, Any]]
     compacted: bool
     details: dict[str, Any]
+
+
+def build_historical_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Wrap curated events with unambiguous past-event semantics.
+
+    The event log is evidence of what happened, not a live state snapshot.  This
+    wrapper deliberately keeps that distinction in data rather than relying on
+    prompt wording alone.
+    """
+
+    superseded = superseded_lifecycle_events(events)
+    annotated: list[dict[str, Any]] = []
+    timestamps = []
+    for index, event in enumerate(events):
+        copied = dict(event)
+        copied["_temporal_semantics"] = "past_event"
+        timestamp = event_timestamp(event)
+        if timestamp:
+            timestamps.append(timestamp)
+            copied["_occurred_at"] = timestamp
+        if index in superseded:
+            copied["_state_relevance"] = "superseded_historical_state"
+            copied["_superseded_by"] = superseded[index]
+        annotated.append(copied)
+
+    return {
+        "schema_version": 2,
+        "section": "HISTORICAL_TIMELINE",
+        "authority": "historical_evidence_only",
+        "events_are_past": True,
+        "state_rule": (
+            "No event in this section proves current state. When a historical state claim "
+            "conflicts with CURRENT_STATE, CURRENT_STATE wins."
+        ),
+        "time_range": {
+            "first_observed_at": timestamps[0] if timestamps else None,
+            "last_observed_at": timestamps[-1] if timestamps else None,
+        },
+        "compaction": {
+            "applied_for_model": any(
+                event.get("type") in {"run_memory", "retry_payload_memory"}
+                or bool(event.get("_compacted_for_model"))
+                or str(event.get("type") or "").endswith("_omitted")
+                for event in events
+            ),
+            "full_append_only_log_preserved": True,
+            "full_log_location": "events.jsonl",
+        },
+        "events": annotated,
+    }
+
+
+def build_authoritative_current_state(
+    events: list[dict[str, Any]],
+    live_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Project the latest dashboard-known state from the complete run log.
+
+    Facts are replaced as newer observations/actions arrive. Unknown is explicit;
+    this function never fills missing live state from narrative memory.
+    """
+
+    calls = tool_call_arguments_by_event_id(events)
+    facts: dict[str, dict[str, Any]] = {}
+    latest_observations: dict[str, dict[str, Any]] = {}
+    latest_tool: dict[str, Any] | None = None
+    latest_event_at: str | None = None
+    live_projection: dict[str, Any] | None = None
+
+    def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
+        if value is None:
+            return
+        facts[name] = {
+            "value": value,
+            "observed_at": event_timestamp(event),
+            "source": source,
+            "event_id": event.get("t"),
+        }
+
+    def clear_fact(name: str, event: dict[str, Any], source: str) -> None:
+        facts[name] = {
+            "value": None,
+            "observed_at": event_timestamp(event),
+            "source": source,
+            "event_id": event.get("t"),
+        }
+
+    for event in events:
+        timestamp = event_timestamp(event)
+        if timestamp:
+            latest_event_at = timestamp
+        event_type = str(event.get("type") or "")
+
+        if event_type == "timeline_default_off":
+            set_fact("timeline_paused", True, event, "dashboard_run_start")
+            set_fact("system_loaded", event.get("system_loaded"), event, "dashboard_run_start")
+            if event.get("reason") == "mcp_not_running":
+                set_fact("mcp_running", False, event, "dashboard_run_start")
+            continue
+        if event_type == "mcp_started":
+            set_fact("mcp_running", True, event, "dashboard_lifecycle")
+            continue
+        if event_type == "mcp_stopped":
+            set_fact("mcp_running", False, event, "dashboard_lifecycle")
+            set_fact("system_loaded", False, event, "dashboard_lifecycle")
+            continue
+        if event_type != "mcp_tool_result":
+            continue
+
+        tool = str(event.get("tool") or "")
+        ok = successful_tool_event(event)
+        call_arguments = calls.get(str(event.get("call_event_id") or ""), {})
+        if not call_arguments and isinstance(event.get("arguments"), dict):
+            call_arguments = event["arguments"]
+        latest_tool = {
+            "tool": tool,
+            "ok": ok,
+            "observed_at": timestamp,
+            "call_event_id": event.get("call_event_id"),
+            "arguments": compact_value(call_arguments, path=f"current_state.{tool}.arguments"),
+            "result": compact_value(event.get("result"), path=f"current_state.{tool}.result"),
+        }
+        if event.get("error"):
+            latest_tool["error"] = short_text(str(event.get("error")), 800)
+        if not ok:
+            continue
+        # A successful MCP round-trip is direct evidence that the MCP process
+        # was reachable at this timestamp, regardless of which tool ran.
+        set_fact("mcp_running", True, event, f"successful_tool:{tool}")
+
+        if tool in STATE_SNAPSHOT_TOOLS or tool in STATE_MUTATION_TOOLS:
+            latest_observations[state_snapshot_key(event, calls) or (tool, "<latest>")] = {
+                "tool": tool,
+                "observed_at": timestamp,
+                "source": "successful_mcp_result",
+                "arguments": compact_value(call_arguments, path=f"current_state.{tool}.arguments"),
+                "result": compact_value(event.get("result"), path=f"current_state.{tool}.result"),
+            }
+
+        result = unwrap_tool_result(event.get("result"))
+        if tool in {"load_system", "restart_system"}:
+            set_fact("system_loaded", True, event, f"successful_tool:{tool}")
+            set_fact("loaded_system", call_arguments.get("system"), event, f"successful_tool:{tool}")
+        elif tool == "close_system":
+            set_fact("system_loaded", False, event, "successful_tool:close_system")
+            clear_fact("loaded_system", event, "successful_tool:close_system")
+        elif tool == "resume_timeline":
+            set_fact("timeline_paused", False, event, "successful_tool:resume_timeline")
+        elif tool == "pause_timeline":
+            set_fact("timeline_paused", True, event, "successful_tool:pause_timeline")
+
+        if tool in {"runtime_status", "timeline_status", "execution_status_summary", "execution_scene"}:
+            set_fact("system_loaded", recursive_field(result, "system_loaded"), event, f"status_tool:{tool}")
+        if tool in {"timeline_status", "execution_status_summary", "execution_scene"}:
+            set_fact("timeline_paused", recursive_field(result, "paused"), event, f"status_tool:{tool}")
+
+    known = {name: value for name, value in facts.items()}
+    if isinstance(live_snapshot, dict) and live_snapshot:
+        live_at = str(live_snapshot.get("updated_at") or "") or None
+        live_event = {"ts": live_at, "t": None}
+        runtime = live_snapshot.get("runtime")
+        scene = live_snapshot.get("scene")
+        if runtime is not None and not live_snapshot.get("live_poll_degraded"):
+            if fact_observation_is_newer(known.get("mcp_running"), live_at):
+                set_fact("mcp_running", True, live_event, "dashboard_live_snapshot:runtime")
+        live_system_loaded = recursive_field(runtime, "system_loaded")
+        live_timeline_paused = recursive_field(scene, "paused")
+        if fact_observation_is_newer(known.get("system_loaded"), live_at):
+            set_fact("system_loaded", live_system_loaded, live_event, "dashboard_live_snapshot:runtime")
+        if fact_observation_is_newer(known.get("timeline_paused"), live_at):
+            set_fact("timeline_paused", live_timeline_paused, live_event, "dashboard_live_snapshot:scene")
+        known = {name: value for name, value in facts.items()}
+        if fact_observation_is_newer({"observed_at": latest_event_at}, live_at):
+            latest_event_at = live_at
+        live_projection = {
+            "observed_at": live_at,
+            "source": "dashboard_live_snapshot",
+            "degraded": bool(live_snapshot.get("live_poll_degraded")),
+            "error": live_snapshot.get("live_poll_error"),
+            "runtime": compact_value(runtime, path="current_state.live.runtime"),
+            "state": compact_value(live_snapshot.get("state"), path="current_state.live.state"),
+            "scene": compact_value(scene, path="current_state.live.scene"),
+        }
+        live_projection = {
+            key: value for key, value in live_projection.items()
+            if value not in (None, "", {}, [])
+        }
+    unknown = [name for name in ("mcp_running", "system_loaded", "loaded_system", "timeline_paused") if name not in known]
+    generated_at = datetime.now(timezone.utc).isoformat()
+    return {
+        "schema_version": 2,
+        "section": "CURRENT_STATE",
+        "authority": "latest_dashboard_observations_and_confirmed_tool_results",
+        "generated_at": generated_at,
+        "observed_through": latest_event_at,
+        "freshness": "current_as_of_observed_through",
+        "facts": known,
+        "unknown_facts": unknown,
+        "latest_authoritative_observations": list(latest_observations.values())[-16:],
+        "dashboard_live_snapshot": live_projection,
+        "latest_tool_result": latest_tool,
+        "state_rules": [
+            "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
+            "A missing fact is unknown; never infer it from an older event.",
+            "If a required lifecycle fact is unknown or too old for the action, call the appropriate status tool before acting.",
+        ],
+    }
+
+
+def fact_observation_is_newer(existing: dict[str, Any] | None, candidate: str | None) -> bool:
+    if not candidate:
+        return False
+    if not isinstance(existing, dict) or not existing.get("observed_at"):
+        return True
+    return timestamp_order_value(candidate) >= timestamp_order_value(str(existing["observed_at"]))
+
+
+def timestamp_order_value(value: str) -> float:
+    text = str(value or "").strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def event_timestamp(event: dict[str, Any]) -> str | None:
+    value = event.get("ts")
+    if value not in (None, ""):
+        return str(value)
+    value = event.get("t")
+    if isinstance(value, (int, float)) and value > 1_000_000_000:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
+    return str(value) if value not in (None, "") else None
+
+
+def successful_tool_event(event: dict[str, Any]) -> bool:
+    return not (
+        event.get("ok") is False
+        or event.get("level") == "error"
+        or bool(event.get("error"))
+    )
+
+
+def unwrap_tool_result(value: Any) -> Any:
+    """Expose common MCP result envelopes for state-field lookup."""
+
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                return unwrap_tool_result(json.loads(stripped))
+            except json.JSONDecodeError:
+                return value
+        return value
+    if not isinstance(value, dict):
+        return value
+    structured = value.get("structuredContent")
+    if isinstance(structured, dict):
+        return unwrap_tool_result(structured.get("result", structured))
+    content = value.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parsed = unwrap_tool_result(part["text"])
+                if not isinstance(parsed, str):
+                    return parsed
+    return value.get("result", value)
+
+
+def recursive_field(value: Any, field: str) -> Any:
+    if isinstance(value, dict):
+        if field in value and value[field] is not None:
+            return value[field]
+        for nested in value.values():
+            found = recursive_field(nested, field)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for nested in value:
+            found = recursive_field(nested, field)
+            if found is not None:
+                return found
+    return None
+
+
+def superseded_lifecycle_events(events: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Identify lifecycle state claims replaced by a later authoritative event."""
+
+    superseded: dict[int, dict[str, Any]] = {}
+    for index, event in enumerate(events):
+        if event.get("type") != "timeline_default_off":
+            continue
+        for later in events[index + 1 :]:
+            event_type = str(later.get("type") or "")
+            tool = str(later.get("tool") or "")
+            replaces = event_type in {"mcp_started", "mcp_stopped"}
+            is_successful_tool_evidence = event_type == "mcp_tool_result" or event_type.endswith("_mcp_tool_result_omitted")
+            replaces = replaces or (
+                is_successful_tool_evidence
+                and successful_tool_event(later)
+                and tool in {
+                    "load_system",
+                    "restart_system",
+                    "close_system",
+                    "runtime_status",
+                    "timeline_status",
+                    "execution_status_summary",
+                    "execution_scene",
+                    "resume_timeline",
+                    "pause_timeline",
+                }
+            )
+            if replaces:
+                superseded[index] = {
+                    "event_type": event_type,
+                    "tool": tool or None,
+                    "observed_at": event_timestamp(later),
+                    "event_id": later.get("t"),
+                }
+                break
+    return superseded
 
 
 def build_model_context(

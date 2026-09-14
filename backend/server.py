@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -27,7 +28,7 @@ if __package__ in {None, ""}:
     from backend.audio_handlers import AudioHandlersMixin
     from backend.calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from backend.config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
-    from backend.context_builder import build_model_context
+    from backend.context_builder import build_authoritative_current_state, build_model_context
     from backend.context_memory import ContextMemoryMixin
     from backend.goals import (
         GOAL_MAX_CHARS,
@@ -57,7 +58,7 @@ else:
     from .audio_handlers import AudioHandlersMixin
     from .calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from .config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
-    from .context_builder import build_model_context
+    from .context_builder import build_authoritative_current_state, build_model_context
     from .context_memory import ContextMemoryMixin
     from .goals import (
         GOAL_MAX_CHARS,
@@ -246,6 +247,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._audio_transcriber_lock = threading.Lock()
         self._audio_preload_task: asyncio.Task | None = None
         self._last_temperature_record: dict[str, Any] = {}
+        # Full model request contexts are captured by default for debugging and
+        # reproducibility. The UI can disable this per dashboard process/run.
+        self.context_capture_enabled = True
 
     @staticmethod
     def should_background_temperature_hold(arguments: dict[str, Any]) -> bool:
@@ -359,6 +363,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "timeline_control": self.dashboard_timeline_control(),
             "agent_busy": self._agent_task is not None and not self._agent_task.done(),
             "agent_queue_length": len(self._agent_queue),
+            "context_capture": {
+                "enabled": self.context_capture_enabled,
+                "default_enabled": True,
+                "artifact_directory": "artifacts/model_context/rounds",
+            },
             "live": {
                 "has_runtime": bool(self.live.get("runtime")),
                 "has_state": bool(self.live.get("state")),
@@ -791,6 +800,45 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         event = self.recorder.append(event_type, **fields)
         await self.broadcast_event(event)
         return event
+
+    async def capture_model_context(
+        self,
+        payload: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Persist the exact provider payload for one model round.
+
+        This is deliberately a run artifact rather than an event field: full
+        prompts/tool schemas can be large, while the model-response event only
+        needs a stable reference and a small hover preview.
+        """
+        if not self.context_capture_enabled:
+            return None
+        rounds_dir = self.recorder.run_dir / "artifacts" / "model_context" / "rounds"
+        rounds_dir.mkdir(parents=True, exist_ok=True)
+        round_index = int(metadata.get("round") or 0)
+        transport = safe_filename(str(metadata.get("transport") or "provider")) or "provider"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        context_id = f"{stamp}_{round_index:03d}_{transport}_{uuid.uuid4().hex[:8]}"
+        path = rounds_dir / f"{context_id}.json"
+        encoded = json.dumps(payload, ensure_ascii=True, indent=2, default=str) + "\n"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(encoded, encoding="utf-8")
+        temporary.replace(path)
+        relative = path.relative_to(self.recorder.run_dir).as_posix()
+        # Keep the event lightweight: the complete payload is in the artifact;
+        # only a small hover preview belongs in events.jsonl/context analysis.
+        preview_limit = 360
+        preview = encoded[:preview_limit].rstrip()
+        if len(encoded) > preview_limit:
+            preview += "\n… [preview truncated]"
+        return {
+            "artifact_path": relative,
+            "bytes": len(encoded.encode("utf-8")),
+            "round": round_index,
+            "transport": transport,
+            "preview": preview,
+        }
 
     def maybe_start_melting_curve_monitor(
         self,
@@ -1575,8 +1623,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
 
+        if msg_type == "set_context_capture":
+            self.context_capture_enabled = bool(message.get("enabled", True))
+            await self.record(
+                "context_capture_setting",
+                enabled=self.context_capture_enabled,
+                source="dashboard_ui",
+            )
+            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            return
+
         if msg_type == "new_run":
             self.recorder = RunRecorder(self.recorder.runs_dir)
+            self.context_capture_enabled = True
             self.now = "New run"
             await self.record("cockpit_run_created")
             await self.stop_timeline_for_new_run()
@@ -3988,7 +4047,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             async def logged_context_compaction(details: dict[str, Any]) -> None:
                 await self.record("context_compacted", **details)
 
-            all_events = self.recorder.events_for_run(self.recorder.run_id)
+            active_run_id = self.recorder.run_id
+            all_events = self.recorder.events_for_run(active_run_id)
             checkpoint = await self.ensure_context_checkpoint(
                 all_events,
                 logged_provider_retry,
@@ -4059,6 +4119,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 response_session_path=response_context_path,
                 response_session_profile_id=profile_id,
                 response_context_max_chars=self.config.ai.max_context_chars,
+                current_state_provider=lambda: build_authoritative_current_state(
+                    self.recorder.events_for_run(active_run_id),
+                    self.live if isinstance(self.live, dict) else None,
+                ),
                 on_reasoning=logged_reasoning,
                 on_text=logged_text,
                 on_model_response=logged_model_response,
@@ -4066,6 +4130,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 max_tool_rounds=max(1, self.config.ai.max_tool_rounds),
                 max_tool_output_chars=self.config.ai.max_tool_output_chars,
                 on_context_compacted=logged_context_compaction,
+                on_context_capture=self.capture_model_context,
             )
             response_context = response.get("response_context")
             if isinstance(response_context, dict) and response_context.get("enabled"):

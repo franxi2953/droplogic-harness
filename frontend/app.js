@@ -71,6 +71,11 @@ const state = {
   temperatureHover: null,
   tokenChartHover: null,
   contextHistogramHover: null,
+  contextCaptureEnabled: true,
+  contextViewer: {
+    sample: null,
+    text: "",
+  },
   matrixHover: null,
   matrixSceneHitboxes: [],
   timelineHitboxes: [],
@@ -2643,6 +2648,7 @@ function formatTokenCount(value) {
 }
 
 function renderTokenAnalytics() {
+  renderContextCaptureControl();
   const samples = tokenSamples();
   const totalInput = samples.reduce((sum, sample) => sum + sample.inputTokens, 0);
   const totalOutput = samples.reduce((sum, sample) => sum + sample.outputTokens, 0);
@@ -2657,6 +2663,20 @@ function renderTokenAnalytics() {
   renderTokenContextChart(samples, totalOutput);
   renderContextHistogram(last);
   renderContextEventList();
+}
+
+function renderContextCaptureControl() {
+  const toggle = $("contextCaptureToggle");
+  const status = $("contextCaptureStatus");
+  const enabled = state.status?.context_capture?.enabled ?? state.contextCaptureEnabled;
+  state.contextCaptureEnabled = Boolean(enabled);
+  if (toggle && toggle.checked !== state.contextCaptureEnabled) {
+    toggle.checked = state.contextCaptureEnabled;
+  }
+  if (status) {
+    status.textContent = state.contextCaptureEnabled ? "saving full rounds" : "saving paused";
+    status.classList.toggle("disabled", !state.contextCaptureEnabled);
+  }
 }
 
 function tokenSamples() {
@@ -2680,6 +2700,9 @@ function tokenSamples() {
         retryAttempts: Number(event.retry_attempts || 0),
         contextBreakdown: Array.isArray(event.context_breakdown) ? event.context_breakdown : null,
         guidePaths: Array.isArray(event.guide_paths) ? event.guide_paths : [],
+        contextCapture: event.context_capture && typeof event.context_capture === "object"
+          ? event.context_capture
+          : null,
         estimated: event.input_tokens === undefined || event.input_tokens === null,
         ts: event.ts || "",
       };
@@ -3014,6 +3037,19 @@ function drawTokenTooltip(ctx, canvas, point, width, height) {
       ? sample.guidePaths.map((path) => `guide: ${String(path).split("/").pop()}`)
       : ["guides: none"]),
   ];
+  const capture = sample.contextCapture;
+  if (capture?.artifact_path) {
+    lines.push(`saved context: ${formatByteCount(capture.bytes)}`);
+    const preview = String(capture.preview || "")
+      .split(/\r?\n/)
+      .map((line) => shortText(line, 72))
+      .filter(Boolean)
+      .slice(0, 2);
+    if (preview.length) lines.push(...preview.map((line) => `› ${line}`));
+    lines.push("click point to open full context");
+  } else {
+    lines.push("full context not saved");
+  }
   const anchorY = point.values.find((item) => item.id === "request")?.y ?? point.values[0]?.y ?? height / 2;
   for (const item of point.values) {
     ctx.fillStyle = item.color;
@@ -3049,12 +3085,18 @@ function drawCanvasTooltip(ctx, lines, x, y, width, height) {
   const boxHeight = lines.length * 14 + 10;
   const boxX = Math.min(Math.max(8, x), width - boxWidth - 8);
   const boxY = Math.min(Math.max(8, y), height - boxHeight - 8);
-  ctx.fillStyle = "rgba(28, 28, 32, 0.96)";
+  ctx.shadowColor = "rgba(0, 0, 0, 0.42)";
+  ctx.shadowBlur = 14;
+  const gradient = ctx.createLinearGradient(boxX, boxY, boxX + boxWidth, boxY + boxHeight);
+  gradient.addColorStop(0, "rgba(30, 42, 52, 0.98)");
+  gradient.addColorStop(1, "rgba(17, 20, 27, 0.98)");
+  ctx.fillStyle = gradient;
   ctx.strokeStyle = "rgba(100, 210, 255, 0.38)";
   ctx.lineWidth = 1;
   roundedRect(ctx, boxX, boxY, boxWidth, boxHeight, 6);
   ctx.fill();
   ctx.stroke();
+  ctx.shadowBlur = 0;
   lines.forEach((line, index) => {
     ctx.fillStyle = index === 0 ? "#f5f5f7" : "#a1a1a6";
     ctx.fillText(line, boxX + 9, boxY + 16 + index * 14);
@@ -3233,6 +3275,81 @@ function connectLive() {
     const data = JSON.parse(message.data);
     handleRealtimeMessage(data);
   };
+}
+
+function contextArtifactUrl(sample) {
+  const path = String(sample?.contextCapture?.artifact_path || "").trim();
+  const runId = state.selectedRunId || state.status?.run_id || "";
+  if (!runId || !path) return "";
+  return `/run-artifact?${new URLSearchParams({ run_id: runId, path }).toString()}`;
+}
+
+function nearestTokenPointAtEvent(event) {
+  const canvas = $("tokenCumulativeChart");
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  state.tokenChartHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  const samples = tokenSamples();
+  const points = [];
+  let running = 0;
+  for (const [index, sample] of samples.entries()) {
+    running += sample.inputTokens;
+    const windowSamples = samples.slice(Math.max(0, index - 4), index + 1);
+    const mean5 = windowSamples.reduce((sum, item) => sum + item.inputTokens, 0) / windowSamples.length;
+    points.push({ ...sample, cumulative: running, mean5 });
+  }
+  const series = tokenChartSeries(points).filter((item) => state.tokenChartLines[item.id] !== false);
+  const max = Math.max(...series.flatMap((item) => item.points.map((point) => point.value)), 1);
+  const plot = chartPlotArea(Math.round(rect.width || canvas.width), Math.round(rect.height || canvas.height));
+  const drawn = points.map((sample, index) => {
+    const values = series.map((serie) => {
+      const value = serie.points[index]?.value ?? 0;
+      return { y: plot.y + plot.h - (value / max) * plot.h };
+    });
+    return {
+      sample,
+      x: plot.x + (points.length === 1 ? plot.w / 2 : (index / (points.length - 1)) * plot.w),
+      values,
+    };
+  });
+  return nearestTokenPoint(canvas, drawn);
+}
+
+async function openContextViewer(sample) {
+  const url = contextArtifactUrl(sample);
+  if (!url) return;
+  const viewer = $("contextViewer");
+  const content = $("contextViewerContent");
+  const title = $("contextViewerTitle");
+  const meta = $("contextViewerMeta");
+  const open = $("contextViewerOpen");
+  if (!viewer || !content) return;
+  state.contextViewer.sample = sample;
+  title.textContent = `Round ${sample.round ?? "?"} · ${sample.contextCapture.transport || "model context"}`;
+  meta.textContent = `${formatByteCount(sample.contextCapture.bytes)} · ${sample.contextCapture.artifact_path}`;
+  content.textContent = "Loading full context…";
+  open.href = url;
+  viewer.hidden = false;
+  document.body.classList.add("context-viewer-open");
+  try {
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const raw = await response.text();
+    try {
+      content.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      content.textContent = raw;
+    }
+    state.contextViewer.text = content.textContent;
+  } catch (error) {
+    content.textContent = `Could not load saved context: ${error.message}`;
+  }
+}
+
+function closeContextViewer() {
+  const viewer = $("contextViewer");
+  if (viewer) viewer.hidden = true;
+  document.body.classList.remove("context-viewer-open");
 }
 
 function closeStaleSocket(socket, code, reason) {
@@ -3631,6 +3748,10 @@ window.addEventListener("DOMContentLoaded", () => {
     tokenChart.addEventListener("mouseleave", () => {
       state.tokenChartHover = null;
       renderTokenAnalytics();
+    });
+    tokenChart.addEventListener("click", (event) => {
+      const point = nearestTokenPointAtEvent(event);
+      if (point?.sample?.contextCapture?.artifact_path) openContextViewer(point.sample);
     });
   }
   const contextHistogram = $("contextHistogram");
@@ -5435,6 +5556,24 @@ function renderLive() {
     renderTemperatureChart();
     compactStatePanel();
   }
+  $("contextCaptureToggle")?.addEventListener("change", (event) => {
+    const enabled = Boolean(event.target.checked);
+    state.contextCaptureEnabled = enabled;
+    send({ type: "set_context_capture", enabled });
+    renderContextCaptureControl();
+  });
+  $("contextViewerClose")?.addEventListener("click", closeContextViewer);
+  document.querySelector("[data-context-viewer-close]")?.addEventListener("click", closeContextViewer);
+  $("contextViewerCopy")?.addEventListener("click", async () => {
+    const text = $("contextViewerContent")?.textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      $("contextViewerCopy").textContent = "Copied";
+      setTimeout(() => { if ($("contextViewerCopy")) $("contextViewerCopy").textContent = "Copy context"; }, 1200);
+    } catch {
+      appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "warning", message: "Could not copy context" });
+    }
+  });
   ensureStreamerLevelsLiveLoop();
   if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
   schedulePlanTimelineRender();

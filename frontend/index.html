@@ -434,6 +434,10 @@
               <label><input type="checkbox" data-token-line="request" checked /> Context per request</label>
               <label><input type="checkbox" data-token-line="cumulative" /> Total sent</label>
               <label><input type="checkbox" data-token-line="mean5" /> Last 5 mean</label>
+              <label class="context-capture-toggle" title="Save the complete provider context for every model round in the active run">
+                <input id="contextCaptureToggle" type="checkbox" checked /> Save full context
+              </label>
+              <span id="contextCaptureStatus" class="context-capture-status">saving</span>
             </div>
             <canvas id="tokenCumulativeChart" width="760" height="180" aria-label="AI context tokens sent per model call"></canvas>
           </article>
@@ -478,6 +482,24 @@
             </section>
           </article>
         </section>
+        <div id="contextViewer" class="context-viewer" hidden role="dialog" aria-modal="true" aria-labelledby="contextViewerTitle">
+          <div class="context-viewer-backdrop" data-context-viewer-close></div>
+          <section class="context-viewer-card">
+            <header class="context-viewer-header">
+              <div>
+                <span class="eyebrow">Saved model context</span>
+                <h2 id="contextViewerTitle">Context round</h2>
+              </div>
+              <button id="contextViewerClose" class="icon-button" type="button" aria-label="Close context viewer">×</button>
+            </header>
+            <div class="context-viewer-meta" id="contextViewerMeta"></div>
+            <pre id="contextViewerContent" class="context-viewer-content">Loading…</pre>
+            <footer class="context-viewer-footer">
+              <a id="contextViewerOpen" href="#" target="_blank" rel="noopener">Open raw file</a>
+              <button id="contextViewerCopy" class="secondary-button" type="button">Copy context</button>
+            </footer>
+          </section>
+        </div>
       </section>
 
       <section id="advancedTab" class="tab-page">

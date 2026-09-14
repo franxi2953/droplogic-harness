@@ -15,6 +15,8 @@ import httpx
 
 from .config import AiConfig, active_ai_profile_public, ai_profiles_public, select_ai_profile
 from .context_builder import (
+    build_authoritative_current_state,
+    build_historical_timeline,
     build_run_memory,
     compact_tool_output_for_model,
     compact_value,
@@ -44,13 +46,23 @@ CHAT_CONTEXT_REQUEST_RESERVE_CHARS = 8_000
 RESPONSE_CONTEXT_SCHEMA_VERSION = 1
 MAX_RESPONSE_CONTEXT_CHARS = 100_000
 MIN_RESPONSE_CONTEXT_CHARS = 20_000
+ContextCaptureCallback = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any] | None]]
 DASHBOARD_CONTEXT_PREFIX = "Curated dashboard event log JSON for model context:\n"
+DASHBOARD_CURRENT_STATE_PREFIX = "CURRENT_STATE (authoritative, replaceable):\n"
+DASHBOARD_HISTORICAL_PREFIX = "HISTORICAL_TIMELINE (past events only, compactable):\n"
+DASHBOARD_REQUEST_PREFIX = "CURRENT_USER_REQUEST:\n"
 DASHBOARD_AGENT_INSTRUCTIONS = (
     "You are the DropLogic Dashboard agent controlling BoxMini through MCP tools. "
     "When the user asks for an action, call the appropriate MCP tools and execute it; "
     "do not merely propose steps. Use the event log to avoid repeating completed work. "
     "For hardware actions, proceed carefully, report errors, and do not claim success "
-    "unless the tool result confirms it. Keep user-facing narration brief, but use the "
+    "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
+    "it is replaced after tool results. HISTORICAL_TIMELINE contains timestamped past events only "
+    "and must never override CURRENT_STATE. Narrative memory is orientation only. If a fact needed "
+    "for a lifecycle or hardware action is unknown in CURRENT_STATE, query the relevant status tool "
+    "instead of inferring it from history. Assistant tool calls and their paired results form the "
+    "RECENT_TOOL_TRANSCRIPT; read them in order, using each result's dashboard timestamp for causality. "
+    "Keep user-facing narration brief, but use the "
     "available tool calls to make real progress. Continue tool-use until the requested "
     "checkpoint is reached, a user confirmation is required, or a real blocker/error occurs. "
     "On every continuation, read the most recent MCP result first. Identify the last confirmed "
@@ -78,6 +90,17 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
 )
 
 
+async def capture_context_payload(
+    callback: ContextCaptureCallback | None,
+    payload: dict[str, Any],
+    round_index: int,
+    transport: str,
+) -> dict[str, Any] | None:
+    if callback is None:
+        return None
+    return await callback(deepcopy(payload), {"round": round_index, "transport": transport})
+
+
 def successful_goal_completion(tool: str, result: Any) -> bool:
     """Return true only for the dashboard's terminal completion result."""
     return (
@@ -92,8 +115,34 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
     """Bound the in-flight transcript accumulated across tool rounds."""
     if encoded_json_length(messages) <= max_chars:
         return 0
-    prefix = messages[:2]
-    tail = messages[2:]
+    original_messages = list(messages)
+    tagged_current = next(
+        (item for item in messages if is_dashboard_current_state_message(item)),
+        None,
+    )
+    tagged_request = next(
+        (item for item in messages if is_dashboard_request_message(item)),
+        None,
+    )
+    if tagged_current is not None:
+        # Preserve only instructions, the replaceable current state and the
+        # request.  The historical event-log message is intentionally allowed
+        # to disappear; it is evidence, not live state.
+        prefix = [
+            item
+            for item in messages
+            if item.get("role") == "system"
+            or is_dashboard_current_state_message(item)
+            or is_dashboard_request_message(item)
+        ]
+        tail = [
+            item
+            for item in messages
+            if item not in prefix and not is_dashboard_historical_message(item)
+        ]
+    else:
+        prefix = messages[:2]
+        tail = messages[2:]
     kept = tail[-CHAT_TRANSCRIPT_RECENT_MESSAGES:]
     if kept and kept[0].get("role") == "tool" and len(tail) > len(kept):
         kept.insert(0, tail[-CHAT_TRANSCRIPT_RECENT_MESSAGES - 1])
@@ -106,16 +155,25 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
     }
     compacted = [*prefix, marker, *kept]
     # Keep the most recent state if the initial snapshot itself is unusually large.
-    while encoded_json_length(compacted) > max_chars and len(compacted) > 3:
-        compacted.pop(3)
+    while encoded_json_length(compacted) > max_chars and len(compacted) > len(prefix) + 1:
+        compacted.pop(len(prefix) + 1)
     if encoded_json_length(compacted) > max_chars:
         for item in compacted:
+            if tagged_current is not None and (
+                item.get("role") == "system"
+                or is_dashboard_current_state_message(item)
+                or is_dashboard_request_message(item)
+            ):
+                continue
             content = item.get("content")
             if isinstance(content, str) and len(content) > 2_000:
                 item["content"] = content[-2_000:]
-        while encoded_json_length(compacted) > max_chars and len(compacted) > 2:
-            compacted.pop(2)
-    removed = max(0, len(messages) - len(compacted))
+        while encoded_json_length(compacted) > max_chars and len(compacted) > len(prefix):
+            compacted.pop(len(prefix))
+    removed = sum(
+        1 for original in original_messages
+        if not any(original is retained for retained in compacted)
+    )
     messages[:] = compacted
     return removed
 
@@ -205,7 +263,12 @@ def is_dashboard_context_input(item: dict[str, Any]) -> bool:
     return (
         item.get("role") == "user"
         and isinstance(item.get("content"), str)
-        and item["content"].startswith(DASHBOARD_CONTEXT_PREFIX)
+        and (
+            item["content"].startswith(DASHBOARD_CONTEXT_PREFIX)
+            or item["content"].startswith(DASHBOARD_CURRENT_STATE_PREFIX)
+            or item["content"].startswith(DASHBOARD_HISTORICAL_PREFIX)
+            or item["content"].startswith(DASHBOARD_REQUEST_PREFIX)
+        )
     )
 
 
@@ -213,6 +276,8 @@ def dashboard_user_request(item: dict[str, Any]) -> str:
     content = item.get("content")
     if not isinstance(content, str):
         return ""
+    if content.startswith(DASHBOARD_REQUEST_PREFIX):
+        return content[len(DASHBOARD_REQUEST_PREFIX) :].strip()
     marker = "\n\nUser request:\n"
     _, separator, request = content.partition(marker)
     return request.strip() if separator else ""
@@ -594,6 +659,7 @@ class AiProvider:
         response_session_path: str | Path | None = None,
         response_session_profile_id: str | None = None,
         response_context_max_chars: int | None = None,
+        current_state_provider: Callable[[], dict[str, Any]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -601,6 +667,7 @@ class AiProvider:
         max_tool_rounds: int | None = None,
         max_tool_output_chars: int = 6_000,
         on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_context_capture: ContextCaptureCallback | None = None,
     ) -> dict[str, Any]:
         if not self.configured:
             raise RuntimeError("AI provider is not configured.")
@@ -612,6 +679,7 @@ class AiProvider:
                 tools,
                 call_tool,
                 pinned_context=pinned_context,
+                current_state_provider=current_state_provider,
                 on_reasoning=on_reasoning,
                 on_text=on_text,
                 on_model_response=on_model_response,
@@ -619,6 +687,7 @@ class AiProvider:
                 max_tool_rounds=max_tool_rounds,
                 max_tool_output_chars=max_tool_output_chars,
                 on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
             )
 
         if uses_chat_completions(self.config):
@@ -629,6 +698,7 @@ class AiProvider:
                 call_tool,
                 pinned_context=pinned_context,
                 session_key=response_session_key,
+                current_state_provider=current_state_provider,
                 on_reasoning=on_reasoning,
                 on_text=on_text,
                 on_model_response=on_model_response,
@@ -636,19 +706,21 @@ class AiProvider:
                 max_tool_rounds=max_tool_rounds,
                 max_tool_output_chars=max_tool_output_chars,
                 on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
             )
 
-        context = json.dumps(events, ensure_ascii=True, default=str)
+        current, history, _request = dashboard_context_sections(events, prompt)
+        if current_state_provider is not None:
+            current = current_state_provider()
+        state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
         response_tools = mcp_tools_to_response_tools(tools)
-        context_input = {
-            "role": "user",
-            "content": (
-                f"Curated dashboard event log JSON for model context:\n{context}\n\n"
-                f"User request:\n{prompt}"
-            ),
-        }
+        context_input = [
+            current_state_message(current),
+            historical_context_message(history),
+            request_context_message(prompt),
+        ]
         response_session = self.response_context_session(
             response_session_key,
             response_session_path,
@@ -689,7 +761,7 @@ class AiProvider:
                 max_chars=max_tool_output_chars,
                 on_context_compacted=on_context_compacted,
             )
-        input_list.append(context_input)
+        input_list.extend(context_input)
         payload = {
             "model": self.config.model,
             "instructions": effective_instructions,
@@ -701,6 +773,7 @@ class AiProvider:
         if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
             apply_reasoning_options(payload, self.config)
 
+        context_capture = await capture_context_payload(on_context_capture, payload, 0, "responses")
         request_started = time.monotonic()
         data = await self._post_response(
             payload,
@@ -717,6 +790,8 @@ class AiProvider:
                 elapsed_seconds=time.monotonic() - request_started,
                 payload=payload,
             )
+            if context_capture:
+                metrics["context_capture"] = context_capture
             metrics["response_context"] = dict(response_context_meta)
             await on_model_response(metrics)
         all_reasoning: list[str] = []
@@ -750,8 +825,24 @@ class AiProvider:
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                synthetic_event = {
+                    "type": "mcp_tool_result",
+                    "tool": name,
+                    "ok": not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError"))),
+                    "result": result,
+                    "arguments": arguments,
+                    "ts": time.time(),
+                }
+                state_events.append(synthetic_event)
+                current = (
+                    current_state_provider()
+                    if current_state_provider is not None
+                    else build_authoritative_current_state(state_events)
+                )
                 result, attachments = pop_model_attachments(result)
-                compacted_result = compact_chat_tool_result(result, round_tool_output_chars)
+                compacted_result = annotate_recent_tool_result(
+                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 outputs.append(
                     {
@@ -778,6 +869,8 @@ class AiProvider:
                 on_context_compacted=on_context_compacted,
             )
             effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+            input_list = [item for item in input_list if not is_dashboard_current_state_message(item)]
+            input_list.insert(0, current_state_message(current))
             followup = {
                 "model": self.config.model,
                 "instructions": effective_instructions,
@@ -788,6 +881,7 @@ class AiProvider:
             if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
                 apply_reasoning_options(followup, self.config)
             round_index += 1
+            context_capture = await capture_context_payload(on_context_capture, followup, round_index, "responses")
             request_started = time.monotonic()
             data = await self._post_response(
                 followup,
@@ -875,6 +969,7 @@ class AiProvider:
         call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
         pinned_context: str | None = None,
         session_key: str | None = None,
+        current_state_provider: Callable[[], dict[str, Any]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -882,19 +977,19 @@ class AiProvider:
         max_tool_rounds: int | None = None,
         max_tool_output_chars: int = 6_000,
         on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_context_capture: ContextCaptureCallback | None = None,
     ) -> dict[str, Any]:
-        context = json.dumps(events, ensure_ascii=True, default=str)
+        current, history, _request = dashboard_context_sections(events, prompt)
+        if current_state_provider is not None:
+            current = current_state_provider()
+        state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": effective_instructions},
-            {
-                "role": "user",
-                "content": (
-                    f"Curated dashboard event log JSON for model context:\n{context}\n\n"
-                    f"User request:\n{prompt}"
-                ),
-            },
+            current_state_message(current),
+            historical_context_message(history),
+            request_context_message(prompt),
         ]
         chat_tools = mcp_tools_to_chat_tools(tools)
         payload = {
@@ -909,6 +1004,7 @@ class AiProvider:
         compaction_details = enforce_chat_payload_budget(payload, self.config)
         if compaction_details is not None and on_context_compacted is not None:
             await on_context_compacted(compaction_details)
+        context_capture = await capture_context_payload(on_context_capture, payload, 0, "chat_completions")
         request_started = time.monotonic()
         data = await self._post_chat_completion(
             payload,
@@ -919,14 +1015,15 @@ class AiProvider:
             ),
         )
         if on_model_response is not None:
-            await on_model_response(
-                chat_model_response_metrics(
+            metrics = chat_model_response_metrics(
                     data,
                     round_index=0,
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=payload,
                 )
-            )
+            if context_capture:
+                metrics["context_capture"] = context_capture
+            await on_model_response(metrics)
 
         all_reasoning: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -953,8 +1050,27 @@ class AiProvider:
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                # Build a replaceable state block from the latest successful
+                # result.  It is refreshed before the next model request; it
+                # never competes with stale historical events.
+                synthetic_event = {
+                    "type": "mcp_tool_result",
+                    "tool": name,
+                    "ok": not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError"))),
+                    "result": result,
+                    "arguments": arguments,
+                    "ts": time.time(),
+                }
+                state_events.append(synthetic_event)
+                current = (
+                    current_state_provider()
+                    if current_state_provider is not None
+                    else build_authoritative_current_state(state_events)
+                )
                 result, _attachments = pop_model_attachments(result)
-                compacted_result = compact_chat_tool_result(result, round_tool_output_chars)
+                compacted_result = annotate_recent_tool_result(
+                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 messages.append(
                     {
@@ -981,6 +1097,11 @@ class AiProvider:
                 "role": "system",
                 "content": instructions_with_pinned_context(instructions, pinned_context),
             }
+            # Replace the current-state message in place.  Historical context
+            # and old tool transcript may be compacted independently.
+            messages = [item for item in messages if not is_dashboard_current_state_message(item)]
+            insert_at = 1 if messages and messages[0].get("role") == "system" else 0
+            messages.insert(insert_at, current_state_message(current))
             followup = {
                 "model": self.config.model,
                 "messages": messages,
@@ -994,6 +1115,7 @@ class AiProvider:
             if compaction_details is not None and on_context_compacted is not None:
                 await on_context_compacted(compaction_details)
             round_index += 1
+            context_capture = await capture_context_payload(on_context_capture, followup, round_index, "chat_completions")
             request_started = time.monotonic()
             data = await self._post_chat_completion(
                 followup,
@@ -1013,6 +1135,8 @@ class AiProvider:
                 )
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
+                if context_capture:
+                    metrics["context_capture"] = context_capture
                 await on_model_response(metrics)
             reasoning = extract_chat_reasoning(data)
             all_reasoning.extend(reasoning)
@@ -1054,6 +1178,7 @@ class AiProvider:
         tools: list[dict[str, Any]],
         call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
         pinned_context: str | None = None,
+        current_state_provider: Callable[[], dict[str, Any]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -1061,18 +1186,18 @@ class AiProvider:
         max_tool_rounds: int | None = None,
         max_tool_output_chars: int = 6_000,
         on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_context_capture: ContextCaptureCallback | None = None,
     ) -> dict[str, Any]:
-        context = json.dumps(events, ensure_ascii=True, default=str)
+        current, history, _request = dashboard_context_sections(events, prompt)
+        if current_state_provider is not None:
+            current = current_state_provider()
+        state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
         messages: list[dict[str, Any]] = [
-            {
-                "role": "user",
-                "content": (
-                    f"Curated dashboard event log JSON for model context:\n{context}\n\n"
-                    f"User request:\n{prompt}"
-                ),
-            }
+            current_state_message(current),
+            historical_context_message(history),
+            request_context_message(prompt),
         ]
         anthropic_tools = mcp_tools_to_anthropic_tools(tools)
         payload = {
@@ -1083,6 +1208,7 @@ class AiProvider:
             "max_tokens": 8192,
         }
         apply_anthropic_options(payload, self.config)
+        context_capture = await capture_context_payload(on_context_capture, payload, 0, "anthropic_messages")
         request_started = time.monotonic()
         data = await self._post_anthropic_message(
             payload,
@@ -1093,14 +1219,15 @@ class AiProvider:
             ),
         )
         if on_model_response is not None:
-            await on_model_response(
-                anthropic_model_response_metrics(
+            metrics = anthropic_model_response_metrics(
                     data,
                     round_index=0,
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=payload,
                 )
-            )
+            if context_capture:
+                metrics["context_capture"] = context_capture
+            await on_model_response(metrics)
 
         all_reasoning: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -1126,8 +1253,24 @@ class AiProvider:
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                synthetic_event = {
+                    "type": "mcp_tool_result",
+                    "tool": name,
+                    "ok": not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError"))),
+                    "result": result,
+                    "arguments": arguments,
+                    "ts": time.time(),
+                }
+                state_events.append(synthetic_event)
+                current = (
+                    current_state_provider()
+                    if current_state_provider is not None
+                    else build_authoritative_current_state(state_events)
+                )
                 result, _attachments = pop_model_attachments(result)
-                compacted_result = compact_chat_tool_result(result, round_tool_output_chars)
+                compacted_result = annotate_recent_tool_result(
+                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 tool_results.append(
                     {
@@ -1144,6 +1287,8 @@ class AiProvider:
                 on_context_compacted=on_context_compacted,
             )
             effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+            messages = [item for item in messages if not is_dashboard_current_state_message(item)]
+            messages.insert(0, current_state_message(current))
             followup = {
                 "model": self.config.model,
                 "system": effective_instructions,
@@ -1153,6 +1298,7 @@ class AiProvider:
             }
             apply_anthropic_options(followup, self.config)
             round_index += 1
+            context_capture = await capture_context_payload(on_context_capture, followup, round_index, "anthropic_messages")
             request_started = time.monotonic()
             data = await self._post_anthropic_message(
                 followup,
@@ -1172,6 +1318,8 @@ class AiProvider:
                 )
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
+                if context_capture:
+                    metrics["context_capture"] = context_capture
                 await on_model_response(metrics)
             await emit_anthropic_thinking(data, round_index, emitted_reasoning, on_reasoning)
             all_reasoning.extend(extract_anthropic_thinking(data))
@@ -1680,6 +1828,7 @@ def compact_context_string_for_retry(text: str, target_chars: int) -> tuple[str,
     for marker in (
         "Curated dashboard event log JSON for model context:\n",
         "Curated deterministic event log for summarization:\n",
+        DASHBOARD_HISTORICAL_PREFIX,
     ):
         marker_index = text.find(marker)
         if marker_index < 0:
@@ -1725,6 +1874,16 @@ def compact_json_events_text_for_retry(json_text: str, target_chars: int) -> str
 
 
 def compact_context_value_for_retry(value: Any, target_chars: int) -> Any:
+    if isinstance(value, dict) and value.get("section") == "HISTORICAL_TIMELINE":
+        events = value.get("events")
+        if isinstance(events, list) and all(isinstance(item, dict) for item in events):
+            compacted = dict(value)
+            compacted["events"] = compact_event_list_for_retry(events, target_chars=target_chars)
+            compacted["compacted_for_model"] = True
+            compacted["compaction_note"] = (
+                "Older past events were summarized for context size; full events.jsonl is unchanged."
+            )
+            return compacted
     if isinstance(value, list) and all(isinstance(item, dict) for item in value):
         return compact_event_list_for_retry(value, target_chars=target_chars)
     compacted = compact_value(value, path="retry_payload")
@@ -2033,6 +2192,79 @@ def instructions_with_pinned_context(
     if not pinned:
         return instructions
     return f"{instructions}\n\n{pinned}"
+
+
+def dashboard_context_sections(
+    events: list[dict[str, Any]],
+    prompt: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Build explicit current-vs-history sections for every provider wire format."""
+
+    current = build_authoritative_current_state(events)
+    history = build_historical_timeline(events)
+    request = f"{DASHBOARD_REQUEST_PREFIX}{prompt}"
+    return current, history, request
+
+
+def current_state_message(
+    current: dict[str, Any],
+    *,
+    role: str = "user",
+) -> dict[str, Any]:
+    return {
+        "role": role,
+        "content": DASHBOARD_CURRENT_STATE_PREFIX + json.dumps(current, ensure_ascii=True, default=str),
+    }
+
+
+def historical_context_message(history: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "role": "user",
+        "content": DASHBOARD_HISTORICAL_PREFIX + json.dumps(history, ensure_ascii=True, default=str),
+    }
+
+
+def request_context_message(prompt: str) -> dict[str, Any]:
+    return {
+        "role": "user",
+        "content": f"{DASHBOARD_REQUEST_PREFIX}{prompt}",
+    }
+
+
+def annotate_recent_tool_result(result: Any, current_state: dict[str, Any], tool: str) -> Any:
+    """Timestamp tool output without changing its existing top-level fields."""
+
+    if not isinstance(result, dict):
+        return result
+    annotated = dict(result)
+    latest = current_state.get("latest_tool_result")
+    observed_at = None
+    if isinstance(latest, dict) and latest.get("tool") == tool:
+        observed_at = latest.get("observed_at")
+    if observed_at is None:
+        for observation in reversed(current_state.get("latest_authoritative_observations") or []):
+            if isinstance(observation, dict) and observation.get("tool") == tool:
+                observed_at = observation.get("observed_at")
+                break
+    observed_at = observed_at or current_state.get("observed_through")
+    annotated["_dashboard_temporal"] = {
+        "section": "RECENT_TOOL_TRANSCRIPT",
+        "temporal_semantics": "tool_result_observed_in_current_run",
+        "observed_at": observed_at,
+    }
+    return annotated
+
+
+def is_dashboard_current_state_message(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_CURRENT_STATE_PREFIX)
+
+
+def is_dashboard_historical_message(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_HISTORICAL_PREFIX)
+
+
+def is_dashboard_request_message(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_REQUEST_PREFIX)
 
 
 def model_response_metrics(
