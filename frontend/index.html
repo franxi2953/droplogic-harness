@@ -493,7 +493,15 @@
               <button id="contextViewerClose" class="icon-button" type="button" aria-label="Close context viewer">×</button>
             </header>
             <div class="context-viewer-meta" id="contextViewerMeta"></div>
-            <pre id="contextViewerContent" class="context-viewer-content">Loading…</pre>
+            <div class="context-viewer-toolbar" role="toolbar" aria-label="Context view options">
+              <div class="context-viewer-view-tabs" role="tablist" aria-label="Context representation">
+                <button class="context-view-tab active" type="button" data-context-view="structured" role="tab" aria-selected="true">Inspector</button>
+                <button class="context-view-tab" type="button" data-context-view="raw" role="tab" aria-selected="false">Raw JSON</button>
+              </div>
+              <span id="contextViewerSummary" class="context-viewer-summary"></span>
+            </div>
+            <div id="contextViewerStructured" class="context-viewer-structured" role="tabpanel">Loading…</div>
+            <pre id="contextViewerContent" class="context-viewer-content" hidden>Loading…</pre>
             <footer class="context-viewer-footer">
               <a id="contextViewerOpen" href="#" target="_blank" rel="noopener">Open raw file</a>
               <button id="contextViewerCopy" class="secondary-button" type="button">Copy context</button>

@@ -75,6 +75,8 @@ const state = {
   contextViewer: {
     sample: null,
     text: "",
+    data: null,
+    view: "structured",
   },
   matrixHover: null,
   matrixSceneHitboxes: [],
@@ -3402,12 +3404,18 @@ async function openContextViewer(sample) {
   const content = $("contextViewerContent");
   const title = $("contextViewerTitle");
   const meta = $("contextViewerMeta");
+  const structured = $("contextViewerStructured");
+  const summary = $("contextViewerSummary");
   const open = $("contextViewerOpen");
-  if (!viewer || !content) return;
+  if (!viewer || !content || !structured) return;
   state.contextViewer.sample = sample;
   title.textContent = `Round ${sample.round ?? "?"} · ${sample.contextCapture.transport || "model context"}`;
   meta.textContent = `${formatByteCount(sample.contextCapture.bytes)} · ${sample.contextCapture.artifact_path}`;
   content.textContent = "Loading full context…";
+  structured.textContent = "Loading context inspector…";
+  state.contextViewer.data = null;
+  state.contextViewer.view = "structured";
+  setContextViewerView("structured");
   open.href = url;
   viewer.hidden = false;
   document.body.classList.add("context-viewer-open");
@@ -3416,14 +3424,144 @@ async function openContextViewer(sample) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const raw = await response.text();
     try {
-      content.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+      const parsed = JSON.parse(raw);
+      content.textContent = JSON.stringify(parsed, null, 2);
+      state.contextViewer.data = parsed;
+      renderContextInspector(parsed);
     } catch {
       content.textContent = raw;
+      state.contextViewer.data = raw;
+      structured.textContent = "This artifact is not JSON; switch to Raw JSON to inspect it.";
     }
+    if (summary) summary.textContent = contextViewerSummary(state.contextViewer.data);
     state.contextViewer.text = content.textContent;
   } catch (error) {
     content.textContent = `Could not load saved context: ${error.message}`;
+    structured.textContent = content.textContent;
+    if (summary) summary.textContent = "Load failed";
   }
+}
+
+function bindContextViewerControls() {
+  const viewer = $("contextViewer");
+  if (!viewer || viewer.dataset.bound === "true") return;
+  viewer.dataset.bound = "true";
+  viewer.querySelectorAll("[data-context-view]").forEach((button) => {
+    button.addEventListener("click", () => setContextViewerView(button.dataset.contextView || "structured"));
+  });
+}
+
+function setContextViewerView(view) {
+  const selected = view === "raw" ? "raw" : "structured";
+  state.contextViewer.view = selected;
+  const structured = $("contextViewerStructured");
+  const raw = $("contextViewerContent");
+  if (structured) structured.hidden = selected !== "structured";
+  if (raw) raw.hidden = selected !== "raw";
+  document.querySelectorAll(".context-view-tab[data-context-view]").forEach((button) => {
+    const active = button.dataset.contextView === selected;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function contextViewerSummary(value) {
+  if (Array.isArray(value)) return `Array · ${value.length} items`;
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    return `Object · ${keys.length} sections · ${formatTokenCount(JSON.stringify(value).length)} chars`;
+  }
+  return `${typeof value} · ${String(value ?? "").length} chars`;
+}
+
+function contextLabel(key) {
+  const text = String(key).replace(/[_-]+/g, " ").trim();
+  return text.replace(/\b\w/g, (char) => char.toUpperCase()) || "Value";
+}
+
+function contextValueType(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return `array · ${value.length}`;
+  if (typeof value === "object") return `object · ${Object.keys(value).length}`;
+  return typeof value;
+}
+
+function renderContextInspector(value) {
+  const root = $("contextViewerStructured");
+  if (!root) return;
+  root.replaceChildren();
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    const tabs = document.createElement("div");
+    tabs.className = "context-section-tabs";
+    const panels = document.createElement("div");
+    panels.className = "context-section-panels";
+    keys.forEach((key, index) => {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
+      tab.textContent = contextLabel(key);
+      tab.dataset.section = key;
+      tab.title = `${key} · ${contextValueType(value[key])}`;
+      tab.addEventListener("click", () => {
+        tabs.querySelectorAll(".context-section-tab").forEach((item) => item.classList.toggle("active", item === tab));
+        panels.querySelectorAll(".context-section-panel").forEach((item) => { item.hidden = item.dataset.section !== key; });
+      });
+      tabs.append(tab);
+      const panel = document.createElement("section");
+      panel.className = "context-section-panel";
+      panel.dataset.section = key;
+      panel.hidden = index !== 0;
+      renderContextValue(value[key], panel, 0, key);
+      panels.append(panel);
+    });
+    root.append(tabs, panels);
+    return;
+  }
+  renderContextValue(value, root, 0, "context");
+}
+
+function renderContextValue(value, parent, depth, label) {
+  if (value && typeof value === "object") {
+    const entries = Array.isArray(value) ? value.map((item, index) => [String(index), item]) : Object.entries(value);
+    const details = document.createElement("details");
+    details.className = `context-node context-node-${Array.isArray(value) ? "array" : "object"}`;
+    details.open = depth < 1;
+    const summary = document.createElement("summary");
+    summary.innerHTML = `<span class="context-node-label"></span><span class="context-node-type"></span>`;
+    summary.querySelector(".context-node-label").textContent = contextLabel(label);
+    summary.querySelector(".context-node-type").textContent = contextValueType(value);
+    details.append(summary);
+    const body = document.createElement("div");
+    body.className = "context-node-body";
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "context-empty";
+      empty.textContent = Array.isArray(value) ? "No items" : "No fields";
+      body.append(empty);
+    } else {
+      for (const [key, child] of entries) {
+        const row = document.createElement("div");
+        row.className = "context-field";
+        const fieldLabel = document.createElement("div");
+        fieldLabel.className = "context-field-label";
+        fieldLabel.textContent = Array.isArray(value) ? `[${key}]` : contextLabel(key);
+        fieldLabel.title = String(key);
+        const fieldValue = document.createElement("div");
+        fieldValue.className = "context-field-value";
+        renderContextValue(child, fieldValue, depth + 1, key);
+        row.append(fieldLabel, fieldValue);
+        body.append(row);
+      }
+    }
+    details.append(body);
+    parent.append(details);
+    return;
+  }
+  const scalar = document.createElement("div");
+  scalar.className = `context-scalar context-scalar-${value === null ? "null" : typeof value}`;
+  scalar.textContent = value === null ? "null" : String(value);
+  parent.append(scalar);
 }
 
 function closeContextViewer() {
@@ -3785,6 +3923,7 @@ function connect() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+  bindContextViewerControls();
   state.runsOpen = location.hash === "#runs";
   for (const tab of document.querySelectorAll(".tab")) {
     tab.onclick = () => setActiveTab(tab.dataset.tab);
