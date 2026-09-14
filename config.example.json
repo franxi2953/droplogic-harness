@@ -72,6 +72,7 @@
       }
     ],
     "ai_config_file": "backend/apis.local.json",
+    "max_context_tokens": 100000,
     "max_context_chars": 300000,
     "target_context_chars": 40000,
     "recent_event_target": 80,

@@ -33,6 +33,7 @@ from backend.ai_provider import (
     request_context_message,
     decode_response_event_stream,
     enforce_chat_payload_budget,
+    enforce_model_payload_budget,
     extract_chat_reasoning,
     normalized_provider_attempt_limit,
     provider_retry_metrics,
@@ -198,6 +199,71 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(payload)), 12_000)
         self.assertGreater(details["compacted_user_context_sections"], 0)
         self.assertIn("User request:\ndo the work", payload["messages"][-1]["content"])
+
+    def test_global_budget_compacts_responses_and_anthropic_payloads(self) -> None:
+        config = AiConfig(max_context_tokens=10_000)
+        current = current_state_message({"section": "CURRENT_STATE", "system_loaded": True})
+        history = historical_context_message(
+            {
+                "section": "HISTORICAL_TIMELINE",
+                "events_are_past": True,
+                "events": [
+                    {"type": "old_event", "padding": "x" * 30_000}
+                    for _index in range(4)
+                ],
+            }
+        )
+        request = request_context_message("continue safely")
+        tool = {
+            "type": "function",
+            "name": "status",
+            "description": "status tool",
+            "parameters": {"type": "object", "properties": {}},
+        }
+        payloads = [
+            {
+                "model": "gpt-5.6-sol",
+                "instructions": "dashboard instructions",
+                "input": [deepcopy(current), deepcopy(history), deepcopy(request)],
+                "tools": [deepcopy(tool)],
+            },
+            {
+                "model": "claude-opus-4-8",
+                "system": "dashboard instructions",
+                "messages": [deepcopy(current), deepcopy(history), deepcopy(request)],
+                "tools": [deepcopy(tool)],
+                "max_tokens": 8192,
+            },
+        ]
+
+        for transport, payload in zip(("responses", "anthropic_messages"), payloads):
+            details = enforce_model_payload_budget(
+                payload,
+                config,
+                chars_per_token=2.0,
+                transport=transport,
+            )
+            self.assertIsNotNone(details)
+            self.assertLessEqual(len(json.dumps(payload)), 20_000)
+            items = payload.get("input") or payload.get("messages")
+            self.assertTrue(any("CURRENT_STATE" in str(item.get("content")) for item in items))
+            self.assertTrue(any("continue safely" in str(item.get("content")) for item in items))
+            self.assertEqual(details["scope"], "global_context_budget")
+
+    def test_context_estimator_calibrates_from_returned_input_usage(self) -> None:
+        provider = AiProvider(AiConfig(active_profile="dgx", max_context_tokens=100_000))
+        payload = {"model": "dgx-auto", "messages": [{"role": "user", "content": "x" * 9_900}]}
+        metrics = {"input_tokens": 7_500}
+
+        provider.annotate_and_calibrate_context_metrics(metrics, payload)
+
+        self.assertEqual(metrics["context_estimator_chars_per_token"], 2.0)
+        self.assertEqual(metrics["measured_context_tokens"], 7_500)
+        self.assertLess(provider.context_chars_per_token(), 2.0)
+        self.assertEqual(
+            metrics["next_context_estimator_chars_per_token"],
+            round(provider.context_chars_per_token(), 4),
+        )
 
     def test_chat_transcript_is_bounded_and_keeps_recent_tool_pair(self) -> None:
         messages = [

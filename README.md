@@ -170,6 +170,7 @@ Put one gateway profile in `backend/apis.local.json`:
 ```json
 {
   "active_profile": "dgx-gateway",
+  "max_context_tokens": 100000,
   "api_keys": {
     "dgx": "EMPTY"
   },
@@ -182,7 +183,6 @@ Put one gateway profile in `backend/apis.local.json`:
       "provider_name": "dgx",
       "wire_api": "chat_completions",
       "reasoning_effort": "high",
-      "max_context_tokens": 100000,
       "chat_template_kwargs": {
         "enable_thinking": true,
         "preserve_thinking": true
@@ -192,6 +192,12 @@ Put one gateway profile in `backend/apis.local.json`:
   ]
 }
 ```
+
+`max_context_tokens` is dashboard-wide: it applies equally to DGX, GPT-5.6,
+and Claude profiles. The dashboard estimates the complete serialized request
+(instructions, guides, tools, state and history), compacts before sending when
+needed, and conservatively recalibrates its estimate from each provider's
+returned input-token usage.
 
 For a local vLLM server with no authentication, keep the `EMPTY` placeholder
 shown above; the Dashboard requires a non-empty key so the provider is

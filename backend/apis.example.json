@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "active_profile": "dgx-gateway",
+  "max_context_tokens": 100000,
   "api_keys": {
     "dgx": "EMPTY",
     "codex": "",
@@ -15,7 +16,6 @@
       "provider_name": "dgx",
       "wire_api": "chat_completions",
       "reasoning_effort": "high",
-      "max_context_tokens": 100000,
       "chat_template_kwargs": {
         "enable_thinking": true,
         "preserve_thinking": true

@@ -88,11 +88,13 @@ class AiConfig:
     ai_auth_file: str = "backend/ai_auth.local.json"
     active_profile: str | None = None
     profiles: list[AiProfile] = field(default_factory=list)
-    # Optional per-profile total input budget. The provider adapter reserves
-    # space for instructions and tool schemas before retaining chat history.
-    max_context_tokens: int | None = None
-    # The cockpit budgets model context in characters. Use ~4 chars/token as
-    # a conservative conversion, and keep agent turns below provider edge cases.
+    # Authoritative dashboard-wide input budget. Every provider profile uses
+    # the same ceiling so switching from DGX to a larger cloud model cannot
+    # silently grow requests beyond the smallest supported context window.
+    max_context_tokens: int | None = 100_000
+    # Pre-budget cap used while constructing the event snapshot. The complete
+    # serialized provider request is checked again against max_context_tokens;
+    # that final token budget is authoritative.
     max_context_chars: int = 300_000
     target_context_chars: int = 40_000
     recent_event_target: int = 80
@@ -215,7 +217,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
             max_context_tokens=(
                 int(ai_raw["max_context_tokens"])
                 if ai_raw.get("max_context_tokens") is not None
-                else None
+                else AiConfig().max_context_tokens
             ),
             max_context_chars=int(ai_raw.get("max_context_chars", 300_000)),
             target_context_chars=int(ai_raw.get("target_context_chars", 40_000)),
@@ -618,10 +620,16 @@ def select_ai_profile(
     ai.reasoning_effort = profile.reasoning_effort
     ai.reasoning_summary = profile.reasoning_summary
     ai.reasoning_context = profile.reasoning_context
-    ai.max_context_tokens = profile.max_context_tokens
+    # max_context_tokens is a dashboard-wide ceiling, not active-profile
+    # state. A profile may advertise a tighter model limit, but selecting a
+    # profile must never remove or enlarge the common dashboard budget.
     ai.chat_template_kwargs = dict(profile.chat_template_kwargs)
     ai.api_key = profile.api_key
-    return ai_profile_public(profile, active=True)
+    return ai_profile_public(
+        profile,
+        active=True,
+        dashboard_max_context_tokens=ai.max_context_tokens,
+    )
 
 
 def find_ai_profile(ai: AiConfig, profile_id: str | None) -> AiProfile | None:
@@ -635,13 +643,24 @@ def find_ai_profile_in_list(profiles: list[AiProfile], profile_id: str | None) -
 
 
 def ai_profiles_public(ai: AiConfig) -> list[dict[str, Any]]:
-    return [ai_profile_public(profile, active=profile.id == ai.active_profile) for profile in ai.profiles]
+    return [
+        ai_profile_public(
+            profile,
+            active=profile.id == ai.active_profile,
+            dashboard_max_context_tokens=ai.max_context_tokens,
+        )
+        for profile in ai.profiles
+    ]
 
 
 def active_ai_profile_public(ai: AiConfig) -> dict[str, Any]:
     profile = find_ai_profile(ai, ai.active_profile)
     if profile is not None:
-        return ai_profile_public(profile, active=True)
+        return ai_profile_public(
+            profile,
+            active=True,
+            dashboard_max_context_tokens=ai.max_context_tokens,
+        )
     return {
         "id": ai.active_profile,
         "label": ai.model or "AI",
@@ -660,7 +679,16 @@ def active_ai_profile_public(ai: AiConfig) -> dict[str, Any]:
     }
 
 
-def ai_profile_public(profile: AiProfile, active: bool = False) -> dict[str, Any]:
+def ai_profile_public(
+    profile: AiProfile,
+    active: bool = False,
+    dashboard_max_context_tokens: int | None = None,
+) -> dict[str, Any]:
+    limits = [
+        int(value)
+        for value in (dashboard_max_context_tokens, profile.max_context_tokens)
+        if isinstance(value, (int, float)) and int(value) > 0
+    ]
     return {
         "id": profile.id,
         "label": profile.label,
@@ -671,7 +699,9 @@ def ai_profile_public(profile: AiProfile, active: bool = False) -> dict[str, Any
         "reasoning_effort": profile.reasoning_effort,
         "reasoning_summary": profile.reasoning_summary,
         "reasoning_context": profile.reasoning_context,
-        "max_context_tokens": profile.max_context_tokens,
+        "max_context_tokens": min(limits) if limits else None,
+        "dashboard_max_context_tokens": dashboard_max_context_tokens,
+        "profile_max_context_tokens": profile.max_context_tokens,
         "chat_template_kwargs": dict(profile.chat_template_kwargs),
         "api_key_id": profile.api_key_id,
         "configured": ai_profile_configured(profile),

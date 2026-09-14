@@ -70,7 +70,8 @@ class CockpitConfigTests(unittest.TestCase):
         self.assertEqual(profile["base_url"], "http://DGX_HOST:4000/v1")
         self.assertEqual(profile["model"], "dgx-auto")
         self.assertEqual(profile["wire_api"], "chat_completions")
-        self.assertEqual(profile["max_context_tokens"], 100_000)
+        self.assertEqual(example["max_context_tokens"], 100_000)
+        self.assertNotIn("max_context_tokens", profile)
         dgx_profiles = [item for item in example["profiles"] if item["id"].startswith("dgx-")]
         self.assertEqual([item["id"] for item in dgx_profiles], ["dgx-gateway"])
         self.assertEqual([item["model"] for item in dgx_profiles], ["dgx-auto"])
@@ -232,7 +233,7 @@ class CockpitConfigTests(unittest.TestCase):
             {"enable_thinking": True, "preserve_thinking": True},
         )
 
-    def test_profile_context_limit_is_selected_without_leaking_to_other_profiles(self) -> None:
+    def test_dashboard_context_limit_applies_to_every_profile(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.json"
             config_path.write_text("{}", encoding="utf-8")
@@ -241,6 +242,7 @@ class CockpitConfigTests(unittest.TestCase):
                 json.dumps(
                     {
                         "active_profile": "dgx",
+                        "max_context_tokens": 100000,
                         "api_keys": {"dgx": "EMPTY", "cloud": "secret"},
                         "profiles": [
                             {
@@ -249,7 +251,6 @@ class CockpitConfigTests(unittest.TestCase):
                                 "base_url": "https://ml.example/v1",
                                 "model": "dgx-auto",
                                 "wire_api": "chat_completions",
-                                "max_context_tokens": 100000,
                                 "api_key_id": "dgx",
                             },
                             {
@@ -279,8 +280,8 @@ class CockpitConfigTests(unittest.TestCase):
         self.assertEqual(config.ai.max_context_tokens, 100_000)
         self.assertEqual(active_ai_profile_public(config.ai)["max_context_tokens"], 100_000)
         select_ai_profile(config.ai, "cloud")
-        self.assertIsNone(config.ai.max_context_tokens)
-        self.assertIsNone(active_ai_profile_public(config.ai)["max_context_tokens"])
+        self.assertEqual(config.ai.max_context_tokens, 100_000)
+        self.assertEqual(active_ai_profile_public(config.ai)["max_context_tokens"], 100_000)
 
     def test_unified_apis_file_is_single_source_for_profiles_and_keys(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

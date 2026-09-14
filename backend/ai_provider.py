@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 import re
 import json
 import time
+from math import ceil
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,8 +42,10 @@ MAX_ACTIVE_TOOL_OUTPUT_BATCH_CHARS = 6_000
 MIN_ACTIVE_TOOL_OUTPUT_CHARS = 500
 MAX_CHAT_TRANSCRIPT_CHARS = 220_000
 CHAT_TRANSCRIPT_RECENT_MESSAGES = 10
-CHAT_CONTEXT_CHARS_PER_TOKEN = 2
-CHAT_CONTEXT_REQUEST_RESERVE_CHARS = 8_000
+DEFAULT_CONTEXT_CHARS_PER_TOKEN = 2.0
+MIN_CONTEXT_CHARS_PER_TOKEN = 1.0
+MAX_CONTEXT_CHARS_PER_TOKEN = 4.0
+CONTEXT_CALIBRATION_SAFETY_FACTOR = 0.95
 RESPONSE_CONTEXT_SCHEMA_VERSION = 1
 MAX_RESPONSE_CONTEXT_CHARS = 100_000
 MIN_RESPONSE_CONTEXT_CHARS = 20_000
@@ -178,61 +181,106 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
     return removed
 
 
-def chat_request_char_limit(config: AiConfig) -> int | None:
-    """Translate a configured token limit into a conservative JSON request budget."""
+def effective_context_token_limit(config: AiConfig) -> int | None:
+    """Return the common dashboard ceiling, optionally tightened by a profile."""
     try:
-        max_context_tokens = int(config.max_context_tokens or 0)
+        dashboard_limit = int(config.max_context_tokens or 0)
     except (TypeError, ValueError):
-        max_context_tokens = 0
-    if max_context_tokens <= 0:
+        dashboard_limit = 0
+    profile = next(
+        (item for item in config.profiles if item.id == config.active_profile),
+        None,
+    )
+    try:
+        profile_limit = int(profile.max_context_tokens or 0) if profile is not None else 0
+    except (TypeError, ValueError):
+        profile_limit = 0
+    limits = [value for value in (dashboard_limit, profile_limit) if value > 0]
+    if not limits:
         return None
-    return max_context_tokens * CHAT_CONTEXT_CHARS_PER_TOKEN - CHAT_CONTEXT_REQUEST_RESERVE_CHARS
+    return min(limits)
 
 
-def enforce_chat_payload_budget(payload: dict[str, Any], config: AiConfig) -> dict[str, Any] | None:
-    """Compact dashboard-owned chat history before it reaches the gateway."""
-    request_limit = chat_request_char_limit(config)
-    messages = payload.get("messages")
-    if request_limit is None or not isinstance(messages, list):
+def normalized_context_chars_per_token(value: float | int | None) -> float:
+    try:
+        parsed = float(value or DEFAULT_CONTEXT_CHARS_PER_TOKEN)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_CONTEXT_CHARS_PER_TOKEN
+    return max(MIN_CONTEXT_CHARS_PER_TOKEN, min(MAX_CONTEXT_CHARS_PER_TOKEN, parsed))
+
+
+def payload_context_items(payload: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]] | None]:
+    for key in ("input", "messages"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return key, value
+    return None, None
+
+
+def enforce_model_payload_budget(
+    payload: dict[str, Any],
+    config: AiConfig,
+    chars_per_token: float = DEFAULT_CONTEXT_CHARS_PER_TOKEN,
+    transport: str | None = None,
+) -> dict[str, Any] | None:
+    """Apply one dashboard-owned context budget to every provider transport."""
+    token_limit = effective_context_token_limit(config)
+    items_key, items = payload_context_items(payload)
+    if token_limit is None or items_key is None or items is None:
         return None
+    chars_per_token = normalized_context_chars_per_token(chars_per_token)
+    request_limit = max(1, int(token_limit * chars_per_token))
     before = encoded_json_length(payload)
     if before <= request_limit:
         return None
 
     fixed_payload = dict(payload)
-    fixed_payload["messages"] = []
+    fixed_payload[items_key] = []
     fixed_chars = encoded_json_length(fixed_payload)
-    message_limit = request_limit - fixed_chars
-    if message_limit < 4_000:
+    item_limit = request_limit - fixed_chars
+    if item_limit < 4_000:
         raise RuntimeError(
             "Configured AI context budget is too small for the current MCP tool schemas. "
-            f"Request limit: {request_limit} chars; non-message payload: {fixed_chars} chars."
+            f"Request limit: {request_limit} chars; non-history payload: {fixed_chars} chars."
         )
 
-    # Dashboard context is structured JSON, so compact it structurally before
-    # dropping complete historical chat turns.
+    # Priority order: preserve instructions/tools, authoritative CURRENT_STATE,
+    # CURRENT_USER_REQUEST and recent tool causality; compact old historical
+    # events first, then remove older transcript turns.
     compacted_context_sections = compact_input_user_contexts(
-        messages,
-        target_chars=max(4_000, message_limit // 2),
+        items,
+        target_chars=max(4_000, item_limit // 2),
     )
-    removed_messages = compact_chat_transcript(messages, max_chars=message_limit)
+    compacted_tool_history = compact_consumed_tool_history(items)
+    removed_messages = compact_chat_transcript(items, max_chars=item_limit)
     after = encoded_json_length(payload)
     if after > request_limit:
         raise RuntimeError(
             "Dashboard could not fit the request within the configured AI context budget. "
-            f"Request: {after} chars; limit: {request_limit} chars."
+            f"Estimated input: {estimate_tokens_from_chars(after, chars_per_token)} tokens; "
+            f"limit: {token_limit} tokens."
         )
     return {
-        "scope": "chat_context_budget",
-        "message": "Dashboard compacted chat context before the provider request.",
-        "max_context_tokens": config.max_context_tokens,
+        "scope": "global_context_budget",
+        "message": "Dashboard compacted the complete provider payload before sending it.",
+        "transport": transport,
+        "max_context_tokens": token_limit,
+        "chars_per_token": chars_per_token,
+        "estimated_tokens_before": estimate_tokens_from_chars(before, chars_per_token),
+        "estimated_tokens_after": estimate_tokens_from_chars(after, chars_per_token),
         "estimated_chars_before": before,
         "estimated_chars_after": after,
         "request_char_limit": request_limit,
-        "message_char_limit": message_limit,
+        "message_char_limit": item_limit,
         "compacted_user_context_sections": compacted_context_sections,
+        "compacted_prior_tool_history": compacted_tool_history,
         "removed_messages": removed_messages,
     }
+
+
+# Compatibility name retained for downstream imports and older tests.
+def enforce_chat_payload_budget(payload: dict[str, Any], config: AiConfig) -> dict[str, Any] | None:
+    return enforce_model_payload_budget(payload, config, transport="chat_completions")
 
 
 @dataclass
@@ -364,6 +412,63 @@ class AiProvider:
     def __init__(self, config: AiConfig):
         self.config = config
         self._response_context_sessions: dict[str, ResponseContextSession] = {}
+        self._context_chars_per_token: dict[str, float] = {}
+
+    def context_estimator_key(self) -> str:
+        return "|".join(
+            str(value or "")
+            for value in (
+                self.config.active_profile,
+                self.config.wire_api,
+                self.config.base_url,
+                self.config.model,
+            )
+        )
+
+    def context_chars_per_token(self) -> float:
+        return self._context_chars_per_token.get(
+            self.context_estimator_key(),
+            DEFAULT_CONTEXT_CHARS_PER_TOKEN,
+        )
+
+    def enforce_context_budget(
+        self,
+        payload: dict[str, Any],
+        transport: str,
+    ) -> dict[str, Any] | None:
+        return enforce_model_payload_budget(
+            payload,
+            self.config,
+            chars_per_token=self.context_chars_per_token(),
+            transport=transport,
+        )
+
+    def annotate_and_calibrate_context_metrics(
+        self,
+        metrics: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> None:
+        """Use one estimator for preflight, UI telemetry and later requests."""
+        request_chars = encoded_json_length(payload)
+        chars_per_token = self.context_chars_per_token()
+        estimated_tokens = estimate_tokens_from_chars(request_chars, chars_per_token)
+        measured_tokens = measured_context_tokens(metrics)
+        metrics["request_chars"] = request_chars
+        metrics["estimated_context_tokens"] = estimated_tokens
+        metrics["context_estimator_chars_per_token"] = round(chars_per_token, 4)
+        metrics["context_token_limit"] = effective_context_token_limit(self.config)
+        metrics["measured_context_tokens"] = measured_tokens
+        if measured_tokens is None or measured_tokens <= 0:
+            return
+        observed = request_chars / measured_tokens
+        calibrated = normalized_context_chars_per_token(
+            min(chars_per_token, observed * CONTEXT_CALIBRATION_SAFETY_FACTOR)
+        )
+        self._context_chars_per_token[self.context_estimator_key()] = calibrated
+        metrics["observed_context_chars_per_token"] = round(observed, 4)
+        metrics["next_context_estimator_chars_per_token"] = round(calibrated, 4)
+        if estimated_tokens is not None:
+            metrics["context_estimation_error_tokens"] = estimated_tokens - measured_tokens
 
     def response_context_session(
         self,
@@ -775,6 +880,10 @@ class AiProvider:
         if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
             apply_reasoning_options(payload, self.config)
 
+        compaction_details = self.enforce_context_budget(payload, "responses")
+        if compaction_details is not None and on_context_compacted is not None:
+            await on_context_compacted(compaction_details)
+
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "responses")
         request_started = time.monotonic()
         data = await self._post_response(
@@ -792,6 +901,7 @@ class AiProvider:
                 elapsed_seconds=time.monotonic() - request_started,
                 payload=payload,
             )
+            self.annotate_and_calibrate_context_metrics(metrics, payload)
             if context_capture:
                 metrics["context_capture"] = context_capture
             metrics["response_context"] = dict(response_context_meta)
@@ -882,6 +992,9 @@ class AiProvider:
             apply_response_context_options(followup, self.config)
             if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
                 apply_reasoning_options(followup, self.config)
+            compaction_details = self.enforce_context_budget(followup, "responses")
+            if compaction_details is not None and on_context_compacted is not None:
+                await on_context_compacted(compaction_details)
             round_index += 1
             context_capture = await capture_context_payload(on_context_capture, followup, round_index, "responses")
             request_started = time.monotonic()
@@ -901,6 +1014,7 @@ class AiProvider:
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=followup,
                 )
+                self.annotate_and_calibrate_context_metrics(metrics, followup)
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
                 await on_model_response(metrics)
@@ -1003,7 +1117,7 @@ class AiProvider:
         if session_key:
             payload["user"] = session_key
         apply_chat_options(payload, self.config)
-        compaction_details = enforce_chat_payload_budget(payload, self.config)
+        compaction_details = self.enforce_context_budget(payload, "chat_completions")
         if compaction_details is not None and on_context_compacted is not None:
             await on_context_compacted(compaction_details)
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "chat_completions")
@@ -1023,6 +1137,7 @@ class AiProvider:
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=payload,
                 )
+            self.annotate_and_calibrate_context_metrics(metrics, payload)
             if context_capture:
                 metrics["context_capture"] = context_capture
             await on_model_response(metrics)
@@ -1113,7 +1228,7 @@ class AiProvider:
             if session_key:
                 followup["user"] = session_key
             apply_chat_options(followup, self.config)
-            compaction_details = enforce_chat_payload_budget(followup, self.config)
+            compaction_details = self.enforce_context_budget(followup, "chat_completions")
             if compaction_details is not None and on_context_compacted is not None:
                 await on_context_compacted(compaction_details)
             round_index += 1
@@ -1135,6 +1250,7 @@ class AiProvider:
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=followup,
                 )
+                self.annotate_and_calibrate_context_metrics(metrics, followup)
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
                 if context_capture:
@@ -1210,6 +1326,9 @@ class AiProvider:
             "max_tokens": 8192,
         }
         apply_anthropic_options(payload, self.config)
+        compaction_details = self.enforce_context_budget(payload, "anthropic_messages")
+        if compaction_details is not None and on_context_compacted is not None:
+            await on_context_compacted(compaction_details)
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "anthropic_messages")
         request_started = time.monotonic()
         data = await self._post_anthropic_message(
@@ -1227,6 +1346,7 @@ class AiProvider:
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=payload,
                 )
+            self.annotate_and_calibrate_context_metrics(metrics, payload)
             if context_capture:
                 metrics["context_capture"] = context_capture
             await on_model_response(metrics)
@@ -1299,6 +1419,9 @@ class AiProvider:
                 "max_tokens": 8192,
             }
             apply_anthropic_options(followup, self.config)
+            compaction_details = self.enforce_context_budget(followup, "anthropic_messages")
+            if compaction_details is not None and on_context_compacted is not None:
+                await on_context_compacted(compaction_details)
             round_index += 1
             context_capture = await capture_context_payload(on_context_capture, followup, round_index, "anthropic_messages")
             request_started = time.monotonic()
@@ -1318,6 +1441,7 @@ class AiProvider:
                     elapsed_seconds=time.monotonic() - request_started,
                     payload=followup,
                 )
+                self.annotate_and_calibrate_context_metrics(metrics, followup)
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
                 if context_capture:
@@ -2484,14 +2608,35 @@ def provider_retry_metrics(data: dict[str, Any], elapsed_seconds: float) -> dict
     }
 
 
-def estimate_tokens_from_chars(chars: int | float | None) -> int | None:
+def measured_context_tokens(metrics: dict[str, Any]) -> int | None:
+    """Normalize provider prompt usage for estimator calibration."""
+    values = [metrics.get("input_tokens")]
+    # Anthropic reports cached prompt portions separately. OpenAI-compatible
+    # providers include cached tokens in prompt_tokens, so only add the
+    # Anthropic-specific fields when present.
+    if metrics.get("cache_read_input_tokens") is not None or metrics.get("cache_creation_input_tokens") is not None:
+        values.extend(
+            [
+                metrics.get("cache_read_input_tokens"),
+                metrics.get("cache_creation_input_tokens"),
+            ]
+        )
+    known = [int(value) for value in values if isinstance(value, (int, float))]
+    return sum(known) if known else None
+
+
+def estimate_tokens_from_chars(
+    chars: int | float | None,
+    chars_per_token: float = DEFAULT_CONTEXT_CHARS_PER_TOKEN,
+) -> int | None:
     try:
         value = int(chars or 0)
     except (TypeError, ValueError):
         return None
     if value <= 0:
         return None
-    return max(1, (value + 3) // 4)
+    ratio = normalized_context_chars_per_token(chars_per_token)
+    return max(1, ceil(value / ratio))
 
 
 def count_input_images(payload: Any) -> int:
