@@ -91,7 +91,7 @@ class AiConfig:
     # Authoritative dashboard-wide input budget. Every provider profile uses
     # the same ceiling so switching from DGX to a larger cloud model cannot
     # silently grow requests beyond the smallest supported context window.
-    max_context_tokens: int | None = 100_000
+    max_context_tokens: int | None = 122_000
     # Pre-budget cap used while constructing the event snapshot. The complete
     # serialized provider request is checked again against max_context_tokens;
     # that final token budget is authoritative.

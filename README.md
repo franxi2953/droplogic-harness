@@ -170,7 +170,7 @@ Put one gateway profile in `backend/apis.local.json`:
 ```json
 {
   "active_profile": "dgx-gateway",
-  "max_context_tokens": 100000,
+  "max_context_tokens": 122000,
   "api_keys": {
     "dgx": "EMPTY"
   },

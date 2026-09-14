@@ -70,7 +70,7 @@ class CockpitConfigTests(unittest.TestCase):
         self.assertEqual(profile["base_url"], "http://DGX_HOST:4000/v1")
         self.assertEqual(profile["model"], "dgx-auto")
         self.assertEqual(profile["wire_api"], "chat_completions")
-        self.assertEqual(example["max_context_tokens"], 100_000)
+        self.assertEqual(example["max_context_tokens"], 122_000)
         self.assertNotIn("max_context_tokens", profile)
         dgx_profiles = [item for item in example["profiles"] if item["id"].startswith("dgx-")]
         self.assertEqual([item["id"] for item in dgx_profiles], ["dgx-gateway"])

@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "active_profile": "dgx-gateway",
-  "max_context_tokens": 100000,
+  "max_context_tokens": 122000,
   "api_keys": {
     "dgx": "EMPTY",
     "codex": "",
