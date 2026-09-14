@@ -1608,6 +1608,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         if msg_type == "get_status":
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
+        if msg_type == "get_live":
+            # The dedicated live socket is preferred, but deployments behind a
+            # single reverse-proxy/tunnel port may not expose it.  Allow the
+            # main dashboard socket to recover the latest snapshot as a
+            # explicit fallback for the latest snapshot.
+            if self.live:
+                await self.safe_send(websocket, {"type": "live", "live": self.live})
+            return
 
         if msg_type == "list_runs":
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
@@ -1710,6 +1718,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 objective=objective,
                 previous_status=previous.get("status"),
             )
+            # Publish the authoritative goal state before starting model work.
+            # Agent startup can take several seconds (or fail), and the UI
+            # should not remain in the grey "No goal" state while that happens.
+            await self.broadcast_json({"type": "status", "status": self.status()})
             if message.get("start_agent"):
                 await self.start_agent_task(websocket, objective, event_type="agent_prompt")
                 return

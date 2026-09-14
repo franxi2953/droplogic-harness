@@ -146,6 +146,47 @@ class LiveWebSocketDisconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(socket, app.live_clients)
 
 
+class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_status_is_published_before_agent_start(self) -> None:
+        class Socket:
+            async def send(self, payload: str) -> None:
+                messages.append(json.loads(payload))
+
+        messages: list[dict[str, object]] = []
+        order: list[str] = []
+        app = object.__new__(CockpitApp)
+        app.goal_status = lambda: {
+            "objective": "move the droplet",
+            "status": "active",
+        }
+        app.status = lambda: {"goal": app.goal_status()}
+
+        async def record(event_type: str, **fields: object) -> dict[str, object]:
+            order.append("record")
+            return {"type": event_type, **fields}
+
+        async def broadcast(payload: dict[str, object]) -> None:
+            order.append("broadcast")
+            messages.append(payload)
+
+        async def start_agent(*args: object, **kwargs: object) -> None:
+            order.append("start_agent")
+
+        app.record = record
+        app.broadcast_json = broadcast
+        app.start_agent_task = start_agent
+        app.now = "Idle"
+
+        await app.handle_message(
+            Socket(),
+            {"type": "goal_set", "objective": "move the droplet", "start_agent": True},
+        )
+
+        self.assertEqual(order, ["record", "broadcast", "start_agent"])
+        self.assertEqual(messages[0]["type"], "status")
+        self.assertEqual(messages[0]["status"]["goal"]["status"], "active")
+
+
 class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_list_tools_retries_without_restarting_mcp(self) -> None:
         class FakeSession:

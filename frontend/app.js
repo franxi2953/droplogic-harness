@@ -38,6 +38,7 @@ const state = {
   wsLastHeartbeatAt: 0,
   liveWsLastMessageAt: 0,
   liveWsLastHeartbeatAt: 0,
+  lastLiveFallbackRequestAt: 0,
   events: [],
   eventKeys: new Set(),
   eventWindow: {
@@ -2099,6 +2100,19 @@ function setGoalFromPrompt() {
     });
     return;
   }
+  // Reflect the requested state immediately.  The server will shortly send
+  // the authoritative status (and reconcile this optimistic value), but an
+  // agent startup/model round must not leave the goal strip looking inactive.
+  state.status = {
+    ...(state.status || {}),
+    goal: {
+      ...(state.status?.goal || {}),
+      objective: trimmed,
+      status: "active",
+      updated_at: new Date().toISOString(),
+    },
+  };
+  renderGoalStrip();
   send({ type: "goal_set", objective: trimmed, start_agent: true });
   input.value = "";
 }
@@ -3351,12 +3365,28 @@ function connectLive() {
     }
     if (state.liveWsReconnectTimer) window.clearTimeout(state.liveWsReconnectTimer);
     state.liveWsReconnectTimer = window.setTimeout(connectLive, 1000);
+    // Recover through the main socket when a tunnel/proxy does not expose
+    // the auxiliary live port.  This is throttled by the watchdog below.
+    requestLiveFallbackSnapshot();
   };
   ws.onmessage = (message) => {
     state.liveWsLastMessageAt = Date.now();
-    const data = JSON.parse(message.data);
-    handleRealtimeMessage(data);
-  };
+    try {
+      const data = JSON.parse(message.data);
+      handleRealtimeMessage(data);
+    } catch {
+      // Ignore a malformed frame and keep the live channel alive; the next
+      // heartbeat/fallback snapshot will restore a complete state.
+    }
+};
+}
+
+function requestLiveFallbackSnapshot(force = false) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (!force && now - Number(state.lastLiveFallbackRequestAt || 0) < 5000) return;
+  state.lastLiveFallbackRequestAt = now;
+  try { send({ type: "get_live" }); } catch {}
 }
 
 function contextArtifactUrl(sample) {
@@ -3655,6 +3685,8 @@ function ensureRealtimeWatchdogs() {
       ) {
         closeStaleSocket(state.liveWs, 4001, "dashboard live websocket stale");
       }
+    } else {
+      requestLiveFallbackSnapshot();
     }
   }, 1000);
 }
@@ -5840,6 +5872,9 @@ function applyLiveFrame(data) {
     ensureStreamerLevelsLiveLoop();
     if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
   }
+  // Keep matrix/state panels in sync even when a frame arrives on the live
+  // socket between scheduled render ticks.
+  scheduleLiveOnlyRender();
 }
 
 function applyLiveScene(data) {
