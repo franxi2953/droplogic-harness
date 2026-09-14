@@ -771,54 +771,6 @@ class AiProvider:
             "tools": response_tools,
             "tool_choice": "auto",
         }
-        response_session = self.response_context_session(
-            response_session_key,
-            response_session_path,
-            response_session_profile_id,
-        )
-        response_context_limit = response_context_char_limit(response_context_max_chars)
-        response_context_meta: dict[str, Any] = {
-            "enabled": response_session is not None,
-            "profile_id": response_session.profile_id if response_session else None,
-            "reasoning_context": self.config.reasoning_context,
-            "retains_prior_user_requests": self.config.reasoning_context != "all_turns",
-            "loaded_from_disk": bool(response_session and response_session.loaded_from_disk),
-            "prior_item_count": len(response_session.items) if response_session else 0,
-            "prior_chars": encoded_json_length(response_session.items) if response_session else 0,
-            "previous_response_id": response_session.last_response_id if response_session else None,
-            "max_chars": response_context_limit,
-            "reused": bool(response_session and response_session.items),
-            "reset_reason": None,
-            "compaction_strategy": context_compaction_strategy(self.config),
-            "native_compaction_threshold": (
-                self.config.native_response_compaction_threshold
-                if context_compaction_strategy(self.config) == "dashboard+native_responses"
-                else None
-            ),
-            "preflight_compacted_tool_history": 0,
-            "preflight_compacted_tool_outputs": 0,
-        }
-        input_list: list[dict[str, Any]] = deepcopy(response_session.items) if response_session else []
-        if response_session and response_context_meta["prior_chars"] > response_context_limit:
-            input_list = []
-            response_session.items = []
-            response_context_meta["reused"] = False
-            response_context_meta["reset_reason"] = "response_context_budget_exceeded_before_request"
-        elif input_list:
-            response_context_meta["preflight_compacted_tool_history"] = compact_consumed_tool_history(input_list)
-            response_context_meta["preflight_compacted_tool_outputs"] = await compact_consumed_tool_outputs(
-                input_list,
-                max_chars=max_tool_output_chars,
-                on_context_compacted=on_context_compacted,
-            )
-        input_list.append(context_input)
-        payload = {
-            "model": self.config.model,
-            "instructions": effective_instructions,
-            "input": input_list,
-            "tools": response_tools,
-            "tool_choice": "auto",
-        }
         apply_response_context_options(payload, self.config)
         if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
             apply_reasoning_options(payload, self.config)
@@ -2083,14 +2035,12 @@ def preview_response_body(body: str, limit: int = 220) -> str:
     return f"{text[:limit].rstrip()}... [truncated; {len(text)} chars]"
 
 
-def response_stream_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Enable Responses SSE without mutating the caller's reusable retry payload."""
-    streamed = deepcopy(payload)
-    streamed["stream"] = True
-    return streamed
+def _duplicate_response_stream_payload_removed(payload: dict[str, Any]) -> dict[str, Any]:
+    """Compatibility alias retained only to avoid duplicate public definitions."""
+    return response_stream_payload(payload)
 
 
-async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, Any]:
+async def _duplicate_decode_response_event_stream_removed(lines: AsyncIterable[str]) -> dict[str, Any]:
     """Return the canonical Response object from an OpenAI Responses SSE stream."""
     latest_response: dict[str, Any] | None = None
     async for raw_line in lines:
@@ -3225,76 +3175,6 @@ def next_guides_metadata(data: dict[str, Any]) -> dict[str, Any]:
             path = item.strip().replace("\\", "/")
             if path not in paths:
                 paths.append(path)
-        return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
-    return {"next_guides": [], "next_guides_status": "missing", "next_guides_source": None}
-
-
-NEXT_GUIDES_METADATA_PATTERN = re.compile(r"(?im)^\s*NEXT_GUIDES\s*:\s*(\[[^\r\n]*\])\s*$")
-
-
-def next_guides_metadata(data: dict[str, Any]) -> dict[str, Any]:
-    """Normalize guide declarations exposed by DGX, Responses, Chat, or Claude."""
-    direct_candidates: list[tuple[Any, str]] = []
-    containers: list[tuple[dict[str, Any], str]] = [(data, "provider_metadata")]
-    if isinstance(data.get("dgx_routing"), dict):
-        containers.append((data["dgx_routing"], "dgx_routing"))
-        if isinstance(data["dgx_routing"].get("handoff"), dict):
-            containers.append((data["dgx_routing"]["handoff"], "dgx_handoff"))
-    message = None
-    choices = data.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        message = choices[0].get("message")
-    if isinstance(message, dict):
-        containers.append((message, "native_response"))
-    for output in data.get("output", []) or []:
-        if isinstance(output, dict):
-            containers.append((output, "native_response"))
-            for content in output.get("content", []) or []:
-                if isinstance(content, dict):
-                    containers.append((content, "native_response"))
-    for container, source in containers:
-        for key in ("next_guides", "guide_paths"):
-            if key in container:
-                direct_candidates.append((container.get(key), source))
-    for value, source in direct_candidates:
-        if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
-            paths: list[str] = []
-            for item in value:
-                path = item.strip().replace("\\", "/")
-                if path not in paths:
-                    paths.append(path)
-            return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
-        if value is not None:
-            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
-    text_candidates: list[tuple[str, str]] = []
-    for container, source in containers:
-        for key in ("content", "text", "reasoning_content", "reasoning", "thinking"):
-            value = container.get(key)
-            if isinstance(value, str) and value.strip():
-                text_candidates.append((value, source))
-            elif isinstance(value, list):
-                for item in value:
-                    if not isinstance(item, dict):
-                        continue
-                    for nested_key in ("text", "thinking", "reasoning_content", "reasoning"):
-                        nested = item.get(nested_key)
-                        if isinstance(nested, str) and nested.strip():
-                            text_candidates.append((nested, source))
-    for value, source in text_candidates:
-        matches = NEXT_GUIDES_METADATA_PATTERN.findall(value)
-        if not matches:
-            continue
-        try:
-            parsed = json.loads(matches[-1])
-        except json.JSONDecodeError:
-            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
-        if not isinstance(parsed, list) or not all(isinstance(item, str) and item.strip() for item in parsed):
-            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
-        paths = []
-        for item in parsed:
-            guide_path = item.strip().replace("\\", "/")
-            if guide_path not in paths:
-                paths.append(guide_path)
         return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
     return {"next_guides": [], "next_guides_status": "missing", "next_guides_source": None}
 

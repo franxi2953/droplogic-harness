@@ -739,7 +739,7 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["missing_guide_paths"], ["agent-guide/11-temperature.md"])
         self.assertEqual(state["paths"], [])
 
-    def test_melting_capture_defaults_to_microscope_mode_and_both_channels(self) -> None:
+    def test_melting_capture_arguments_are_not_rewritten_by_dashboard(self) -> None:
         app = object.__new__(CockpitApp)
         app.goal_status = lambda: {
             "objective": "Run a melting curve with Brightfield and FAM images at every step.",
@@ -750,12 +750,10 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
             {"start_c": 25, "end_c": 55, "capture_mode": "whole_chip_camera"},
         )
 
-        self.assertEqual(arguments["capture_mode"], "droplets")
-        self.assertEqual(arguments["channels"], ["Brightfield", "FAM"])
-        self.assertEqual(arguments["capture_source"], "pause_streamer")
-        self.assertIn("capture_mode", overrides)
-        self.assertIn("channels", overrides)
-        self.assertIn("capture_source", overrides)
+        self.assertEqual(arguments["capture_mode"], "whole_chip_camera")
+        self.assertNotIn("channels", arguments)
+        self.assertNotIn("capture_source", arguments)
+        self.assertEqual(overrides, {})
 
     def test_persisted_droplet_capture_uses_direct_microscope_source(self) -> None:
         app = object.__new__(CockpitApp)
