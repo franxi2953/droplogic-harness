@@ -2678,7 +2678,7 @@ function renderTokenAnalytics() {
   setText("tokensImages", samples.length ? String(totalImages) : "-");
   renderTokenContextChart(samples, totalOutput);
   renderContextHistogram(last);
-  renderContextEventList();
+  renderToolHistory();
 }
 
 function renderContextCaptureControl() {
