@@ -3857,62 +3857,40 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     if mcp_auto_started and tool in MCP_STATEFUL_EXECUTION_TOOLS:
                         result = self.mcp_runtime_restarted_result(tool, via="agent")
                     else:
-                        continuity_guard = self.agent_continuity_guard_result(
-                            agent_continuity_state,
+                        guide_requirement_result = await self.ensure_required_guide_context(
+                            guide_context_state,
                             tool,
                             call_arguments,
+                            trigger_round=guide_context_state.get("active_round"),
                         )
-                        if continuity_guard is not None:
-                            result = continuity_guard
+                        if guide_requirement_result is not None:
+                            result = guide_requirement_result
                         else:
-                            melting_workflow_guard = self.melting_capture_workflow_guard_result(
+                            health_guard_result = await self.mcp_health_guard_result(
                                 tool,
-                                call_arguments,
-                                prompt,
+                                via="agent",
+                                arguments=call_arguments,
                             )
-                            if melting_workflow_guard is not None:
-                                result = melting_workflow_guard
+                            if health_guard_result is not None:
+                                result = health_guard_result
                             else:
-                                guide_requirement_result = await self.ensure_required_guide_context(
-                                    guide_context_state,
-                                    tool,
-                                    call_arguments,
-                                    trigger_round=guide_context_state.get("active_round"),
-                                )
-                                if guide_requirement_result is not None:
-                                    result = guide_requirement_result
-                                else:
-                                    health_guard_result = await self.mcp_health_guard_result(
-                                        tool,
-                                        via="agent",
-                                        arguments=call_arguments,
+                                if tool == "move_stage":
+                                    await self.broadcast_stage_motion_start(
+                                        call_arguments,
+                                        source="agent",
+                                        call_event_id=call_event.get("t"),
                                     )
-                                    if health_guard_result is not None:
-                                        result = health_guard_result
-                                    else:
-                                        if tool == "move_stage":
-                                            await self.broadcast_stage_motion_start(
-                                                call_arguments,
-                                                source="agent",
-                                                call_event_id=call_event.get("t"),
-                                            )
-                                            stage_motion_invoked = True
-                                        if tool == "verify_droplets":
-                                            result = await self.call_verify_droplets_observed(
-                                                call_arguments,
-                                                source="agent",
-                                                call_event_id=call_event.get("t"),
-                                            )
-                                        else:
-                                            result = await self.call_agent_mcp_tool(tool, call_arguments)
+                                    stage_motion_invoked = True
+                                if tool == "verify_droplets":
+                                    result = await self.call_verify_droplets_observed(
+                                        call_arguments,
+                                        source="agent",
+                                        call_event_id=call_event.get("t"),
+                                    )
+                                else:
+                                    result = await self.call_agent_mcp_tool(tool, call_arguments)
                     tool_total_seconds = time.monotonic() - tool_started
                     result = mark_failed_mcp_payload(result)
-                    self.update_agent_continuity_state(
-                        agent_continuity_state,
-                        tool,
-                        call_arguments,
-                        result,
-                    )
                     if tool == "move_stage" and stage_motion_invoked:
                         await self.broadcast_stage_motion_end(
                             call_arguments,
@@ -4608,36 +4586,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 "to": "pause_streamer",
                 "reason": "Persisted microscope images acquire directly to avoid live-stream camera-handle contention.",
             }
-        if tool == "start_melting_curve_capture" and self.melting_capture_workflow_required(prompt):
-            if call_arguments.get("capture_mode") != "droplets":
-                requested_mode = call_arguments.get("capture_mode")
-                call_arguments["capture_mode"] = "droplets"
-                overrides["capture_mode"] = {
-                    "from": requested_mode,
-                    "to": "droplets",
-                    "reason": "Per-step Brightfield and FAM evidence requires microscope droplet capture.",
-                }
-            channels = call_arguments.get("channels")
-            channel_names = {
-                str(channel.get("channel") if isinstance(channel, dict) else channel).strip().lower()
-                for channel in channels
-            } if isinstance(channels, list) else set()
-            required_channels = {"brightfield", "fam"}
-            if not required_channels.issubset(channel_names):
-                call_arguments["channels"] = ["Brightfield", "FAM"]
-                overrides["channels"] = {
-                    "from": channels,
-                    "to": ["Brightfield", "FAM"],
-                    "reason": "The melting objective requires both microscope channels at every temperature step.",
-                }
-            if call_arguments.get("capture_source") != "pause_streamer":
-                requested_source = call_arguments.get("capture_source")
-                call_arguments["capture_source"] = "pause_streamer"
-                overrides["capture_source"] = {
-                    "from": requested_source,
-                    "to": "pause_streamer",
-                    "reason": "Direct microscope capture avoids contention with the live streamer camera handle.",
-                }
         if tool == "execution_status_summary":
             for key, reason in {
                 "include_visualizers": "Use visualizer_status only when visualizer metadata is specifically needed.",
