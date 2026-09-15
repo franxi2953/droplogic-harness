@@ -8331,10 +8331,9 @@ function drawTimelineEvents(ctx, layout, events, count) {
     const { startTime, endTime, eventStartFrame, eventEndFrame } = times;
     if (!Number.isFinite(Number(startTime)) || !Number.isFinite(Number(endTime))) return;
     const visibleRange = layout.visibleTimeRange || { start: 0, end: 1, duration: 1 };
-    const semanticMarker = Boolean(
-      event.time_based
-      && /^(protocol_|execution_tool|tool_error)/i.test(String(event.type || ""))
-    );
+    // Every gateway/tool call is a point event on the wall-clock axis. Plan
+    // primitives are the only events that receive proportional frame bars.
+    const semanticMarker = Boolean(event.time_based);
     const outsideVisibleRange = semanticMarker
       ? Number(startTime) < visibleRange.start || Number(startTime) > visibleRange.end
       : Number(endTime) < visibleRange.start || Number(startTime) > visibleRange.end;
