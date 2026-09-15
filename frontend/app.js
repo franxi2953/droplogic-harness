@@ -3923,6 +3923,13 @@ function connect() {
       syncSpeechConfig(data.status?.speech);
       state.runs = data.runs || [];
       state.selectedRunId = data.status?.run_id || "";
+      if (data.historical_scene?.available) {
+        state.live = {
+          ...(state.live && typeof state.live === "object" ? state.live : {}),
+          scene: data.historical_scene,
+          updated_at: data.historical_scene.updated_at || new Date().toISOString(),
+        };
+      }
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
       resetRunEvents(data.events || [], data.event_window || {});

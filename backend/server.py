@@ -4847,14 +4847,37 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             limit=RUN_EVENT_WINDOW_LIMIT,
             omit_types=FRONTEND_OMITTED_EVENT_TYPES,
         )
+        historical_scene = self.historical_scene_for_run(self.recorder.run_id)
         return {
             "type": "run_loaded",
             "status": self.status(),
             "events": window["events"],
             "event_window": window["meta"],
             "temperature_history": temperature_history,
+            "historical_scene": historical_scene,
             "runs": self.recorder.list_runs(),
         }
+
+    def historical_scene_for_run(self, run_id: str) -> dict[str, Any] | None:
+        """Load an optional immutable scene snapshot saved with a historical run.
+
+        Live MCP state is intentionally not reused when a historical run is
+        selected.  A run may provide a compact ``artifacts/historical_scene``
+        snapshot so the plan/frame view remains inspectable offline.
+        """
+        run_dir = (self.recorder.runs_dir / str(run_id)).resolve()
+        try:
+            run_dir.relative_to(self.recorder.runs_dir.resolve())
+        except ValueError:
+            return None
+        path = run_dir / "artifacts" / "historical_scene.json"
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
 
     async def run(self) -> None:
         await self.record("cockpit_started", host=self.config.host, port=self.config.port)
