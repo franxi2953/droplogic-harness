@@ -12,6 +12,7 @@ JSON_CONTEXT_SUMMARY_MAX_LINES = 140
 JSON_CONTEXT_CHILD_LIMIT = 16
 JSON_CONTEXT_MAX_DEPTH = 4
 JSON_CONTEXT_VALUE_LIMIT = 240
+ALWAYS_PINNED_MARKDOWN_LIMIT = 4_000
 JSON_CONTEXT_IMPORTANT_KEYWORDS = (
     "cartridge",
     "geometry",
@@ -154,12 +155,40 @@ def build_large_context_index(relative_path: str, text: str) -> str:
 
     headings = extract_markdown_headings(text)
     heading_text = "\n".join(f"- {item}" for item in headings[:60]) or "- No markdown headings found."
+    always_pinned = extract_markdown_section(text, "Always-Pinned Summary")
+    always_pinned_text = (
+        f"\n\n## Always-Pinned Summary\n{always_pinned}"
+        if always_pinned
+        else ""
+    )
     return (
         f"# Compacted Pinned Context: {relative_path}\n"
         f"The full file has {len(text)} characters and is available through read_context_file.\n"
         "Read it before acting on details that are not present in the compact run context.\n\n"
         f"## Headings\n{heading_text}"
+        f"{always_pinned_text}"
     )
+
+
+def extract_markdown_section(text: str, heading: str) -> str:
+    """Return the bounded body of an explicit level-two Markdown section."""
+    lines = text.splitlines()
+    wanted = " ".join(str(heading).split()).casefold()
+    body: list[str] = []
+    collecting = False
+    for line in lines:
+        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if match:
+            level = len(match.group(1))
+            title = " ".join(match.group(2).split()).casefold()
+            if level == 2 and title == wanted:
+                collecting = True
+                continue
+            if collecting and level <= 2:
+                break
+        if collecting:
+            body.append(line)
+    return "\n".join(body).strip()[:ALWAYS_PINNED_MARKDOWN_LIMIT].rstrip()
 
 
 def build_large_json_context_summary(relative_path: str, text: str) -> str | None:

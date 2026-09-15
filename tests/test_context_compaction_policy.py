@@ -283,6 +283,30 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertIn("read_context_file", compacted)
         self.assertIn("-   Section 0", compacted)
 
+    def test_large_agent_guide_preserves_explicit_always_pinned_summary(self) -> None:
+        safety_rule = (
+            "Move liquid-bearing blockers to a parking position; do not delete "
+            "droplets merely to create routing space."
+        )
+        large_guide = "\n".join(
+            [
+                "# BoxMini Agent Guide",
+                "",
+                "## Always-Pinned Summary",
+                f"- {safety_rule}",
+                "",
+                "## Detailed Rules",
+                "x" * 20_000,
+            ]
+        )
+
+        compacted, metadata = compact_pinned_context_file("agent-guide.md", large_guide)
+
+        self.assertTrue(metadata["compacted"])
+        self.assertIn("## Always-Pinned Summary", compacted)
+        self.assertIn(safety_rule, compacted)
+        self.assertNotIn("x" * 500, compacted)
+
     def test_agent_guide_entrypoint_is_sent_inline_when_under_limit(self) -> None:
         guide = "\n".join(
             [
