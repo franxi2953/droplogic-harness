@@ -8661,7 +8661,7 @@ function drawTimelineIdleGaps(ctx, layout, range, hitboxes) {
       y: top,
       w: width,
       h: bottom - top,
-      z: 12,
+      z: 1,
       overlay: {
         kind: "idle_gap",
         label: "Idle gap",
@@ -9800,7 +9800,7 @@ function drawTimelineStopMarkers(ctx, layout, range, markers, hitboxes) {
         y: top,
         w: 20,
         h: bottom - top,
-        z: 45,
+        z: 2,
         overlay: marker,
       });
       continue;
@@ -9826,7 +9826,7 @@ function drawTimelineStopMarkers(ctx, layout, range, markers, hitboxes) {
       y: top,
       w: width,
       h: bottom - top,
-      z: 44,
+      z: 2,
       overlay: marker,
     });
   }

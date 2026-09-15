@@ -57,6 +57,16 @@ def test_timeline_wheel_zoom_anchors_to_cursor_through_time_warp() -> None:
     assert "if (ratioAtOffset(middle) > targetRatio) low = middle" in source
 
 
+def test_timeline_events_take_hover_priority_over_background_time_gaps() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    idle_gap = source[source.index("function drawTimelineIdleGaps"):source.index("function timelineOverlayData")]
+    stop_markers = source[source.index("function drawTimelineStopMarkers"):source.index("function drawTimelineStopCap")]
+    assert "z: 1" in idle_gap
+    assert "z: 2" in stop_markers
+    assert "z: 10" in source[source.index("function drawTimelineEvents"):source.index("function timelineMarkerLabel")]
+
+
 def test_timeline_distinguishes_failed_tool_events() -> None:
     source = APP_JS.read_text(encoding="utf-8")
 
