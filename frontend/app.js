@@ -8012,10 +8012,18 @@ function timelineScaleMode() {
 function setTimelineScaleMode(mode) {
   const next = mode === "frames" ? "frames" : "time";
   if (state.timeline.scaleMode === next) return;
+  const wasFollowingLive = state.timeline.followLive;
   state.timeline.scaleMode = next;
-  state.timeline.followLive = false;
   const scene = state.live?.scene?.result || state.live?.scene;
-  markTimelineManualPreview(scene);
+  if (!wasFollowingLive) markTimelineManualPreview(scene);
+  if (wasFollowingLive && next === "frames") {
+    const count = timelineFrameCount(scene);
+    const live = liveFrameIndex(scene);
+    if (count && Number.isFinite(Number(live))) {
+      const visible = timelineVisibleFrames(count);
+      state.timeline.offsetFrame = clamp(Number(live) - visible + 1, 0, Math.max(0, count - visible));
+    }
+  }
   renderTimelineScaleToggle();
   schedulePlanTimelineRender();
 }
