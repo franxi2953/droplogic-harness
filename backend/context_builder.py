@@ -49,6 +49,8 @@ STATE_MUTATION_TOOLS = {
 RECENT_TOOL_EVENT_ALWAYS_KEEP = 4
 RECENT_TOOL_RESULT_MAX_AGE_EVENTS = 80
 RECENT_PENDING_TOOL_CALL_MAX_AGE_EVENTS = 20
+MAX_COMPLETED_STEPS = 24
+MAX_LEDGER_RESULT_CHARS = 700
 NOISY_LIVE_EVENT_TYPES = {
     "live_poll_error",
     "live_scene_error",
@@ -116,6 +118,8 @@ def build_historical_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
 def build_authoritative_current_state(
     events: list[dict[str, Any]],
     live_snapshot: dict[str, Any] | None = None,
+    objective: str | None = None,
+    objective_source: str = "current_user_request",
 ) -> dict[str, Any]:
     """Project the latest dashboard-known state from the complete run log.
 
@@ -125,10 +129,10 @@ def build_authoritative_current_state(
 
     calls = tool_call_arguments_by_event_id(events)
     facts: dict[str, dict[str, Any]] = {}
-    latest_observations: dict[str, dict[str, Any]] = {}
     latest_tool: dict[str, Any] | None = None
     latest_event_at: str | None = None
-    live_projection: dict[str, Any] | None = None
+    state_sections: dict[str, dict[str, Any]] = {}
+    initialization: dict[str, Any] | None = None
 
     def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
         if value is None:
@@ -146,6 +150,22 @@ def build_authoritative_current_state(
             "observed_at": event_timestamp(event),
             "source": source,
             "event_id": event.get("t"),
+        }
+
+    def set_section(name: str, value: Any, event: dict[str, Any], source: str) -> None:
+        projected = project_current_state_section(name, value)
+        if not projected:
+            return
+        candidate_at = event_timestamp(event)
+        existing = state_sections.get(name)
+        if existing and timestamp_order_value(candidate_at or "") < timestamp_order_value(
+            str(existing.get("observed_at") or "")
+        ):
+            return
+        state_sections[name] = {
+            "observed_at": candidate_at,
+            "source": source,
+            "value": projected,
         }
 
     for event in events:
@@ -180,33 +200,37 @@ def build_authoritative_current_state(
             "ok": ok,
             "observed_at": timestamp,
             "call_event_id": event.get("call_event_id"),
-            "arguments": compact_value(call_arguments, path=f"current_state.{tool}.arguments"),
-            "result": compact_value(event.get("result"), path=f"current_state.{tool}.result"),
+            "arguments": bounded_projection(call_arguments, 800),
+            "result": project_tool_result(tool, event.get("result"), max_chars=2_400),
         }
         if event.get("error"):
-            latest_tool["error"] = short_text(str(event.get("error")), 800)
+            latest_tool["error"] = short_text(str(event.get("error")), 2_000)
         if not ok:
             continue
         # A successful MCP round-trip is direct evidence that the MCP process
         # was reachable at this timestamp, regardless of which tool ran.
         set_fact("mcp_running", True, event, f"successful_tool:{tool}")
 
-        if tool in STATE_SNAPSHOT_TOOLS or tool in STATE_MUTATION_TOOLS:
-            latest_observations[state_snapshot_key(event, calls) or (tool, "<latest>")] = {
-                "tool": tool,
-                "observed_at": timestamp,
-                "source": "successful_mcp_result",
-                "arguments": compact_value(call_arguments, path=f"current_state.{tool}.arguments"),
-                "result": compact_value(event.get("result"), path=f"current_state.{tool}.result"),
-            }
-
         result = unwrap_tool_result(event.get("result"))
         if tool in {"load_system", "restart_system"}:
             set_fact("system_loaded", True, event, f"successful_tool:{tool}")
             set_fact("loaded_system", call_arguments.get("system"), event, f"successful_tool:{tool}")
+            result_system = find_named_mapping(result, "system")
+            system_name = call_arguments.get("system")
+            if not system_name and isinstance(result_system, dict):
+                system_name = result_system.get("system") or result_system.get("name")
+            initialization = {
+                "initialization_completed": True,
+                "initialized_at": timestamp,
+                "initialization_tool": tool,
+                "system": system_name,
+                "matrix_reset_confirmed": call_arguments.get("reset_matrix") is True,
+                "do_not_repeat_initialization": True,
+            }
         elif tool == "close_system":
             set_fact("system_loaded", False, event, "successful_tool:close_system")
             clear_fact("loaded_system", event, "successful_tool:close_system")
+            initialization = None
         elif tool == "resume_timeline":
             set_fact("timeline_paused", False, event, "successful_tool:resume_timeline")
         elif tool == "pause_timeline":
@@ -217,54 +241,113 @@ def build_authoritative_current_state(
         if tool in {"timeline_status", "execution_status_summary", "execution_scene"}:
             set_fact("timeline_paused", recursive_field(result, "paused"), event, f"status_tool:{tool}")
 
+        for section_name in ("system", "executor", "plan", "droplets", "visualizers", "temperature", "routine"):
+            section_value = find_named_mapping(result, section_name)
+            if section_value is not None:
+                set_section(section_name, section_value, event, f"successful_tool:{tool}")
+        set_root_tool_section(tool, result, event, set_section)
+
     known = {name: value for name, value in facts.items()}
     if isinstance(live_snapshot, dict) and live_snapshot:
         live_at = str(live_snapshot.get("updated_at") or "") or None
         live_event = {"ts": live_at, "t": None}
         runtime = live_snapshot.get("runtime")
         scene = live_snapshot.get("scene")
-        if runtime is not None and not live_snapshot.get("live_poll_degraded"):
+        live_reliable = not live_snapshot.get("live_poll_degraded")
+        if runtime is not None and live_reliable:
             if fact_observation_is_newer(known.get("mcp_running"), live_at):
                 set_fact("mcp_running", True, live_event, "dashboard_live_snapshot:runtime")
+        live_system = find_named_mapping(runtime, "system")
         live_system_loaded = recursive_field(runtime, "system_loaded")
+        if live_system_loaded is None and isinstance(live_system, dict):
+            live_system_loaded = live_system.get("loaded")
         live_timeline_paused = recursive_field(scene, "paused")
-        if fact_observation_is_newer(known.get("system_loaded"), live_at):
+        if live_reliable and fact_observation_is_newer(known.get("system_loaded"), live_at):
             set_fact("system_loaded", live_system_loaded, live_event, "dashboard_live_snapshot:runtime")
-        if fact_observation_is_newer(known.get("timeline_paused"), live_at):
+            if live_system_loaded is False:
+                clear_fact("loaded_system", live_event, "dashboard_live_snapshot:runtime")
+            elif live_system_loaded is True and isinstance(live_system, dict):
+                set_fact(
+                    "loaded_system",
+                    live_system.get("system") or live_system.get("name"),
+                    live_event,
+                    "dashboard_live_snapshot:runtime",
+                )
+        if live_reliable and fact_observation_is_newer(known.get("timeline_paused"), live_at):
             set_fact("timeline_paused", live_timeline_paused, live_event, "dashboard_live_snapshot:scene")
         known = {name: value for name, value in facts.items()}
-        if fact_observation_is_newer({"observed_at": latest_event_at}, live_at):
+        if live_reliable and fact_observation_is_newer({"observed_at": latest_event_at}, live_at):
             latest_event_at = live_at
-        live_projection = {
-            "observed_at": live_at,
-            "source": "dashboard_live_snapshot",
-            "degraded": bool(live_snapshot.get("live_poll_degraded")),
-            "error": live_snapshot.get("live_poll_error"),
-            "runtime": compact_value(runtime, path="current_state.live.runtime"),
-            "state": compact_value(live_snapshot.get("state"), path="current_state.live.state"),
-            "scene": compact_value(scene, path="current_state.live.scene"),
-        }
-        live_projection = {
-            key: value for key, value in live_projection.items()
-            if value not in (None, "", {}, [])
-        }
+        if live_reliable:
+            for root_name, root in (
+                ("runtime", runtime),
+                ("state", live_snapshot.get("state")),
+                ("scene", scene),
+                ("visualizers", live_snapshot.get("visualizers")),
+            ):
+                for section_name in ("system", "executor", "plan", "droplets", "visualizers", "temperature", "routine"):
+                    section_value = root if root_name == section_name else find_named_mapping(root, section_name)
+                    if section_value is not None:
+                        set_section(section_name, section_value, live_event, f"dashboard_live_snapshot:{root_name}")
     unknown = [name for name in ("mcp_running", "system_loaded", "loaded_system", "timeline_paused") if name not in known]
+    system_loaded = known.get("system_loaded", {}).get("value")
+    if initialization is not None and system_loaded is not True:
+        initialization = {
+            **initialization,
+            "initialization_completed": False,
+            "do_not_repeat_initialization": False,
+            "current_system_loaded": system_loaded,
+        }
+    elif initialization is None:
+        initialization = {
+            "initialization_completed": system_loaded is True,
+            "initialized_at": None,
+            "initialization_tool": None,
+            "matrix_reset_confirmed": None,
+            "do_not_repeat_initialization": system_loaded is True,
+        }
+
+    completed_steps = build_completed_steps(events)
+    pending_objective = {
+        "status": "active" if objective else "not_provided",
+        "source": objective_source if objective else None,
+        "objective": str(objective).strip() if objective else None,
+        "completion_rule": (
+            "Treat the objective as the completion criteria. Continue from CURRENT_STATE_ESSENTIAL and "
+            "COMPLETED_STEPS; do not repeat confirmed work unless current state proves it was lost or invalidated."
+        ),
+    }
     generated_at = datetime.now(timezone.utc).isoformat()
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "section": "CURRENT_STATE",
         "authority": "latest_dashboard_observations_and_confirmed_tool_results",
         "generated_at": generated_at,
         "observed_through": latest_event_at,
         "freshness": "current_as_of_observed_through",
-        "facts": known,
-        "unknown_facts": unknown,
-        "latest_authoritative_observations": list(latest_observations.values())[-16:],
-        "dashboard_live_snapshot": live_projection,
-        "latest_tool_result": latest_tool,
+        "CURRENT_STATE_ESSENTIAL": {
+            "facts": known,
+            "unknown_facts": unknown,
+            "lifecycle": initialization,
+            "machine": state_sections,
+            "live_observation": {
+                "observed_at": str(live_snapshot.get("updated_at") or "") or None,
+                "degraded": bool(live_snapshot.get("live_poll_degraded")),
+                "error": short_text(str(live_snapshot.get("live_poll_error") or ""), 800) or None,
+            } if isinstance(live_snapshot, dict) and live_snapshot else None,
+        },
+        "COMPLETED_STEPS": {
+            "semantics": "confirmed successful tool round-trips in this dashboard run; not proof that the whole goal is complete",
+            "retained": len(completed_steps),
+            "max_retained": MAX_COMPLETED_STEPS,
+            "steps": completed_steps,
+        },
+        "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
+        "LATEST_TOOL_RESULT": latest_tool,
         "state_rules": [
             "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
             "A missing fact is unknown; never infer it from an older event.",
+            "COMPLETED_STEPS records confirmed calls, while CURRENT_STATE_ESSENTIAL says what is true now.",
             "If a required lifecycle fact is unknown or too old for the action, call the appropriate status tool before acting.",
         ],
     }
@@ -348,6 +431,339 @@ def recursive_field(value: Any, field: str) -> Any:
             if found is not None:
                 return found
     return None
+
+
+def find_named_mapping(value: Any, name: str) -> dict[str, Any] | None:
+    """Find the first named object in an already-unwrapped state payload."""
+
+    if isinstance(value, dict):
+        direct = value.get(name)
+        if isinstance(direct, dict):
+            return direct
+        for nested in value.values():
+            found = find_named_mapping(nested, name)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for nested in value:
+            found = find_named_mapping(nested, name)
+            if found is not None:
+                return found
+    return None
+
+
+def selected_fields(value: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        field: compact_value(value[field], path=f"current_state.{field}")
+        for field in fields
+        if field in value and value[field] is not None
+    }
+
+
+def project_current_state_section(name: str, value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    if name == "system":
+        projected = selected_fields(
+            value,
+            ("loaded", "system", "loaded_at", "name", "session_id", "runtime_mode", "last_error"),
+        )
+        queue = value.get("queue_summary")
+        if isinstance(queue, dict):
+            projected["queue_summary"] = selected_fields(queue, ("pending_commands", "queues"))
+        return projected or None
+    if name == "executor":
+        return selected_fields(
+            value,
+            (
+                "is_executing",
+                "current_frame",
+                "total_frames",
+                "frames_executed",
+                "frame_delay",
+                "execution_time",
+                "progress",
+                "breakpoints",
+                "breakpoint_reached",
+                "stage_tracking_mode",
+                "fixed_stage_position",
+                "verify_positions",
+                "last_stage_target_position",
+                "last_frame",
+                "last_applied_frame",
+            ),
+        ) or None
+    if name == "plan":
+        projected = selected_fields(
+            value,
+            (
+                "available",
+                "plan_id",
+                "frame_count",
+                "planning_success",
+                "active_droplet_ids",
+                "targets_reached",
+                "event_count",
+                "breakpoints",
+            ),
+        )
+        trajectories = value.get("trajectories")
+        if isinstance(trajectories, dict):
+            projected["trajectories"] = {
+                str(key): selected_fields(item, ("length", "path_length", "start", "end"))
+                for key, item in list(trajectories.items())[:32]
+                if isinstance(item, dict)
+            }
+        return projected or None
+    if name == "droplets":
+        projected = selected_fields(value, ("total_droplets", "active_droplet_ids", "has_plan"))
+        droplets = value.get("droplets")
+        if isinstance(droplets, list):
+            projected["droplets"] = [
+                selected_fields(
+                    item,
+                    (
+                        "id",
+                        "droplet_id",
+                        "active",
+                        "current_position",
+                        "target_position",
+                        "at_target",
+                        "shape",
+                        "shape_size",
+                        "width",
+                        "height",
+                        "priority",
+                        "vital_space",
+                    ),
+                )
+                for item in droplets[:32]
+                if isinstance(item, dict)
+            ]
+        return projected or None
+    if name == "visualizers":
+        projected: dict[str, Any] = {}
+        for visualizer, status in value.items():
+            if not isinstance(status, dict):
+                continue
+            projected[str(visualizer)] = selected_fields(
+                status,
+                (
+                    "available",
+                    "is_running",
+                    "source",
+                    "window_mode",
+                    "headless_active",
+                    "display_active",
+                    "last_exit_reason",
+                    "last_display_error",
+                ),
+            )
+        return projected or None
+    if name == "temperature":
+        return selected_fields(
+            value,
+            ("target", "target_temperature", "current", "current_temperature", "status", "running", "error"),
+        ) or None
+    if name == "routine":
+        return selected_fields(
+            value,
+            (
+                "job_id",
+                "running",
+                "completed",
+                "ok",
+                "current_step",
+                "total_steps",
+                "target",
+                "progress",
+                "error",
+                "recommended_wait_seconds",
+                "recommended_status_call",
+            ),
+        ) or None
+    return bounded_projection(value, 2_000)
+
+
+def set_root_tool_section(
+    tool: str,
+    result: Any,
+    event: dict[str, Any],
+    setter: Any,
+) -> None:
+    root_sections = {
+        "executor_status": "executor",
+        "execution_status_summary": "executor",
+        "plan_summary": "plan",
+        "droplets_summary": "droplets",
+        "visualizer_status": "visualizers",
+        "temperature_routine_status": "routine",
+    }
+    section = root_sections.get(tool)
+    if section and isinstance(result, dict):
+        setter(section, result, event, f"successful_tool:{tool}")
+
+
+def bounded_projection(value: Any, max_chars: int) -> Any:
+    projected = compact_value(value, path="current_state.bounded")
+    if encoded_json_length(projected) <= max_chars:
+        return projected
+    return {
+        "type": "bounded_summary",
+        "preview": short_text(json.dumps(projected, ensure_ascii=True, default=str), max(120, max_chars - 80)),
+    }
+
+
+def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESULT_CHARS) -> Any:
+    result = unwrap_tool_result(value)
+    if not isinstance(result, dict):
+        return bounded_projection(result, max_chars)
+
+    common_fields = (
+        "ok",
+        "isError",
+        "reason",
+        "error",
+        "message",
+        "next",
+        "next_step",
+        "required_next_tool",
+        "recommended_status_call",
+        "recommended_wait_seconds",
+        "next_check_after_seconds",
+        "job_id",
+        "method",
+        "primitive",
+        "running",
+        "completed",
+        "cancel_requested",
+        "timed_out",
+        "current_frame",
+        "total_frames",
+        "frames_executed",
+        "progress",
+        "breakpoint_reached",
+        "frame_count",
+        "planning_success",
+        "active_droplet_ids",
+        "created_droplet_ids",
+        "deleted_droplet_ids",
+    )
+    projected = selected_fields(result, common_fields)
+    for validation in ("primitive_validation", "move_validation", "target_validation"):
+        if isinstance(result.get(validation), dict):
+            projected[validation] = bounded_projection(result[validation], 500)
+    for section in ("executor", "plan", "droplets", "temperature", "routine"):
+        section_value = find_named_mapping(result, section)
+        if section_value is not None:
+            projected[section] = project_current_state_section(section, section_value)
+    if not projected:
+        projected = bounded_projection(result, max_chars)
+    if encoded_json_length(projected) <= max_chars:
+        return projected
+    essential = selected_fields(
+        result,
+        (
+            "ok",
+            "reason",
+            "error",
+            "message",
+            "required_next_tool",
+            "recommended_status_call",
+            "recommended_wait_seconds",
+            "job_id",
+            "method",
+            "running",
+            "completed",
+            "current_frame",
+            "total_frames",
+            "progress",
+        ),
+    )
+    essential["summary"] = bounded_projection(projected, max(240, max_chars - encoded_json_length(essential) - 40))
+    return essential
+
+
+def reasoning_orientation(text: str) -> dict[str, str] | None:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    lines = [line for line in lines if not line.startswith("NEXT_GUIDES:")]
+    if not lines:
+        return None
+    title = lines[0].strip("*# ")
+    summary = " ".join(lines[1:])
+    orientation = {"title": short_text(title, 120)}
+    if summary:
+        orientation["summary"] = short_text(summary, 280)
+    return orientation
+
+
+def confirmed_progress_event(event: dict[str, Any]) -> bool:
+    if not successful_tool_event(event):
+        return False
+    result = unwrap_tool_result(event.get("result"))
+    if not isinstance(result, dict):
+        return True
+    if result.get("ok") is False or result.get("isError") is True:
+        return False
+    for key in ("primitive_validation", "move_validation", "target_validation"):
+        validation = result.get(key)
+        if isinstance(validation, dict) and validation.get("ok") is False:
+            return False
+    plan = find_named_mapping(result, "plan")
+    if isinstance(plan, dict) and plan.get("planning_success") is False:
+        return False
+    return True
+
+
+def build_completed_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build a bounded progress ledger from confirmed tool results in this run."""
+
+    calls = tool_call_arguments_by_event_id(events)
+    current_orientation: dict[str, str] | None = None
+    steps: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("type") == "agent_thinking":
+            current_orientation = reasoning_orientation(str(event.get("text") or ""))
+            continue
+        if event.get("type") != "mcp_tool_result" or not confirmed_progress_event(event):
+            continue
+        tool = str(event.get("tool") or "")
+        if not tool:
+            continue
+        result = unwrap_tool_result(event.get("result"))
+        if tool in STATE_SNAPSHOT_TOOLS and tool not in {
+            "planning_job_status",
+            "execution_wait_status",
+            "temperature_routine_status",
+            "advanced_drop_job_status",
+        }:
+            continue
+        arguments = calls.get(str(event.get("call_event_id") or ""), {})
+        if not arguments and isinstance(event.get("arguments"), dict):
+            arguments = event["arguments"]
+        step = {
+            "observed_at": event_timestamp(event),
+            "tool": tool,
+            "ok": True,
+            "arguments": bounded_projection(arguments, 500),
+            "outcome": project_tool_result(tool, event.get("result")),
+        }
+        if current_orientation and event.get("via") == "agent":
+            step["reasoner_orientation"] = current_orientation
+        steps.append(step)
+
+    if len(steps) <= MAX_COMPLETED_STEPS:
+        return steps
+    lifecycle_indices = [
+        index for index, step in enumerate(steps)
+        if step.get("tool") in {"load_system", "restart_system"}
+    ]
+    retained = steps[-MAX_COMPLETED_STEPS:]
+    if lifecycle_indices:
+        lifecycle = steps[lifecycle_indices[-1]]
+        if lifecycle not in retained:
+            retained = [lifecycle, *retained[-(MAX_COMPLETED_STEPS - 1):]]
+    return retained
 
 
 def superseded_lifecycle_events(events: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:

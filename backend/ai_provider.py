@@ -60,7 +60,12 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "do not merely propose steps. Use the event log to avoid repeating completed work. "
     "For hardware actions, proceed carefully, report errors, and do not claim success "
     "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
-    "it is replaced after tool results. HISTORICAL_TIMELINE contains timestamped past events only "
+    "read it in order as CURRENT_STATE_ESSENTIAL, COMPLETED_STEPS, PENDING_OBJECTIVE, then "
+    "LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. COMPLETED_STEPS is a "
+    "bounded ledger of confirmed successful calls in this run; its reasoner titles/summaries are "
+    "orientation metadata, while the tool outcomes are the evidence. Continue from that ledger rather "
+    "than restarting confirmed work. PENDING_OBJECTIVE remains the completion criterion. "
+    "CURRENT_STATE is replaced after tool results. HISTORICAL_TIMELINE contains timestamped past events only "
     "and must never override CURRENT_STATE. Narrative memory is orientation only. If a fact needed "
     "for a lifecycle or hardware action is unknown in CURRENT_STATE, query the relevant status tool "
     "instead of inferring it from history. Assistant tool calls and their paired results form the "
@@ -2410,15 +2415,10 @@ def annotate_recent_tool_result(result: Any, current_state: dict[str, Any], tool
     if not isinstance(result, dict):
         return result
     annotated = dict(result)
-    latest = current_state.get("latest_tool_result")
+    latest = current_state.get("LATEST_TOOL_RESULT")
     observed_at = None
     if isinstance(latest, dict) and latest.get("tool") == tool:
         observed_at = latest.get("observed_at")
-    if observed_at is None:
-        for observation in reversed(current_state.get("latest_authoritative_observations") or []):
-            if isinstance(observation, dict) and observation.get("tool") == tool:
-                observed_at = observation.get("observed_at")
-                break
     observed_at = observed_at or current_state.get("observed_through")
     annotated["_dashboard_temporal"] = {
         "section": "RECENT_TOOL_TRANSCRIPT",

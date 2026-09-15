@@ -63,9 +63,21 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         historical = build_historical_timeline(events)
 
         self.assertTrue(compacted.compacted)
-        self.assertIs(current["facts"]["system_loaded"]["value"], True)
-        self.assertEqual(current["facts"]["loaded_system"]["value"], "boxmini")
-        self.assertEqual(current["facts"]["system_loaded"]["source"], "successful_tool:load_system")
+        essential = current["CURRENT_STATE_ESSENTIAL"]
+        self.assertIs(essential["facts"]["system_loaded"]["value"], True)
+        self.assertEqual(essential["facts"]["loaded_system"]["value"], "boxmini")
+        self.assertEqual(essential["facts"]["system_loaded"]["source"], "successful_tool:load_system")
+        self.assertEqual(
+            essential["lifecycle"],
+            {
+                "initialization_completed": True,
+                "initialized_at": "2026-09-13T13:57:24+00:00",
+                "initialization_tool": "load_system",
+                "system": "boxmini",
+                "matrix_reset_confirmed": True,
+                "do_not_repeat_initialization": True,
+            },
+        )
         run_start = next(
             event for event in historical["events"]
             if event.get("type") == "timeline_default_off"
@@ -101,9 +113,204 @@ class ContextCompactionPolicyTests(unittest.TestCase):
 
         current = build_authoritative_current_state(events, stale_live)
 
-        self.assertIs(current["facts"]["system_loaded"]["value"], True)
-        self.assertEqual(current["facts"]["system_loaded"]["observed_at"], "2026-09-13T15:36:27+00:00")
-        self.assertEqual(current["dashboard_live_snapshot"]["observed_at"], "2026-09-13T15:36:20+00:00")
+        essential = current["CURRENT_STATE_ESSENTIAL"]
+        self.assertIs(essential["facts"]["system_loaded"]["value"], True)
+        self.assertEqual(essential["facts"]["system_loaded"]["observed_at"], "2026-09-13T15:36:27+00:00")
+        self.assertEqual(essential["live_observation"]["observed_at"], "2026-09-13T15:36:20+00:00")
+
+    def test_degraded_live_snapshot_cannot_replace_confirmed_state(self) -> None:
+        events = [
+            {
+                "type": "mcp_tool_call",
+                "t": 1.0,
+                "ts": "2026-09-13T15:36:26+00:00",
+                "tool": "load_system",
+                "arguments": {"system": "boxmini", "reset_matrix": True},
+            },
+            {
+                "type": "mcp_tool_result",
+                "t": 2.0,
+                "ts": "2026-09-13T15:36:27+00:00",
+                "tool": "load_system",
+                "call_event_id": 1.0,
+                "ok": True,
+                "result": {"ok": True, "plan": {"available": True, "frame_count": 400}},
+            },
+        ]
+        degraded_live = {
+            "updated_at": "2026-09-13T15:40:00+00:00",
+            "live_poll_degraded": True,
+            "live_poll_error": "runtime status timed out",
+            "runtime": {
+                "system": {"loaded": False},
+                "plan": {"available": False, "frame_count": 0},
+            },
+        }
+
+        current = build_authoritative_current_state(events, degraded_live)
+        essential = current["CURRENT_STATE_ESSENTIAL"]
+
+        self.assertTrue(essential["facts"]["system_loaded"]["value"])
+        self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 400)
+        self.assertTrue(essential["live_observation"]["degraded"])
+        self.assertEqual(essential["live_observation"]["error"], "runtime status timed out")
+
+    def test_current_state_projects_live_progress_without_historical_mcp_envelopes(self) -> None:
+        events = [
+            {
+                "type": "mcp_tool_call",
+                "t": 1.0,
+                "ts": "2026-09-15T09:11:17+00:00",
+                "tool": "load_system",
+                "arguments": {"system": "boxmini", "reset_matrix": True},
+            },
+            {
+                "type": "agent_thinking",
+                "t": 1.5,
+                "text": "**Initialize BoxMini**\nLoad the requested system once and clear its matrix.",
+            },
+            {
+                "type": "mcp_tool_result",
+                "t": 2.0,
+                "ts": "2026-09-15T09:11:18+00:00",
+                "tool": "load_system",
+                "call_event_id": 1.0,
+                "ok": True,
+                "result": {
+                    "content": [{"type": "text", "text": "x" * 50_000}],
+                    "structuredContent": {
+                        "result": {
+                            "ok": True,
+                            "system": {"loaded": True, "system": "boxmini"},
+                            "plan": {"available": True, "frame_count": 1},
+                        }
+                    },
+                },
+            },
+        ]
+        live = {
+            "updated_at": "2026-09-15T10:00:00+00:00",
+            "runtime": {
+                "system": {"loaded": True, "system": "boxmini", "loaded_at": 123.0},
+                "executor": {
+                    "is_executing": False,
+                    "current_frame": 500,
+                    "total_frames": 500,
+                    "frames_executed": 500,
+                    "progress": 100.0,
+                    "stage_tracking_mode": "fixed_stage",
+                },
+                "plan": {
+                    "available": True,
+                    "frame_count": 755,
+                    "planning_success": True,
+                    "active_droplet_ids": [5, 6, 7, 9, 10],
+                },
+                "droplets": {
+                    "total_droplets": 5,
+                    "active_droplet_ids": [5, 6, 7, 9, 10],
+                    "droplets": [
+                        {"id": 5, "active": True, "current_position": [60, 60], "shape_size": 4}
+                    ],
+                },
+                "visualizers": {"streamer": {"available": True, "is_running": True, "source": "camera"}},
+            },
+            "state": {"value": {"temperature": {"target": 25.0, "current": 25.2}}},
+            "scene": {"timeline_control": {"paused": False, "system_loaded": True}},
+        }
+
+        current = build_authoritative_current_state(
+            events,
+            live,
+            objective="Finish the existing protocol without restarting it.",
+            objective_source="active_goal",
+        )
+        encoded = json.dumps(current)
+        essential = current["CURRENT_STATE_ESSENTIAL"]
+
+        self.assertLess(len(encoded), 12_000)
+        self.assertNotIn("x" * 1_000, encoded)
+        self.assertEqual(essential["machine"]["executor"]["value"]["current_frame"], 500)
+        self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 755)
+        self.assertEqual(essential["machine"]["droplets"]["value"]["active_droplet_ids"], [5, 6, 7, 9, 10])
+        self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
+        self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
+        self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")
+
+    def test_completed_steps_are_bounded_chronological_and_evidence_backed(self) -> None:
+        events = []
+        for index in range(30):
+            tool = "load_system" if index == 0 else ("runtime_status" if index == 1 else f"action_{index}")
+            call_t = float(index * 3 + 1)
+            events.extend(
+                [
+                    {
+                        "type": "agent_thinking",
+                        "t": call_t - 0.5,
+                        "text": f"**Step {index}**\nPerform confirmed action {index}.",
+                    },
+                    {
+                        "type": "mcp_tool_call",
+                        "t": call_t,
+                        "tool": tool,
+                        "arguments": {"index": index, "system": "boxmini"} if index == 0 else {"index": index},
+                    },
+                    {
+                        "type": "mcp_tool_result",
+                        "t": call_t + 1,
+                        "tool": tool,
+                        "call_event_id": call_t,
+                        "via": "agent",
+                        "ok": index != 29,
+                        "error": "failed" if index == 29 else None,
+                        "result": {"ok": index != 29, "index": index},
+                    },
+                ]
+            )
+
+        current = build_authoritative_current_state(events)
+        steps = current["COMPLETED_STEPS"]["steps"]
+
+        self.assertEqual(len(steps), 24)
+        self.assertEqual(steps[0]["tool"], "load_system")
+        self.assertNotIn("runtime_status", [step["tool"] for step in steps])
+        self.assertNotIn("action_29", [step["tool"] for step in steps])
+        self.assertEqual(steps[-1]["tool"], "action_28")
+        self.assertEqual(steps[-1]["reasoner_orientation"]["title"], "Step 28")
+
+    def test_latest_tool_error_keeps_retry_instructions_without_duplicate_envelope(self) -> None:
+        events = [
+            {
+                "type": "mcp_tool_result",
+                "t": 1.0,
+                "tool": "plan_mix",
+                "ok": False,
+                "error": "footprint collision with droplet 3",
+                "arguments": {"droplet_id": 7, "method": "2d"},
+                "result": {
+                    "content": [{"type": "text", "text": "duplicated" * 2_000}],
+                    "structuredContent": {
+                        "result": {
+                            "ok": False,
+                            "reason": "footprint_collision",
+                            "error": "footprint collision with droplet 3",
+                            "required_next_tool": {"tool": "update_droplet_target", "arguments": {"droplet_id": 3}},
+                            "recommended_status_call": {"tool": "droplets_summary", "arguments": {}},
+                        }
+                    },
+                },
+            }
+        ]
+
+        current = build_authoritative_current_state(events)
+        latest = current["LATEST_TOOL_RESULT"]
+        encoded = json.dumps(latest)
+
+        self.assertFalse(latest["ok"])
+        self.assertEqual(latest["result"]["reason"], "footprint_collision")
+        self.assertEqual(latest["result"]["required_next_tool"]["tool"], "update_droplet_target")
+        self.assertEqual(latest["result"]["recommended_status_call"]["tool"], "droplets_summary")
+        self.assertNotIn("duplicatedduplicated", encoded)
 
     def test_old_tool_events_keep_only_latest_result_per_tool(self) -> None:
         events = []

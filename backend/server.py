@@ -3298,11 +3298,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return ""
         return "\n".join(
             [
-                "## Active Dashboard Goal",
+                "## Active Dashboard Goal Completion Contract",
                 "",
-                str(goal.get("objective") or "").strip(),
-                "",
-                "Treat this as the durable objective and completion criteria for this run.",
+                "The durable objective and completion criteria are in CURRENT_STATE.PENDING_OBJECTIVE.",
                 "If `timeline_status()` shows the logical timeline paused and `system_loaded` is not false, call `resume_timeline(reason=...)` once before beginning active work. If `system_loaded=false`, load the DropLogic system first; the timeline is intentionally off while no system exists.",
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
                 "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
@@ -4060,6 +4058,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 await self.record("context_compacted", **model_context.details)
 
             goal = self.goal_status()
+            active_objective = (
+                str(goal.get("objective") or "").strip()
+                if goal.get("status") == "active" and goal.get("objective")
+                else str(prompt or "").strip()
+            )
+            objective_source = "active_goal" if goal.get("status") == "active" else "current_user_request"
             pinned_context, pinned_context_metadata = self.load_pinned_context()
             goal_context = self.goal_pinned_context(goal)
             if goal_context:
@@ -4112,6 +4116,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 current_state_provider=lambda: build_authoritative_current_state(
                     self.recorder.events_for_run(active_run_id),
                     self.live if isinstance(self.live, dict) else None,
+                    objective=active_objective,
+                    objective_source=objective_source,
                 ),
                 on_reasoning=logged_reasoning,
                 on_text=logged_text,
