@@ -24,7 +24,13 @@ import websockets
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
-    from backend.agent_tools import filter_agent_tools, parse_optional_float
+    from backend.agent_tools import (
+        DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+        DASHBOARD_EVENT_WAKE_TOOL,
+        dashboard_event_wakeup_tools,
+        filter_agent_tools,
+        parse_optional_float,
+    )
     from backend.audio_handlers import AudioHandlersMixin
     from backend.calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from backend.config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
@@ -54,7 +60,13 @@ if __package__ in {None, ""}:
     )
 else:
     from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
-    from .agent_tools import filter_agent_tools, parse_optional_float
+    from .agent_tools import (
+        DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+        DASHBOARD_EVENT_WAKE_TOOL,
+        dashboard_event_wakeup_tools,
+        filter_agent_tools,
+        parse_optional_float,
+    )
     from .audio_handlers import AudioHandlersMixin
     from .calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from .config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
@@ -243,6 +255,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._live_frame_sequences: dict[str, int] = {}
         self._melting_curve_monitor_tasks: dict[str, asyncio.Task] = {}
         self._melting_curve_seen_captures: set[str] = set()
+        self._event_wakeups: dict[str, dict[str, Any]] = {}
+        self._restore_event_wakeups()
         self._audio_transcriber: Any | None = None
         self._audio_transcriber_lock = threading.Lock()
         self._audio_preload_task: asyncio.Task | None = None
@@ -363,6 +377,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "timeline_control": self.dashboard_timeline_control(),
             "agent_busy": self._agent_task is not None and not self._agent_task.done(),
             "agent_queue_length": len(self._agent_queue),
+            "event_wakeups": [
+                {
+                    "subscription_id": subscription.get("subscription_id"),
+                    "event_types": list(subscription.get("event_types") or []),
+                    "filter": dict(subscription.get("filter") or {}),
+                    "once": bool(subscription.get("once", True)),
+                    "max_triggers": int(subscription.get("max_triggers") or 1),
+                    "trigger_count": int(subscription.get("trigger_count") or 0),
+                    "expires_at": subscription.get("expires_at"),
+                }
+                for subscription in self._event_wakeups.values()
+            ],
             "context_capture": {
                 "enabled": self.context_capture_enabled,
                 "default_enabled": True,
@@ -799,7 +825,227 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
     async def record(self, event_type: str, **fields: Any) -> dict[str, Any]:
         event = self.recorder.append(event_type, **fields)
         await self.broadcast_event(event)
+        await self._dispatch_event_wakeups(event)
         return event
+
+    def _restore_event_wakeups(self) -> None:
+        """Restore unexpired subscriptions from the append-only run log."""
+        now = time.time()
+        for event in self.recorder.events_for_run(self.recorder.run_id):
+            event_type = str(event.get("type") or "")
+            if event_type == "dashboard_event_wakeup_armed":
+                subscription_id = str(event.get("subscription_id") or "").strip()
+                if not subscription_id:
+                    continue
+                expires_at = parse_optional_float(event.get("expires_at"))
+                if expires_at is not None and expires_at <= now:
+                    continue
+                self._event_wakeups[subscription_id] = {
+                    "subscription_id": subscription_id,
+                    "run_id": str(event.get("run_id") or self.recorder.run_id),
+                    "event_types": [str(item) for item in event.get("event_types") or [] if str(item).strip()],
+                    "filter": dict(event.get("filter") or {}),
+                    "instruction": str(event.get("instruction") or ""),
+                    "once": bool(event.get("once", True)),
+                    "max_triggers": int(event.get("max_triggers") or 1),
+                    "trigger_count": 0,
+                    "created_at": event.get("created_at"),
+                    "expires_at": expires_at,
+                    "websocket": None,
+                }
+            elif event_type == "dashboard_event_wakeup_triggered":
+                subscription_id = str(event.get("subscription_id") or "").strip()
+                if subscription_id:
+                    subscription = self._event_wakeups.get(subscription_id)
+                    if subscription is not None:
+                        trigger_count = int(event.get("trigger_count") or 0)
+                        subscription["trigger_count"] = trigger_count
+                        if subscription.get("once", True) or trigger_count >= max(1, int(subscription.get("max_triggers") or 1)):
+                            self._event_wakeups.pop(subscription_id, None)
+            elif event_type in {"dashboard_event_wakeup_cancelled", "dashboard_event_wakeup_expired"}:
+                subscription_id = str(event.get("subscription_id") or "").strip()
+                if subscription_id:
+                    self._event_wakeups.pop(subscription_id, None)
+
+    def _switch_run(self, recorder: Any) -> None:
+        """Switch the active run and restore only that run's wakeups."""
+        self.recorder = recorder
+        self._event_wakeups = {}
+        self._restore_event_wakeups()
+
+    @staticmethod
+    def _event_wakeup_value(event: dict[str, Any], key: str) -> Any:
+        value: Any = event
+        for part in str(key).split("."):
+            if not isinstance(value, dict) or part not in value:
+                return None
+            value = value[part]
+        return value
+
+    def _event_wakeup_matches(self, subscription: dict[str, Any], event: dict[str, Any]) -> bool:
+        subscription_run = str(subscription.get("run_id") or "")
+        event_run = str(event.get("run_id") or "")
+        if subscription_run and event_run and subscription_run != event_run:
+            return False
+        if str(event.get("type") or "") not in set(subscription.get("event_types") or []):
+            return False
+        filters = subscription.get("filter") or {}
+        if not isinstance(filters, dict):
+            return False
+        return all(self._event_wakeup_value(event, key) == value for key, value in filters.items())
+
+    async def _dispatch_event_wakeups(self, event: dict[str, Any]) -> None:
+        if not self._event_wakeups:
+            return
+        now = time.time()
+        matching: list[dict[str, Any]] = []
+        expired: list[str] = []
+        for subscription_id, subscription in list(self._event_wakeups.items()):
+            expires_at = parse_optional_float(subscription.get("expires_at"))
+            if expires_at is not None and expires_at <= now:
+                expired.append(subscription_id)
+                continue
+            if self._event_wakeup_matches(subscription, event):
+                matching.append(subscription)
+        for subscription_id in expired:
+            subscription = self._event_wakeups.pop(subscription_id, None)
+            if subscription is not None:
+                await self._record_event_wakeup_lifecycle(
+                    "dashboard_event_wakeup_expired",
+                    subscription,
+                    reason="timeout",
+                )
+        for subscription in matching:
+            subscription_id = str(subscription.get("subscription_id") or "")
+            current = self._event_wakeups.get(subscription_id)
+            if current is None:
+                continue
+            trigger_count = int(current.get("trigger_count") or 0) + 1
+            current["trigger_count"] = trigger_count
+            once = bool(current.get("once", True))
+            max_triggers = max(1, int(current.get("max_triggers") or 1))
+            if once or trigger_count >= max_triggers:
+                self._event_wakeups.pop(subscription_id, None)
+            await self._record_event_wakeup_lifecycle(
+                "dashboard_event_wakeup_triggered",
+                current,
+                event=event,
+                trigger_count=trigger_count,
+            )
+            prompt = self._event_wakeup_prompt(current, event)
+            await self.queue_agent_prompt(
+                current.get("websocket"),
+                prompt,
+                requested_run_id=str(current.get("run_id") or self.recorder.run_id),
+                event_type="agent_event_wakeup",
+            )
+
+    @staticmethod
+    def _event_wakeup_prompt(subscription: dict[str, Any], event: dict[str, Any]) -> str:
+        encoded = json.dumps(event, ensure_ascii=True, default=str)
+        if len(encoded) > 12000:
+            encoded = encoded[:12000] + "\n...[event payload truncated by dashboard]"
+        return (
+            "A dashboard event you explicitly asked to monitor has fired. Continue the active objective from "
+            "the current authoritative state; do not assume the objective is complete.\n\n"
+            f"WAKEUP INSTRUCTION:\n{subscription.get('instruction', '')}\n\n"
+            f"TRIGGER EVENT:\n{encoded}"
+        )
+
+    async def _record_event_wakeup_lifecycle(
+        self,
+        event_type: str,
+        subscription: dict[str, Any],
+        **fields: Any,
+    ) -> None:
+        await self.broadcast_event(
+            self.recorder.append(
+                event_type,
+                subscription_id=subscription.get("subscription_id"),
+                run_id=subscription.get("run_id"),
+                event_types=subscription.get("event_types"),
+                **fields,
+            )
+        )
+
+    async def arm_event_wakeup(self, arguments: dict[str, Any], websocket: Any) -> dict[str, Any]:
+        raw_types = arguments.get("event_types")
+        if not isinstance(raw_types, list):
+            return {"ok": False, "error": "event_types must be a non-empty array of exact event type strings."}
+        event_types = list(dict.fromkeys(str(item).strip() for item in raw_types if str(item).strip()))
+        if not event_types or len(event_types) > 8:
+            return {"ok": False, "error": "event_types must contain between 1 and 8 event types."}
+        instruction = str(arguments.get("instruction") or "").strip()
+        if not instruction:
+            return {"ok": False, "error": "instruction is required so the next turn knows what to verify."}
+        if len(instruction) > 4000:
+            return {"ok": False, "error": "instruction exceeds the 4000-character limit."}
+        filters = arguments.get("filter") or {}
+        if not isinstance(filters, dict) or len(filters) > 20:
+            return {"ok": False, "error": "filter must be an object with at most 20 exact field matches."}
+        timeout_seconds = parse_optional_float(arguments.get("timeout_seconds"))
+        timeout_seconds = 3600.0 if timeout_seconds is None else max(1.0, min(86400.0, timeout_seconds))
+        once = bool(arguments.get("once", True))
+        try:
+            max_triggers = int(arguments.get("max_triggers") or 1)
+        except (TypeError, ValueError):
+            max_triggers = 1
+        max_triggers = max(1, min(20, max_triggers))
+        if once:
+            max_triggers = 1
+        subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
+        subscription = {
+            "subscription_id": subscription_id,
+            "run_id": self.recorder.run_id,
+            "event_types": event_types,
+            "filter": filters,
+            "instruction": instruction,
+            "once": once,
+            "max_triggers": max_triggers,
+            "trigger_count": 0,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": time.time() + timeout_seconds,
+            "websocket": websocket,
+        }
+        self._event_wakeups[subscription_id] = subscription
+        # Record directly instead of going through ``record`` so an agent
+        # cannot accidentally wake itself by subscribing to the lifecycle
+        # event that confirms the subscription was armed.
+        await self._record_event_wakeup_lifecycle(
+            "dashboard_event_wakeup_armed",
+            subscription,
+            filter=filters,
+            instruction=instruction,
+            once=once,
+            max_triggers=max_triggers,
+            created_at=subscription["created_at"],
+            expires_at=subscription["expires_at"],
+        )
+        return {
+            "ok": True,
+            "armed": True,
+            "subscription_id": subscription_id,
+            "run_id": self.recorder.run_id,
+            "event_types": event_types,
+            "filter": filters,
+            "once": once,
+            "max_triggers": max_triggers,
+            "expires_at": subscription["expires_at"],
+            "message": "The dashboard will queue a fresh agent turn when a matching event is recorded.",
+        }
+
+    async def cancel_event_wakeup(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        subscription_id = str(arguments.get("subscription_id") or "").strip()
+        subscription = self._event_wakeups.pop(subscription_id, None)
+        if subscription is None:
+            return {"ok": False, "error": f"Unknown or already inactive event-wakeup subscription: {subscription_id}"}
+        await self.record(
+            "dashboard_event_wakeup_cancelled",
+            subscription_id=subscription_id,
+            run_id=subscription.get("run_id"),
+            reason="cancelled_by_agent",
+        )
+        return {"ok": True, "cancelled": True, "subscription_id": subscription_id}
 
     async def capture_model_context(
         self,
@@ -1642,7 +1888,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return
 
         if msg_type == "new_run":
-            self.recorder = RunRecorder(self.recorder.runs_dir)
+            self._switch_run(RunRecorder(self.recorder.runs_dir))
             self.context_capture_enabled = True
             self.now = "New run"
             await self.record("cockpit_run_created")
@@ -1652,7 +1898,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
 
         if msg_type == "select_run":
             run_id = str(message.get("run_id", "")).strip()
-            self.recorder = self.recorder.open_run(run_id)
+            self._switch_run(self.recorder.open_run(run_id))
             self.now = f"Loaded run {run_id}"
             await self.broadcast_run_loaded()
             return
@@ -2772,7 +3018,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         if msg_type == "ask_agent":
             requested_run_id = str(message.get("run_id", "")).strip()
             if requested_run_id and requested_run_id != self.recorder.run_id:
-                self.recorder = self.recorder.open_run(requested_run_id)
+                self._switch_run(self.recorder.open_run(requested_run_id))
                 self.now = f"Loaded run {requested_run_id}"
                 await self.broadcast_run_loaded()
             prompt = str(message.get("prompt", "")).strip()
@@ -2782,7 +3028,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         if msg_type == "steer_agent":
             requested_run_id = str(message.get("run_id", "")).strip()
             if requested_run_id and requested_run_id != self.recorder.run_id:
-                self.recorder = self.recorder.open_run(requested_run_id)
+                self._switch_run(self.recorder.open_run(requested_run_id))
                 self.now = f"Loaded run {requested_run_id}"
                 await self.broadcast_run_loaded()
             prompt = str(message.get("prompt", "")).strip()
@@ -3305,6 +3551,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
                 "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
                 "Do not count a planned-but-unexecuted segment as completed hardware work. Do not count a tool result with `ok=false`, `primitive_validation.ok=false`, `move_validation.ok=false`, or `planning_success=false` as successful progress.",
+                f"For background work or asynchronous routines, use `{DASHBOARD_EVENT_WAKE_TOOL}` with the exact terminal event type and a concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
                 f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
                 "If progress is blocked, say what input or external state is needed.",
@@ -3683,23 +3930,29 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._agent_task = asyncio.create_task(self.run_agent_prompt(websocket, prompt, event_type))
         await self.safe_send(websocket, {"type": "status", "status": self.status()})
 
-    async def queue_agent_prompt(self, websocket: Any, prompt: str, requested_run_id: str = "") -> None:
+    async def queue_agent_prompt(
+        self,
+        websocket: Any,
+        prompt: str,
+        requested_run_id: str = "",
+        event_type: str = "agent_prompt",
+    ) -> None:
         if not prompt:
             return
         run_id = requested_run_id or self.recorder.run_id
         if self._agent_task is None or self._agent_task.done():
             if run_id and run_id != self.recorder.run_id:
-                self.recorder = self.recorder.open_run(run_id)
+                self._switch_run(self.recorder.open_run(run_id))
                 self.now = f"Loaded run {run_id}"
                 await self.broadcast_run_loaded()
-            await self.start_agent_task(websocket, prompt, event_type="agent_prompt")
+            await self.start_agent_task(websocket, prompt, event_type=event_type)
             return
 
         self._agent_queue.append(
             {
                 "websocket": websocket,
                 "prompt": prompt,
-                "event_type": "agent_prompt",
+                "event_type": event_type,
                 "run_id": run_id,
             }
         )
@@ -3719,7 +3972,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 continue
             run_id = str(queued.get("run_id") or "").strip()
             if run_id and run_id != self.recorder.run_id:
-                self.recorder = self.recorder.open_run(run_id)
+                self._switch_run(self.recorder.open_run(run_id))
                 self.now = f"Loaded run {run_id}"
                 await self.broadcast_run_loaded()
             await self.record(
@@ -3758,6 +4011,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             tools_result = await self.mcp.list_tools()
             tools = tools_result.get("tools", []) if isinstance(tools_result, dict) else []
             tools = filter_agent_tools(tools)
+            # These are dashboard orchestration tools, deliberately kept
+            # separate from the hardware/MCP catalog.  They let the model
+            # request an asynchronous continuation without the dashboard
+            # guessing which events matter for its objective.
+            tools = [*tools, *dashboard_event_wakeup_tools()]
             guide_context_state: dict[str, Any] = {
                 "paths": [],
                 "reason": "",
@@ -3826,6 +4084,31 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                         "mcp_tool_result",
                         tool=tool,
                         ok=bool(result.get("ok")),
+                        result=result,
+                        call_event_id=call_event.get("t"),
+                        via="agent",
+                        **tool_context_metrics(result),
+                    )
+                    return result
+
+                if tool in {DASHBOARD_EVENT_WAKE_TOOL, DASHBOARD_CANCEL_EVENT_WAKE_TOOL}:
+                    call_event = await self.record(
+                        "dashboard_tool_call",
+                        tool=tool,
+                        arguments=arguments,
+                        via="agent",
+                    )
+                    try:
+                        if tool == DASHBOARD_EVENT_WAKE_TOOL:
+                            result = await self.arm_event_wakeup(arguments, websocket)
+                        else:
+                            result = await self.cancel_event_wakeup(arguments)
+                    except Exception as exc:
+                        result = {"ok": False, "error": str(exc), "isError": True}
+                    await self.record(
+                        "dashboard_tool_result",
+                        tool=tool,
+                        ok=bool(isinstance(result, dict) and result.get("ok")),
                         result=result,
                         call_event_id=call_event.get("t"),
                         via="agent",
@@ -4810,6 +5093,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             self._client_send_locks.pop(client, None)
 
     async def safe_send(self, websocket: Any, payload: dict[str, Any]) -> None:
+        # Event wakeups may outlive the browser connection that armed them.
+        # The agent still runs and its append-only events remain observable to
+        # a later dashboard connection, so there is simply no socket to notify.
+        if websocket is None:
+            return
         try:
             await self.send_text(websocket, json.dumps(payload, ensure_ascii=True), timeout_seconds=None)
         except Exception as exc:

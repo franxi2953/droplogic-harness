@@ -35,7 +35,12 @@ sys.modules.setdefault("mcp.client.stdio", SimpleNamespace(stdio_client=None))
 sys.modules.setdefault("mcp.server", SimpleNamespace(Server=object))
 sys.modules.setdefault("mcp.server.stdio", SimpleNamespace(stdio_server=None))
 
-from backend.agent_tools import filter_agent_tools
+from backend.agent_tools import (
+    DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+    DASHBOARD_EVENT_WAKE_TOOL,
+    dashboard_event_wakeup_tools,
+    filter_agent_tools,
+)
 from backend.mcp_client import McpStdioClient
 from backend.runtime_utils import websocket_closed_ok
 from backend.server import CockpitApp, exception_diagnostic, parse_next_guide_declaration
@@ -989,6 +994,105 @@ class AgentGuideDeclarationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(applied)
         self.assertIn("THE PREVIOUS NEXT_GUIDES LINE WAS INVALID", declaration_state["alert"])
         self.assertIn("agent-guide/a.md", declaration_state["alert"])
+
+class EventWakeupToolTests(unittest.TestCase):
+    def test_dashboard_tools_are_explicit_and_not_mcp_tools(self) -> None:
+        tools = dashboard_event_wakeup_tools()
+        self.assertEqual(
+            [tool["name"] for tool in tools],
+            [DASHBOARD_EVENT_WAKE_TOOL, DASHBOARD_CANCEL_EVENT_WAKE_TOOL],
+        )
+        self.assertEqual(tools[0]["inputSchema"]["required"], ["event_types", "instruction"])
+        self.assertEqual(tools[1]["inputSchema"]["required"], ["subscription_id"])
+
+    def test_event_filter_requires_exact_type_and_fields(self) -> None:
+        app = object.__new__(CockpitApp)
+        subscription = {
+            "run_id": "run-1",
+            "event_types": ["capture_finished"],
+            "filter": {"routine.id": "r-7", "ok": True},
+        }
+        self.assertTrue(
+            app._event_wakeup_matches(
+                subscription,
+                {"run_id": "run-1", "type": "capture_finished", "routine": {"id": "r-7"}, "ok": True},
+            )
+        )
+        self.assertFalse(
+            app._event_wakeup_matches(
+                subscription,
+                {"run_id": "run-1", "type": "capture_finished", "routine": {"id": "r-8"}, "ok": True},
+            )
+        )
+        self.assertFalse(
+            app._event_wakeup_matches(
+                subscription,
+                {"run_id": "run-2", "type": "capture_finished", "routine": {"id": "r-7"}, "ok": True},
+            )
+        )
+
+
+class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_shot_event_queues_fresh_agent_turn(self) -> None:
+        app = object.__new__(CockpitApp)
+        app._event_wakeups = {
+            "wake_1": {
+                "subscription_id": "wake_1",
+                "run_id": "run-1",
+                "event_types": ["capture_finished"],
+                "filter": {"routine_id": "r-7"},
+                "instruction": "Verify the final capture and continue.",
+                "once": True,
+                "max_triggers": 1,
+                "trigger_count": 0,
+                "expires_at": 9999999999,
+                "websocket": None,
+            }
+        }
+        lifecycle: list[tuple[str, dict[str, object]]] = []
+        queued: list[tuple[object, str, str, str]] = []
+
+        async def record_lifecycle(event_type: str, subscription: dict[str, object], **fields: object) -> None:
+            lifecycle.append((event_type, {"subscription_id": subscription["subscription_id"], **fields}))
+
+        async def queue(websocket: object, prompt: str, requested_run_id: str = "", event_type: str = "agent_prompt") -> None:
+            queued.append((websocket, prompt, requested_run_id, event_type))
+
+        app._record_event_wakeup_lifecycle = record_lifecycle
+        app.queue_agent_prompt = queue
+        await app._dispatch_event_wakeups(
+            {"t": 20, "run_id": "run-1", "type": "capture_finished", "routine_id": "r-7"}
+        )
+
+        self.assertNotIn("wake_1", app._event_wakeups)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0][2:], ("run-1", "agent_event_wakeup"))
+        self.assertIn("Verify the final capture", queued[0][1])
+        self.assertEqual(lifecycle[0][0], "dashboard_event_wakeup_triggered")
+
+    async def test_arm_records_without_self_triggering(self) -> None:
+        app = object.__new__(CockpitApp)
+        app._event_wakeups = {}
+        app.recorder = SimpleNamespace(run_id="run-1")
+        recorded: list[tuple[str, dict[str, object]]] = []
+
+        def append(event_type: str, **fields: object) -> dict[str, object]:
+            recorded.append((event_type, fields))
+            return {"type": event_type, **fields}
+
+        app.recorder.append = append
+        app.broadcast_event = lambda _event: asyncio.sleep(0)
+        result = await app.arm_event_wakeup(
+            {
+                "event_types": ["dashboard_event_wakeup_armed"],
+                "instruction": "Do not react to the arm confirmation.",
+            },
+            websocket=None,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][0], "dashboard_event_wakeup_armed")
+        self.assertEqual(len(app._event_wakeups), 1)
 
 
 if __name__ == "__main__":

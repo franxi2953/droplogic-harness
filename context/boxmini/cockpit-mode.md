@@ -17,3 +17,11 @@ This MCP server was launched by DropLogic Dashboard.
 - If execution is in a background wait, call `execution_wait_status(wait_seconds=<recommended_wait_seconds>)` as a timer and use the returned recommendation instead of repeatedly polling `executor_status`; Dashboard may route agent `executor_status` calls through `execution_wait_status` while a wait is active.
 - If a planning job is running, call `planning_job_status` once and wait for its returned result or recommendation instead of polling in a tight loop.
 - If a tool result has `reason: "mcp_runtime_health_failed"` or `tool_not_run`, stop hardware execution and inspect the reported health payload before continuing. Restart/reload from the current physical state only after the runtime is healthy.
+
+## Asynchronous event wakeups
+
+- The dashboard exposes the provider-agnostic orchestration tool `dashboard_wait_for_event`. Use it when a background routine, execution wait, capture, or other asynchronous operation must be checked after a later event. It returns immediately and arms a new reasoning turn; it does not keep the current tool call or HTTP request open.
+- Pass exact event type names in `event_types`, an optional exact-field `filter`, and a short `instruction` describing what the next turn must verify. Prefer a terminal event (for example `melting_curve_capture_finished`) over every intermediate sample unless each sample genuinely requires a decision.
+- The dashboard will wake the agent with the active objective, authoritative current state, the saved instruction, and the triggering event. Re-read live state before acting. A wakeup is not evidence that the objective is complete.
+- Use `dashboard_cancel_event_wait` with the returned `subscription_id` when the wait is no longer relevant. `once=true` is the safe default; use a bounded `max_triggers` for deliberate repeated monitoring.
+- `agent_finished: Done` means only that this reasoning round ended. Mark the dashboard goal complete only after the final wakeup has verified all objective criteria and you have called `dashboard_complete_goal`.
