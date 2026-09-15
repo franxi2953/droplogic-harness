@@ -8016,12 +8016,16 @@ function setTimelineScaleMode(mode) {
   state.timeline.scaleMode = next;
   const scene = state.live?.scene?.result || state.live?.scene;
   if (!wasFollowingLive) markTimelineManualPreview(scene);
-  if (wasFollowingLive && next === "frames") {
+  if (next === "frames") {
     const count = timelineFrameCount(scene);
-    const live = liveFrameIndex(scene);
+    const live = wasFollowingLive ? liveFrameIndex(scene) : selectedTimelineFrame(scene);
     if (count && Number.isFinite(Number(live))) {
       const visible = timelineVisibleFrames(count);
-      state.timeline.offsetFrame = clamp(Number(live) - visible + 1, 0, Math.max(0, count - visible));
+      state.timeline.offsetFrame = clamp(
+        wasFollowingLive ? Number(live) - visible + 1 : Number(live) - visible / 2,
+        0,
+        Math.max(0, count - visible),
+      );
     }
   }
   renderTimelineScaleToggle();
