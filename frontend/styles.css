@@ -1360,6 +1360,34 @@ button:disabled {
   gap: 10px;
 }
 
+.timeline-scale-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 26px;
+  padding: 2px;
+  border: 1px solid rgba(191, 90, 242, 0.26);
+  border-radius: 7px;
+  background: rgba(191, 90, 242, 0.06);
+}
+
+.timeline-scale-toggle button {
+  height: 20px;
+  min-height: 20px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 10px;
+}
+
+.timeline-scale-toggle button.active {
+  color: #f6e7ff;
+  background: rgba(191, 90, 242, 0.28);
+  box-shadow: 0 0 0 1px rgba(221, 190, 255, 0.22) inset;
+}
+
 .state-header-actions {
   display: flex;
   align-items: center;

@@ -250,6 +250,10 @@
                         <h2>Plan Timeline</h2>
                       </div>
                       <div class="timeline-controls">
+                        <div class="timeline-scale-toggle" role="group" aria-label="Timeline scale">
+                          <button type="button" data-timeline-scale="time" class="active" aria-pressed="true">Time</button>
+                          <button type="button" data-timeline-scale="frames" aria-pressed="false">Frames</button>
+                        </div>
                         <button id="timelineLive" type="button" title="Return to the currently executing frame">Go Live</button>
                         <button id="timelineStopToggle" class="timeline-stop-toggle" type="button" title="Stop or resume timeline recording">Stop Recording</button>
                         <button id="timelineOverlayToggle" class="timeline-overlay-toggle" type="button" title="Choose timeline overlays" aria-expanded="false">Overlays</button>

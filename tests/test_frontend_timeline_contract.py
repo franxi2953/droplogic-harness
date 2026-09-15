@@ -74,3 +74,35 @@ def test_timeline_distinguishes_failed_tool_events() -> None:
     assert "`tool_error_${tool}`" in source
     assert "`Failed · ${formatTimelineEventType(tool)}`" in source
     assert 'key.includes("tool_error")' in source
+
+
+def test_timeline_exposes_distinct_frame_and_time_axes() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    ruler = source[source.index("function drawTimelineRuler"):source.index("function drawTimelineTimeCursor")]
+    time_axis = source[source.index("function drawTimelineTimeAxis"):source.index("function formatRelativeSeconds")]
+    assert 'ctx.fillText("FRAME", layout.left - 6, frameAxisY)' in ruler
+    assert "ctx.fillText(`F${frame + 1}`, x, frameAxisY - 7)" in ruler
+    assert 'ctx.fillText("TIME", layout.left - 6, y)' in time_axis
+    assert "const x = layout.left + layout.trackWidth * progress" in time_axis
+    assert "const time = timelineTimeForX(layout, x)" in time_axis
+
+
+def test_timeline_tool_hover_uses_time_while_plan_hover_uses_frame_duration() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    span_text = source[source.index("function timelineEventSpanText"):source.index("function timelineEventMetaLines")]
+    assert "event?.time_based && timelineHasFiniteNumber(event?.start_time)" in span_text
+    assert "near frame" in span_text
+    assert "${frameCount} frames" in span_text
+
+
+def test_timeline_scale_toggle_and_frame_viewport_contract() -> None:
+    html = (APP_JS.parent / "index.html").read_text(encoding="utf-8")
+    source = APP_JS.read_text(encoding="utf-8")
+    assert 'data-timeline-scale="time"' in html
+    assert 'data-timeline-scale="frames"' in html
+    assert "function setTimelineScaleMode" in source
+    assert "state.timeline.frameZoom" in source
+    assert 'layout?.scaleMode === "frames"' in source
+    assert "visibleFrameSpan" in source

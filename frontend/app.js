@@ -301,6 +301,8 @@ const state = {
     hoverRaf: null,
     pendingHover: null,
     zoom: 1,
+    scaleMode: "time",
+    frameZoom: 1,
     offsetFrame: 0,
     timeOffset: 0,
     selectedTime: null,
@@ -1200,6 +1202,9 @@ function timelineLayoutCacheKey(scene, count, width, height) {
     Math.round(Number(height) || 0),
     Number(count) || 0,
     Number(state.timeline.zoom || 1).toFixed(4),
+    timelineScaleMode(),
+    Number(state.timeline.frameZoom || 1).toFixed(4),
+    Number(state.timeline.offsetFrame || 0).toFixed(3),
     Number(state.timeline.timeOffset || 0).toFixed(3),
   ].join("|");
 }
@@ -4306,7 +4311,11 @@ window.addEventListener("DOMContentLoaded", () => {
         const rect = planTimeline.getBoundingClientRect();
         const layout = timelineLayout(rect.width || planTimeline.clientWidth || 1, rect.height || planTimeline.clientHeight || 1, count, scene);
         const delta = (event.deltaX || event.deltaY) / Math.max(24, layout.trackWidth || planTimeline.clientWidth || 1);
-        panTimelineTime(delta * layout.visibleTimeRange.duration, { deferRender: true });
+        if (timelineScaleMode() === "frames") {
+          panTimelineFrames(delta * layout.visibleFrameSpan, { deferRender: true });
+        } else {
+          panTimelineTime(delta * layout.visibleTimeRange.duration, { deferRender: true });
+        }
       } else {
         zoomTimelineAtEvent(event, { deferRender: true });
       }
@@ -4377,6 +4386,9 @@ window.addEventListener("DOMContentLoaded", () => {
       updateTimelineHover(null);
       if (!renderTimelineHoverCursorFast()) schedulePlanTimelineRender();
     });
+  }
+  for (const button of document.querySelectorAll("[data-timeline-scale]")) {
+    button.addEventListener("click", () => setTimelineScaleMode(button.getAttribute("data-timeline-scale")));
   }
   const timelineRangeTrack = $("timelineRangeTrack");
   if (timelineRangeTrack) {
@@ -7173,28 +7185,33 @@ function renderTimelineRangeSelector(layout = null) {
     const timeline = effectiveTimeline(scene);
     const fullTimeRange = timelineDisplayTimeRange(scene, timeline, count);
     syncTimelineViewport(count, fullTimeRange);
-    layout = {
-      fullTimeRange,
-      visibleTimeRange: timelineVisibleTimeRange(fullTimeRange),
-    };
+    const canvas = $("planTimeline");
+    layout = timelineLayout(
+      canvas?.clientWidth || 960,
+      canvas?.clientHeight || 220,
+      count,
+      scene,
+      timeline,
+    );
   }
   const full = layout?.fullTimeRange;
   const visible = layout?.visibleTimeRange;
-  if (!count || !full?.duration || !visible?.duration) {
+  const frameMode = timelineScaleMode() === "frames";
+  if (!count || (frameMode ? !layout?.frameEndExclusive : !full?.duration || !visible?.duration)) {
     selector.classList.add("disabled");
     windowEl.style.left = "0%";
     windowEl.style.width = "100%";
-    startLabel.textContent = "+0s";
-    endLabel.textContent = "+0s";
+    startLabel.textContent = frameMode ? "F1" : "+0s";
+    endLabel.textContent = frameMode ? `F${count}` : "+0s";
     return;
   }
   selector.classList.remove("disabled");
-  const left = clamp((visible.start - full.start) / full.duration, 0, 1);
-  const width = clamp(visible.duration / full.duration, 0, 1 - left);
+  const left = frameMode ? clamp(layout.frameStart / Math.max(1, count), 0, 1) : clamp((visible.start - full.start) / full.duration, 0, 1);
+  const width = frameMode ? clamp((layout.frameEndExclusive - layout.frameStart) / Math.max(1, count), 0, 1 - left) : clamp(visible.duration / full.duration, 0, 1 - left);
   windowEl.style.left = `${left * 100}%`;
   windowEl.style.width = `${Math.max(0.2, width * 100)}%`;
-  startLabel.textContent = `+${formatRelativeSeconds(visible.start - full.start)}`;
-  endLabel.textContent = `+${formatRelativeSeconds(visible.end - full.start)}`;
+  startLabel.textContent = frameMode ? `F${Math.floor(layout.frameStart) + 1}` : `+${formatRelativeSeconds(visible.start - full.start)}`;
+  endLabel.textContent = frameMode ? `F${Math.ceil(layout.frameEndExclusive)}` : `+${formatRelativeSeconds(visible.end - full.start)}`;
   selector.title = `Visible range ${startLabel.textContent} to ${endLabel.textContent}`;
   windowEl.classList.toggle("dragging", Boolean(state.timeline.rangeDrag.active));
 }
@@ -7222,9 +7239,9 @@ function startTimelineRangeDrag(event) {
     moved: false,
   };
   if (mode === "select") {
-    setTimelineVisibleRange(time, time + timelineMinVisibleDuration(metrics.full), metrics);
+    setTimelineVisibleRange(time, time + (metrics.frameMode ? 1 : timelineMinVisibleDuration(metrics.full)), metrics);
   }
-  renderTimelineRangeSelector({ fullTimeRange: metrics.full, visibleTimeRange: metrics.visible });
+  renderTimelineRangeSelector();
 }
 
 function updateTimelineRangeDrag(event) {
@@ -7233,16 +7250,18 @@ function updateTimelineRangeDrag(event) {
   const metrics = timelineRangeSelectorMetrics();
   if (!metrics) return;
   const time = timelineRangeTimeFromEvent(event, metrics);
-  const minDuration = timelineMinVisibleDuration(metrics.full);
+  const minDuration = metrics.frameMode ? 1 : timelineMinVisibleDuration(metrics.full);
+  const fullStart = metrics.frameMode ? 0 : metrics.full.start;
+  const fullEnd = metrics.frameMode ? metrics.count : metrics.full.end;
   let start = Number(drag.start);
   let end = Number(drag.end);
   if (drag.mode === "start") {
-    start = clamp(time, metrics.full.start, end - minDuration);
+    start = clamp(time, fullStart, end - minDuration);
   } else if (drag.mode === "end") {
-    end = clamp(time, start + minDuration, metrics.full.end);
+    end = clamp(time, start + minDuration, fullEnd);
   } else if (drag.mode === "move") {
     const duration = Math.max(minDuration, end - start);
-    start = clamp(time - Number(drag.offset || 0), metrics.full.start, metrics.full.end - duration);
+    start = clamp(time - Number(drag.offset || 0), fullStart, fullEnd - duration);
     end = start + duration;
   } else {
     start = Math.min(Number(drag.anchorTime), time);
@@ -7291,12 +7310,16 @@ function timelineRangeSelectorMetrics() {
     count,
     timeline,
     full,
-    visible: timelineVisibleTimeRange(full),
+    visible: timelineScaleMode() === "frames"
+      ? { start: Number(state.timeline.offsetFrame) || 0, end: Math.min(count, (Number(state.timeline.offsetFrame) || 0) + timelineVisibleFrames(count)), duration: timelineVisibleFrames(count) }
+      : timelineVisibleTimeRange(full),
+    frameMode: timelineScaleMode() === "frames",
   };
 }
 
 function timelineRangeTimeFromEvent(event, metrics) {
   const progress = clamp((event.clientX - metrics.rect.left) / Math.max(1, metrics.rect.width), 0, 1);
+  if (metrics.frameMode) return progress * metrics.count;
   return metrics.full.start + progress * metrics.full.duration;
 }
 
@@ -7305,6 +7328,20 @@ function setTimelineVisibleRange(startTime, endTime, metricsOrScene = null) {
     ? metricsOrScene
     : timelineRangeSelectorMetrics();
   if (!metrics?.full?.duration) return;
+  if (metrics.frameMode) {
+    let start = Number(startTime);
+    let end = Number(endTime);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+    if (end < start) [start, end] = [end, start];
+    const span = clamp(end - start, 1, metrics.count);
+    start = clamp(start, 0, metrics.count - span);
+    state.timeline.followLive = false;
+    markTimelineManualPreview(metrics.scene);
+    state.timeline.frameZoom = clamp(metrics.count / span, 1, 80);
+    state.timeline.offsetFrame = start;
+    schedulePlanTimelineRender();
+    return;
+  }
   const full = metrics.full;
   let start = Number(startTime);
   let end = Number(endTime);
@@ -7509,12 +7546,27 @@ function timelineLayout(width, height, count, sceneArg = null, timelineArg = nul
   const laneHeight = Math.max(14, Math.min(20, (height - top - bottom - laneGap * (laneCount - 1)) / laneCount));
   const lanePitch = laneHeight + laneGap;
   const axisY = top + laneCount * lanePitch + 4;
-  const visibleTimeRange = timelineVisibleTimeRange(fullTimeRange);
   const frameTimeModel = timelineFrameTimeModel(scene, timeline, count, fullTimeRange);
   const timeWarp = timelineTimeWarp(fullTimeRange, scene, timeline);
-  const startFrame = timelineFrameForTimeModel(frameTimeModel, visibleTimeRange.start, count);
-  const endFrame = timelineFrameForTimeModel(frameTimeModel, visibleTimeRange.end, count);
-  const visibleFrames = Math.max(1, Math.min(count || 1, endFrame - startFrame + 1));
+  const scaleMode = timelineScaleMode();
+  let visibleTimeRange;
+  let frameStart;
+  let frameEndExclusive;
+  if (scaleMode === "frames") {
+    const visibleFrameSpan = timelineVisibleFrames(count);
+    frameStart = clamp(Number(state.timeline.offsetFrame) || 0, 0, Math.max(0, count - visibleFrameSpan));
+    frameEndExclusive = Math.min(count, frameStart + visibleFrameSpan);
+    const visibleStartTime = timelineTimeForFrameModel(frameTimeModel, frameStart);
+    const visibleEndTime = timelineTimeForFrameModel(frameTimeModel, frameEndExclusive);
+    visibleTimeRange = { start: visibleStartTime, end: visibleEndTime, duration: Math.max(0.001, visibleEndTime - visibleStartTime), offset: frameStart };
+  } else {
+    visibleTimeRange = timelineVisibleTimeRange(fullTimeRange);
+    frameStart = timelineFrameForTimeModel(frameTimeModel, visibleTimeRange.start, count);
+    frameEndExclusive = Math.min(count, timelineFrameForTimeModel(frameTimeModel, visibleTimeRange.end, count) + 1);
+  }
+  const startFrame = Math.max(0, Number(frameStart) || 0);
+  const endFrame = Math.max(startFrame, Math.min(Math.max(0, count - 1), Math.ceil(Number(frameEndExclusive) || 1) - 1));
+  const visibleFrames = scaleMode === "frames" ? Math.max(1, Number(frameEndExclusive) - Number(frameStart)) : Math.max(1, endFrame - startFrame + 1);
   return {
     left,
     right,
@@ -7530,6 +7582,10 @@ function timelineLayout(width, height, count, sceneArg = null, timelineArg = nul
     height,
     count,
     visibleFrames,
+    visibleFrameSpan: scaleMode === "frames" ? visibleFrames : Math.max(1, endFrame - startFrame + 1),
+    scaleMode,
+    frameStart: startFrame,
+    frameEndExclusive: Math.max(startFrame + 1, Number(frameEndExclusive) || startFrame + 1),
     startFrame,
     endFrame,
     fullTimeRange,
@@ -7540,17 +7596,27 @@ function timelineLayout(width, height, count, sceneArg = null, timelineArg = nul
 }
 
 function timelineXForFrame(layout, frame) {
+  if (layout?.scaleMode === "frames") {
+    return layout.left + ((Number(frame) - layout.frameStart) / Math.max(0.001, layout.frameEndExclusive - layout.frameStart)) * layout.trackWidth;
+  }
   const time = timelineTimeForFrame(layout, frame);
   return timelineXForTime(layout, layout.visibleTimeRange, time);
 }
 
 function timelineFrameForX(layout, x) {
+  if (layout?.scaleMode === "frames") {
+    return clamp(layout.frameStart + ((Number(x) - layout.left) / Math.max(1, layout.trackWidth)) * (layout.frameEndExclusive - layout.frameStart), 0, Math.max(0, layout.count - 1));
+  }
   return timelineFrameForTime(layout, timelineTimeForX(layout, x));
 }
 
 function timelineTimeForX(layout, x) {
-  const range = layout?.visibleTimeRange || { start: 0, duration: 1 };
   const progress = clamp((Number(x) - layout.left) / Math.max(1, layout.trackWidth), 0, 1);
+  if (layout?.scaleMode === "frames") {
+    const frame = layout.frameStart + progress * (layout.frameEndExclusive - layout.frameStart);
+    return timelineTimeForFrame(layout, frame);
+  }
+  const range = layout?.visibleTimeRange || { start: 0, duration: 1 };
   if (layout?.timeWarp) {
     const warpedStart = timelineWarpedTimeForReal(layout.timeWarp, range.start);
     const warpedEnd = timelineWarpedTimeForReal(layout.timeWarp, range.end);
@@ -7935,12 +8001,37 @@ function timelineMaxZoomForRange(range) {
 
 function timelineVisibleFrames(count) {
   if (!count) return 1;
-  const zoom = clamp(Number(state.timeline.zoom) || 1, 1, 80);
-  return Math.max(1, Math.ceil(count / zoom));
+  const zoom = clamp(Number(timelineScaleMode() === "frames" ? state.timeline.frameZoom : state.timeline.zoom) || 1, 1, 80);
+  return Math.max(1, count / zoom);
+}
+
+function timelineScaleMode() {
+  return state.timeline.scaleMode === "frames" ? "frames" : "time";
+}
+
+function setTimelineScaleMode(mode) {
+  const next = mode === "frames" ? "frames" : "time";
+  if (state.timeline.scaleMode === next) return;
+  state.timeline.scaleMode = next;
+  state.timeline.followLive = false;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  markTimelineManualPreview(scene);
+  renderTimelineScaleToggle();
+  schedulePlanTimelineRender();
+}
+
+function renderTimelineScaleToggle() {
+  const mode = timelineScaleMode();
+  for (const button of document.querySelectorAll("[data-timeline-scale]")) {
+    const active = button.getAttribute("data-timeline-scale") === mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
 }
 
 function syncTimelineViewport(count, range = null) {
   state.timeline.zoom = clamp(Number(state.timeline.zoom) || 1, 1, range ? timelineMaxZoomForRange(range) : 80);
+  state.timeline.frameZoom = clamp(Number(state.timeline.frameZoom) || 1, 1, 80);
   if (range?.duration) {
     const duration = Math.max(0.001, Number(range.duration) || 0.001);
     const visibleDuration = clamp(duration / state.timeline.zoom, timelineMinVisibleDuration(range), duration);
@@ -7955,8 +8046,16 @@ function panTimelineFrames(deltaFrames) {
   const count = timelineFrameCount(state.live?.scene?.result || state.live?.scene);
   if (!count) return;
   const scene = state.live?.scene?.result || state.live?.scene;
-  const delay = timelineFrameTimeModel(scene, effectiveTimeline(scene), count).frameDelay;
-  panTimelineTime(deltaFrames * delay);
+  state.timeline.followLive = false;
+  markTimelineManualPreview(scene);
+  syncTimelineViewport(count);
+  const visible = timelineVisibleFrames(count);
+  state.timeline.offsetFrame = clamp(
+    (Number(state.timeline.offsetFrame) || 0) + Number(deltaFrames || 0),
+    0,
+    Math.max(0, count - visible),
+  );
+  schedulePlanTimelineRender();
 }
 
 function panTimelineTime(deltaSeconds, options = {}) {
@@ -7983,6 +8082,20 @@ function zoomTimelineAtEvent(event, options = {}) {
   markTimelineManualPreview(scene);
   const rect = canvas.getBoundingClientRect();
   const oldLayout = timelineLayout(rect.width || canvas.clientWidth || 1, rect.height || canvas.clientHeight || 1, count, scene);
+  if (timelineScaleMode() === "frames") {
+    const pointerX = event.clientX - rect.left;
+    const cursorFrame = timelineFrameForX(oldLayout, pointerX);
+    const ratio = clamp((pointerX - oldLayout.left) / Math.max(1, oldLayout.trackWidth), 0, 1);
+    const oldZoom = clamp(Number(state.timeline.frameZoom) || 1, 1, 80);
+    const newZoom = clamp(oldZoom * (event.deltaY < 0 ? 1.25 : 0.8), 1, 80);
+    if (Math.abs(newZoom - oldZoom) < 0.001) return;
+    const newSpan = Math.max(1, count / newZoom);
+    state.timeline.frameZoom = newZoom;
+    state.timeline.offsetFrame = clamp(cursorFrame - ratio * newSpan, 0, Math.max(0, count - newSpan));
+    if (options.deferRender) queueTimelineWheelRender();
+    else schedulePlanTimelineRender();
+    return;
+  }
   const cursorTime = timelineTimeForX(oldLayout, event.clientX - rect.left);
   const direction = event.deltaY < 0 ? 1 : -1;
   const factor = direction > 0 ? 1.25 : 0.8;
@@ -8049,6 +8162,20 @@ function zoomTimelineButton(factor) {
   if (!count) return;
   state.timeline.followLive = false;
   markTimelineManualPreview(scene);
+  if (timelineScaleMode() === "frames") {
+    const oldZoom = clamp(Number(state.timeline.frameZoom) || 1, 1, 80);
+    const newZoom = clamp(oldZoom * Number(factor || 1), 1, 80);
+    if (Math.abs(newZoom - oldZoom) < 0.001) return;
+    const visible = timelineVisibleFrames(count);
+    const focus = timelineHasFiniteNumber(state.timeline.selectedFrame)
+      ? Number(state.timeline.selectedFrame)
+      : (Number(state.timeline.offsetFrame) || 0) + visible / 2;
+    const nextVisible = Math.max(1, count / newZoom);
+    state.timeline.frameZoom = newZoom;
+    state.timeline.offsetFrame = clamp(focus - nextVisible / 2, 0, Math.max(0, count - nextVisible));
+    schedulePlanTimelineRender();
+    return;
+  }
   const timeline = effectiveTimeline(scene);
   const range = timelineDisplayTimeRange(scene, timeline, count);
   const visible = timelineVisibleTimeRange(range);
@@ -8077,14 +8204,19 @@ function drawTimelineRuler(ctx, layout, count) {
     ctx.fill();
     ctx.stroke();
   }
+  const frameAxisY = Math.max(14, layout.top - 11);
   ctx.beginPath();
-  ctx.moveTo(layout.left, layout.axisY);
-  ctx.lineTo(layout.left + layout.trackWidth, layout.axisY);
-  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.moveTo(layout.left, frameAxisY);
+  ctx.lineTo(layout.left + layout.trackWidth, frameAxisY);
+  ctx.strokeStyle = "rgba(191, 90, 242, 0.28)";
   ctx.stroke();
 
-  ctx.fillStyle = "#8e8e93";
-  ctx.font = "10px -apple-system, BlinkMacSystemFont, Segoe UI";
+  ctx.fillStyle = "rgba(221, 190, 255, 0.88)";
+  ctx.font = "700 8px -apple-system, BlinkMacSystemFont, Segoe UI";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText("FRAME", layout.left - 6, frameAxisY);
+  ctx.textAlign = "center";
   const pxPerFrame = layout.trackWidth / Math.max(1, layout.visibleFrames - 1);
   if (pxPerFrame >= 7) {
     ctx.strokeStyle = "rgba(255,255,255,0.075)";
@@ -8093,7 +8225,7 @@ function drawTimelineRuler(ctx, layout, count) {
     for (let frame = first; frame <= last; frame += 1) {
       const x = timelineXForFrame(layout, frame);
       ctx.beginPath();
-      ctx.moveTo(x, layout.top - 3);
+      ctx.moveTo(x, frameAxisY + 1);
       ctx.lineTo(x, layout.axisY + 4);
       ctx.stroke();
     }
@@ -8103,11 +8235,11 @@ function drawTimelineRuler(ctx, layout, count) {
     const frame = Math.round(layout.startFrame + Math.max(0, layout.visibleFrames - 1) * (tick / divisions));
     const x = timelineXForFrame(layout, frame);
     ctx.beginPath();
-    ctx.moveTo(x, layout.axisY - 4);
-    ctx.lineTo(x, layout.axisY + 5);
-    ctx.strokeStyle = "rgba(255,255,255,0.2)";
+    ctx.moveTo(x, frameAxisY - 3);
+    ctx.lineTo(x, frameAxisY + 4);
+    ctx.strokeStyle = "rgba(221, 190, 255, 0.42)";
     ctx.stroke();
-    ctx.fillText(String(frame + 1), x - 5, layout.axisY + 15);
+    ctx.fillText(`F${frame + 1}`, x, frameAxisY - 7);
   }
   ctx.restore();
 }
@@ -8203,11 +8335,24 @@ function drawTimelineEvents(ctx, layout, events, count) {
     if (!Number.isFinite(x0) || !Number.isFinite(x1)) return;
     const y = layout.top + lane * layout.lanePitch;
     const eventLabel = timelineMarkerLabel(event);
-    const rawVisualW = Math.max(1.5, x1 - x0);
+    let eventX0 = x0;
+    let eventX1 = x1;
+    if (layout.scaleMode === "frames" && !semanticMarker && Number.isFinite(eventStartFrame) && Number.isFinite(eventEndFrame)) {
+      eventX0 = timelineXForFrame(layout, eventStartFrame);
+      eventX1 = timelineXForFrame(layout, eventEndFrame + 1);
+    }
+    const visibleLeft = layout.left;
+    const visibleRight = layout.left + layout.trackWidth;
+    const rawEventStart = Math.min(eventX0, eventX1);
+    const rawEventEnd = Math.max(eventX0, eventX1);
+    const clippedEventStart = clamp(rawEventStart, visibleLeft, visibleRight);
+    const clippedEventEnd = clamp(rawEventEnd, visibleLeft, visibleRight);
+    eventX0 = clippedEventStart;
+    const rawVisualW = Math.max(1.5, clippedEventEnd - clippedEventStart);
     const singleFrame = eventStartFrame === eventEndFrame || semanticMarker;
     const visualW = semanticMarker ? 1.5 : rawVisualW;
-    const clippedW = Math.min(visualW, layout.left + layout.trackWidth - x0);
-    const markerX = x0 + Math.max(1.5, clippedW) / 2;
+    const clippedW = Math.min(visualW, visibleRight - eventX0);
+    const markerX = eventX0 + Math.max(1.5, clippedW) / 2;
     const hitW = Math.max(18, clippedW);
     const hitX = clamp(
       markerX - hitW / 2,
@@ -8227,7 +8372,7 @@ function drawTimelineEvents(ctx, layout, events, count) {
       event,
       label: eventLabel,
     });
-    roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);
+    roundedRect(ctx, eventX0, y + 2, clippedW, layout.laneHeight - 4, 4);
     ctx.fillStyle = timelineEventColor(event.type, selected ? 0.98 : 0.86);
     ctx.fill();
     ctx.strokeStyle = selected ? "rgba(255, 255, 255, 0.88)" : timelineEventColor(event.type, 1);
@@ -8237,7 +8382,7 @@ function drawTimelineEvents(ctx, layout, events, count) {
       ctx.save();
       ctx.shadowColor = "rgba(255, 214, 10, 0.52)";
       ctx.shadowBlur = 10;
-      roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);
+      roundedRect(ctx, eventX0, y + 2, clippedW, layout.laneHeight - 4, 4);
       ctx.strokeStyle = "rgba(255, 214, 10, 0.88)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
@@ -8278,11 +8423,11 @@ function drawTimelineEvents(ctx, layout, events, count) {
     if (!semanticMarker && clippedW > 54) {
       ctx.save();
       ctx.beginPath();
-      roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);
+      roundedRect(ctx, eventX0, y + 2, clippedW, layout.laneHeight - 4, 4);
       ctx.clip();
       ctx.fillStyle = "#050607";
       ctx.font = "10px -apple-system, BlinkMacSystemFont, Segoe UI";
-      ctx.fillText(eventLabel, x0 + 6, y + layout.laneHeight / 2 + 3);
+      ctx.fillText(eventLabel, eventX0 + 6, y + layout.laneHeight / 2 + 3);
       ctx.restore();
     }
   });
@@ -8625,6 +8770,7 @@ function drawTimelineOverlays(ctx, layout, scene, timeline, count) {
 }
 
 function drawTimelineIdleGaps(ctx, layout, range, hitboxes) {
+  if (layout?.scaleMode === "frames") return;
   const segments = layout?.timeWarp?.segments || [];
   if (!segments.length || !range?.duration) return;
   const top = Math.max(4, layout.top - 22);
@@ -9742,18 +9888,22 @@ function drawTimelineTimeAxis(ctx, layout, range, fullRange = null) {
   ctx.stroke();
   ctx.fillStyle = "rgba(100, 210, 255, 0.76)";
   ctx.font = "9px -apple-system, BlinkMacSystemFont, Segoe UI";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText("TIME", layout.left - 6, y);
+  ctx.textAlign = "center";
   const divisions = Math.min(7, Math.max(2, Math.floor(layout.trackWidth / 150)));
   for (let tick = 0; tick <= divisions; tick += 1) {
     const progress = tick / divisions;
-    const time = range.start + range.duration * progress;
-    const x = timelineXForTime(layout, range, time);
-    if (!Number.isFinite(x)) continue;
+    const x = layout.left + layout.trackWidth * progress;
+    const time = timelineTimeForX(layout, x);
+    if (!Number.isFinite(time)) continue;
     ctx.beginPath();
     ctx.moveTo(x, y - 4);
     ctx.lineTo(x, y + 3);
     ctx.stroke();
     const origin = Number.isFinite(Number(fullRange?.start)) ? Number(fullRange.start) : range.start;
-    ctx.fillText(`+${formatRelativeSeconds(time - origin)}`, x - 8, y + 11);
+    ctx.fillText(`+${formatRelativeSeconds(time - origin)}`, x, y + 10);
   }
   ctx.restore();
 }
@@ -10722,7 +10872,8 @@ function selectTimelineFrameFromEvent(event) {
   markTimelineManualPreview(scene);
   state.timeline.selectedTime = time;
   state.timeline.selectedFrame = frame;
-  ensureTimelineTimeVisible(time, scene, count);
+  if (timelineScaleMode() === "frames") ensureTimelineFrameVisible(frame, count);
+  else ensureTimelineTimeVisible(time, scene, count);
   renderMatrixPanel(state.live || {});
   if (!renderTimelineHoverCursorFast(scene, { updateControls: true })) schedulePlanTimelineRender();
 }
@@ -11048,12 +11199,21 @@ function timelineOverlaySpanText(overlay) {
 
 function timelineEventSpanText(event) {
   const span = event?.frame_span;
+  if (event?.time_based && timelineHasFiniteNumber(event?.start_time)) {
+    const timeLabel = eventTimeLabel({ t: Number(event.start_time) });
+    if (!Array.isArray(span) || span.length < 2) return timeLabel;
+    const frame = Number(span[0]);
+    return Number.isFinite(frame) ? `${timeLabel} · near frame ${Math.trunc(frame) + 1}` : timeLabel;
+  }
   if (!Array.isArray(span) || span.length < 2) return "Frames unavailable";
   const start = Number(span[0]);
   const end = Number(span[1]);
   if (!Number.isFinite(start) || !Number.isFinite(end)) return "Frames unavailable";
-  if (start === end) return `Frame ${Math.trunc(start) + 1}`;
-  return `Frames ${Math.trunc(Math.min(start, end)) + 1}-${Math.trunc(Math.max(start, end)) + 1}`;
+  const first = Math.trunc(Math.min(start, end)) + 1;
+  const last = Math.trunc(Math.max(start, end)) + 1;
+  const frameCount = Math.abs(Math.trunc(end) - Math.trunc(start)) + 1;
+  if (start === end) return `Frame ${first} · 1 frame`;
+  return `Frames ${first}-${last} · ${frameCount} frames`;
 }
 
 function timelineEventMetaLines(event) {
@@ -11227,6 +11387,14 @@ function followLiveTimeline() {
 
 function ensureTimelineFrameVisible(frame, count) {
   if (!Number.isFinite(Number(frame)) || !count) return;
+  if (timelineScaleMode() === "frames") {
+    syncTimelineViewport(count);
+    const visible = timelineVisibleFrames(count);
+    if (frame < state.timeline.offsetFrame) state.timeline.offsetFrame = frame;
+    else if (frame >= state.timeline.offsetFrame + visible) state.timeline.offsetFrame = frame - visible + 1;
+    state.timeline.offsetFrame = clamp(state.timeline.offsetFrame, 0, Math.max(0, count - visible));
+    return;
+  }
   const scene = state.live?.scene?.result || state.live?.scene;
   const time = timelineTimeForFrameFromScene(scene, frame);
   if (Number.isFinite(Number(time))) {
@@ -11261,6 +11429,16 @@ function dragPanTimeline(event) {
   if (!canvas || !count) return;
   const rect = canvas.getBoundingClientRect();
   const layout = timelineLayout(rect.width || canvas.clientWidth || 1, rect.height || canvas.clientHeight || 1, count, scene);
+  if (timelineScaleMode() === "frames") {
+    const framesPerPixel = layout.visibleFrameSpan / Math.max(1, layout.trackWidth);
+    state.timeline.offsetFrame = clamp(
+      state.timeline.dragStartOffsetFrame - (event.clientX - state.timeline.dragStartX) * framesPerPixel,
+      0,
+      Math.max(0, count - layout.visibleFrameSpan),
+    );
+    schedulePlanTimelineRender();
+    return;
+  }
   const secondsPerPixel = layout.visibleTimeRange.duration / Math.max(1, layout.trackWidth);
   const deltaSeconds = -(event.clientX - state.timeline.dragStartX) * secondsPerPixel;
   const maxOffset = Math.max(0, layout.fullTimeRange.duration - layout.visibleTimeRange.duration);
