@@ -106,3 +106,15 @@ def test_timeline_scale_toggle_and_frame_viewport_contract() -> None:
     assert "state.timeline.frameZoom" in source
     assert 'layout?.scaleMode === "frames"' in source
     assert "visibleFrameSpan" in source
+
+
+def test_frame_scale_cursor_uses_exact_click_coordinate() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+    cursor_source = (APP_JS.parent / "js" / "timeline-cursor.js").read_text(encoding="utf-8")
+    selection = source[source.index("function selectTimelineFrameFromEvent"):source.index("function scheduleTimelineHoverFromEvent")]
+    dynamic = source[source.index("function drawTimelineDynamicCursors"):source.index("function updateTimelineLightweightControls")]
+    assert "const frameCoordinate = timelineFrameForX(layout, pointerX)" in selection
+    assert "state.timeline.selectedFrameCoordinate = frameCoordinate" in selection
+    assert 'if (layout.scaleMode === "frames")' in dynamic
+    assert "state.timeline.selectedFrameCoordinate" in dynamic
+    assert 'layout.scaleMode === "frames" ? layout.frameEndExclusive' in cursor_source

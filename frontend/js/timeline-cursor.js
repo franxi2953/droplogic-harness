@@ -1,7 +1,9 @@
 function drawTimelineCursor(ctx, layout, frame, color, primary = true, label = "") {
   const numeric = Number(frame);
   if (!Number.isFinite(numeric)) return;
-  if (numeric < layout.startFrame || numeric > layout.endFrame) return;
+  const visibleStart = layout.scaleMode === "frames" ? layout.frameStart : layout.startFrame;
+  const visibleEnd = layout.scaleMode === "frames" ? layout.frameEndExclusive : layout.endFrame;
+  if (numeric < visibleStart || numeric > visibleEnd) return;
   const x = timelineXForFrame(layout, numeric);
   ctx.save();
   const top = layout.top - 11;

@@ -280,6 +280,7 @@ const state = {
     manualPreviewExecutionKey: "",
     manualPreviewAt: 0,
     selectedFrame: null,
+    selectedFrameCoordinate: null,
     selectedDropletId: null,
     dragging: false,
     moved: false,
@@ -289,6 +290,7 @@ const state = {
     dragStartOffsetFrame: 0,
     dragStartOffsetTime: 0,
     hoverFrame: null,
+    hoverFrameCoordinate: null,
     hoverTime: null,
     hoverEvent: null,
     hoverOverlay: null,
@@ -1289,18 +1291,27 @@ function renderTimelineHoverCursorFast(scene = state.live?.scene?.result || stat
 function drawTimelineDynamicCursors(ctx, layout, scene) {
   const selected = selectedTimelineFrame(scene);
   if (Number.isFinite(selected) && !state.timeline.followLive) {
-    drawTimelineTimeCursor(
-      ctx,
-      layout,
-      timelineHasFiniteNumber(state.timeline.selectedTime)
-        ? Number(state.timeline.selectedTime)
-        : timelineTimeForFrame(layout, selected),
-      "rgba(100, 210, 255, 0.98)",
-      true,
-      "preview",
-    );
+    if (layout.scaleMode === "frames") {
+      const coordinate = timelineHasFiniteNumber(state.timeline.selectedFrameCoordinate)
+        ? Number(state.timeline.selectedFrameCoordinate)
+        : selected;
+      drawTimelineCursor(ctx, layout, coordinate, "rgba(100, 210, 255, 0.98)", true, "preview");
+    } else {
+      drawTimelineTimeCursor(
+        ctx,
+        layout,
+        timelineHasFiniteNumber(state.timeline.selectedTime)
+          ? Number(state.timeline.selectedTime)
+          : timelineTimeForFrame(layout, selected),
+        "rgba(100, 210, 255, 0.98)",
+        true,
+        "preview",
+      );
+    }
   }
-  if (timelineHasFiniteNumber(state.timeline.hoverTime)) {
+  if (layout.scaleMode === "frames" && timelineHasFiniteNumber(state.timeline.hoverFrameCoordinate)) {
+    drawTimelineCursor(ctx, layout, Number(state.timeline.hoverFrameCoordinate), "rgba(245, 245, 247, 0.22)", false);
+  } else if (timelineHasFiniteNumber(state.timeline.hoverTime)) {
     drawTimelineTimeCursor(ctx, layout, Number(state.timeline.hoverTime), "rgba(245, 245, 247, 0.22)", false);
   }
 }
@@ -3829,6 +3840,7 @@ function connect() {
       } else {
         state.timeline.followLive = true;
         state.timeline.selectedFrame = null;
+        state.timeline.selectedFrameCoordinate = null;
         state.timeline.selectedTime = null;
       }
       renderMatrixPanel(state.live || {});
@@ -4366,6 +4378,7 @@ window.addEventListener("DOMContentLoaded", () => {
       state.timeline.moved = false;
       state.timeline.dragMode = "";
       state.timeline.hoverTime = null;
+      state.timeline.hoverFrameCoordinate = null;
       state.timeline.hoverEvent = null;
       state.timeline.hoverOverlay = null;
       cancelScheduledTimelineHover();
@@ -4375,6 +4388,7 @@ window.addEventListener("DOMContentLoaded", () => {
     });
     planTimeline.addEventListener("mouseleave", () => {
       state.timeline.hoverFrame = null;
+      state.timeline.hoverFrameCoordinate = null;
       state.timeline.hoverTime = null;
       state.timeline.hoverEvent = null;
       state.timeline.hoverOverlay = null;
@@ -6525,6 +6539,7 @@ function syncTimelineSelection(scene) {
   if (!state.timeline.followLive) return;
   const liveFrame = liveFrameIndex(scene);
   state.timeline.selectedFrame = liveFrame;
+  state.timeline.selectedFrameCoordinate = liveFrame;
   state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, liveFrame);
   ensureTimelineFrameVisible(liveFrame, timelineFrameCount(scene));
 }
@@ -7468,6 +7483,7 @@ function rewindTimelineExecution() {
   const scene = state.live?.scene?.result || state.live?.scene;
   state.timeline.followLive = true;
   state.timeline.selectedFrame = 0;
+  state.timeline.selectedFrameCoordinate = 0;
   state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, 0);
   callTimelineExecutionTool("start_plan", {
     frame_delay: delay,
@@ -10618,6 +10634,7 @@ function renderTimelineDropletPanel(scene) {
       state.timeline.followLive = false;
       markTimelineManualPreview(scene);
       state.timeline.selectedFrame = frame;
+      state.timeline.selectedFrameCoordinate = frame;
       state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, frame);
       ensureTimelineFrameVisible(frame, timelineFrameCount(scene));
       renderMatrixPanel(state.live || {});
@@ -10877,12 +10894,15 @@ function selectTimelineFrameFromEvent(event) {
   const rect = canvas.getBoundingClientRect();
   const layout = cachedTimelineLayout(canvas, scene, count)
     || timelineLayout(rect.width || canvas.clientWidth || 1, rect.height || canvas.clientHeight || 1, count, scene);
-  const time = timelineTimeForX(layout, event.clientX - rect.left);
-  const frame = timelineFrameForTime(layout, time);
+  const pointerX = event.clientX - rect.left;
+  const frameCoordinate = timelineFrameForX(layout, pointerX);
+  const time = timelineTimeForX(layout, pointerX);
+  const frame = Math.trunc(clamp(frameCoordinate, 0, count - 1));
   state.timeline.followLive = false;
   markTimelineManualPreview(scene);
   state.timeline.selectedTime = time;
   state.timeline.selectedFrame = frame;
+  state.timeline.selectedFrameCoordinate = frameCoordinate;
   if (timelineScaleMode() === "frames") ensureTimelineFrameVisible(frame, count);
   else ensureTimelineTimeVisible(time, scene, count);
   renderMatrixPanel(state.live || {});
@@ -10925,7 +10945,8 @@ function updateTimelineHoverFromEvent(event) {
     y: event.clientY - rect.top,
   };
   state.timeline.hoverTime = timelineTimeForX(layout, hover.x);
-  state.timeline.hoverFrame = timelineFrameForTime(layout, state.timeline.hoverTime);
+  state.timeline.hoverFrameCoordinate = timelineFrameForX(layout, hover.x);
+  state.timeline.hoverFrame = Math.trunc(state.timeline.hoverFrameCoordinate);
   state.timeline.hoverX = hover.x;
   state.timeline.hoverY = hover.y;
   const hitKey = [
@@ -11372,15 +11393,18 @@ function resetTimelineLiveState(scene = null) {
   const frame = liveFrameIndex(resolvedScene);
   if (timelineHasFiniteNumber(frame)) {
     state.timeline.selectedFrame = Math.trunc(Number(frame));
+    state.timeline.selectedFrameCoordinate = Number(frame);
     state.timeline.selectedTime = timelineTimeForFrameFromScene(
       resolvedScene,
       state.timeline.selectedFrame,
     );
   } else {
     state.timeline.selectedFrame = null;
+    state.timeline.selectedFrameCoordinate = null;
     state.timeline.selectedTime = null;
   }
   state.timeline.hoverFrame = null;
+  state.timeline.hoverFrameCoordinate = null;
   state.timeline.hoverTime = null;
   state.timeline.hoverEvent = null;
   state.timeline.hoverOverlay = null;
