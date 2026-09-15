@@ -8161,7 +8161,16 @@ function drawTimelineEvents(ctx, layout, events, count) {
     if (!Number.isFinite(x0) || !Number.isFinite(x1)) return;
     const y = layout.top + lane * layout.lanePitch;
     const singleFrame = eventStartFrame === eventEndFrame || event.time_based;
-    const visualW = Math.max(1.5, x1 - x0);
+    const eventLabel = timelineMarkerLabel(event);
+    const semanticMarker = Boolean(
+      event.time_based
+      && /^(protocol_|execution_tool|tool_error)/i.test(String(event.type || ""))
+    );
+    const rawVisualW = Math.max(1.5, x1 - x0);
+    const semanticWidth = semanticMarker
+      ? Math.min(150, Math.max(58, eventLabel.length * 5.7 + 14))
+      : 0;
+    const visualW = Math.max(rawVisualW, semanticWidth);
     const hitW = Math.max(singleFrame ? 7 : 5, visualW);
     const clippedW = Math.min(visualW, layout.left + layout.trackWidth - x0);
     const rect = {
@@ -8175,7 +8184,7 @@ function drawTimelineEvents(ctx, layout, events, count) {
       ...rect,
       z: 10,
       event,
-      label: formatTimelineEventType(event.type, event.data),
+      label: eventLabel,
     });
     roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);
     ctx.fillStyle = timelineEventColor(event.type, selected ? 0.98 : 0.86);
@@ -8226,19 +8235,29 @@ function drawTimelineEvents(ctx, layout, events, count) {
       ctx.fillStyle = timelineEventColor(event.type, 1);
       ctx.fill();
     }
-    if (clippedW > 54) {
+    if (clippedW > 42) {
       ctx.save();
       ctx.beginPath();
       roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);
       ctx.clip();
       ctx.fillStyle = "#050607";
       ctx.font = "10px -apple-system, BlinkMacSystemFont, Segoe UI";
-      ctx.fillText(formatTimelineEventType(event.type, event.data), x0 + 6, y + layout.laneHeight / 2 + 3);
+      ctx.fillText(eventLabel, x0 + 6, y + layout.laneHeight / 2 + 3);
       ctx.restore();
     }
   });
   ctx.restore();
   state.timelineHitboxes = hitboxes;
+}
+
+function timelineMarkerLabel(event) {
+  if (event?.label) return String(event.label);
+  const markerType = String(event?.type || "");
+  const tool = String(event?.data?.tool || "");
+  if (tool && /^(protocol_|execution_tool|plan_tool|tool_error)/i.test(markerType)) {
+    return formatTimelineEventType(tool, event.data);
+  }
+  return formatTimelineEventType(markerType, event?.data);
 }
 
 function timelineVisualEventTimes(event, layout, count) {
@@ -8290,6 +8309,7 @@ function timelinePlanEvents(scene, timeline, count) {
         !hasPlanPrimitiveEvents
         || !activePlanEvents.has(runEvent)
         || timelineToolIsProtocolLifecycle(String(runEvent?.tool || "").toLowerCase())
+        || timelineToolIsExecution(String(runEvent?.tool || "").toLowerCase())
       ),
     });
     if (!marker) continue;
@@ -8332,15 +8352,24 @@ function timelineToolMarkerFromRunEvent(event, count, options = {}) {
     : 0;
   const span = timelineToolEventFrameSpan(event, bounded, Math.max(1, Number(count) || 0));
   const toolTime = timelineToolEventTimeSpan(event, tool);
-  const resetBoundary = lifecycle && timelineToolResetsProtocolEpoch(tool, event);
+  const failed = event?.ok === false;
+  const resetBoundary = !failed && lifecycle && timelineToolResetsProtocolEpoch(tool, event);
   return {
     id: `run-${event.t || event.ts || ""}-${tool}`,
-    type: resetBoundary
-      ? "protocol_reset_boundary"
-      : (timelineToolIsExecution(tool) ? "execution_tool" : (lifecycle ? "protocol_state_tool" : "plan_tool")),
-    label: resetBoundary
-      ? `Reset · ${formatTimelineEventType(tool)}`
-      : formatTimelineEventType(tool),
+    type: failed
+      ? `tool_error_${tool}`
+      : resetBoundary
+        ? "protocol_reset_boundary"
+        : timelineToolIsExecution(tool)
+          ? `execution_tool_${tool}`
+          : lifecycle
+            ? `protocol_state_${tool}`
+            : `plan_tool_${tool}`,
+    label: failed
+      ? `Failed · ${formatTimelineEventType(tool)}`
+      : resetBoundary
+        ? `Reset · ${formatTimelineEventType(tool)}`
+        : formatTimelineEventType(tool),
     frame_span: span,
     frame_count: Math.max(1, Math.abs(span[1] - span[0]) + 1),
     start_time: toolTime.start,
@@ -10627,6 +10656,7 @@ function addDropletId(ids, value) {
 
 function timelineEventColor(type, alpha = 1) {
   const key = String(type || "action").toLowerCase();
+  if (key.includes("tool_error")) return `rgba(255, 69, 58, ${alpha})`;
   if (key.includes("execution_tool")) return `rgba(48, 209, 88, ${alpha})`;
   if (key.includes("planned_")) return `rgba(100, 210, 255, ${alpha})`;
   if (key.includes("plan_tool")) return `rgba(100, 210, 255, ${alpha})`;
@@ -10760,7 +10790,7 @@ function updateTimelineHover(hover) {
   const contentKey = timelineHoverContentKey(event, overlay);
   const contentChanged = contentKey !== state.timeline.hoverContentKey;
   if (contentChanged) {
-    const label = overlay?.label || formatTimelineEventType(event.type, event.data);
+    const label = overlay?.label || timelineMarkerLabel(event);
     const span = overlay ? timelineOverlaySpanText(overlay) : timelineEventSpanText(event);
     const metaLines = overlay ? (overlay.lines || []) : timelineEventMetaLines(event);
     const previewHtml = timelineOverlayPreviewHtml(overlay);

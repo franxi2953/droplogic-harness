@@ -30,3 +30,26 @@ def test_timeline_includes_protocol_lifecycle_mutations() -> None:
     ):
         assert f'"{tool}"' in source
 
+
+def test_timeline_keeps_execution_markers_alongside_plan_primitives() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert '|| timelineToolIsExecution(String(runEvent?.tool || "").toLowerCase())' in source
+
+
+def test_timeline_renders_semantic_tool_events_as_readable_badges() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "function timelineMarkerLabel(event)" in source
+    assert "const semanticMarker = Boolean(" in source
+    assert "Math.min(150, Math.max(58, eventLabel.length * 5.7 + 14))" in source
+    assert "label: eventLabel" in source
+
+
+def test_timeline_distinguishes_failed_tool_events() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "const failed = event?.ok === false" in source
+    assert "`tool_error_${tool}`" in source
+    assert "`Failed · ${formatTimelineEventType(tool)}`" in source
+    assert 'key.includes("tool_error")' in source
