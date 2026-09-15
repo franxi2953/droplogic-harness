@@ -7994,10 +7994,45 @@ function zoomTimelineAtEvent(event, options = {}) {
   state.timeline.zoom = newZoom;
   const visibleDuration = clamp(range.duration / newZoom, timelineMinVisibleDuration(range), range.duration);
   const cursorRatio = clamp((event.clientX - rect.left - oldLayout.left) / oldLayout.trackWidth, 0, 1);
-  const maxOffset = Math.max(0, range.duration - visibleDuration);
-  state.timeline.timeOffset = clamp(cursorTime - range.start - cursorRatio * visibleDuration, 0, maxOffset);
+  state.timeline.timeOffset = timelineZoomOffsetForAnchor(
+    range,
+    oldLayout.timeWarp,
+    cursorTime,
+    cursorRatio,
+    visibleDuration,
+  );
   if (options.deferRender) queueTimelineWheelRender();
   else schedulePlanTimelineRender();
+}
+
+function timelineZoomOffsetForAnchor(range, warp, cursorTime, cursorRatio, visibleDuration) {
+  const rangeStart = Number(range?.start) || 0;
+  const rangeDuration = Math.max(0.001, Number(range?.duration) || 0.001);
+  const duration = clamp(Number(visibleDuration) || rangeDuration, 0.001, rangeDuration);
+  const maxOffset = Math.max(0, rangeDuration - duration);
+  const anchor = clamp(Number(cursorTime), rangeStart, rangeStart + rangeDuration);
+  const targetRatio = clamp(Number(cursorRatio) || 0, 0, 1);
+  const linearOffset = clamp(anchor - rangeStart - targetRatio * duration, 0, maxOffset);
+  if (!warp?.segments?.length || maxOffset <= 0) return linearOffset;
+
+  const warpedAnchor = timelineWarpedTimeForReal(warp, anchor);
+  const ratioAtOffset = (offset) => {
+    const start = rangeStart + offset;
+    const end = start + duration;
+    const warpedStart = timelineWarpedTimeForReal(warp, start);
+    const warpedEnd = timelineWarpedTimeForReal(warp, end);
+    return (warpedAnchor - warpedStart) / Math.max(0.001, warpedEnd - warpedStart);
+  };
+  let low = clamp(anchor - rangeStart - duration, 0, maxOffset);
+  let high = clamp(anchor - rangeStart, 0, maxOffset);
+  if (ratioAtOffset(low) <= targetRatio) return low;
+  if (ratioAtOffset(high) >= targetRatio) return high;
+  for (let index = 0; index < 36; index += 1) {
+    const middle = (low + high) / 2;
+    if (ratioAtOffset(middle) > targetRatio) low = middle;
+    else high = middle;
+  }
+  return clamp((low + high) / 2, 0, maxOffset);
 }
 
 function queueTimelineWheelRender() {
@@ -8152,7 +8187,14 @@ function drawTimelineEvents(ctx, layout, events, count) {
     const { startTime, endTime, eventStartFrame, eventEndFrame } = times;
     if (!Number.isFinite(Number(startTime)) || !Number.isFinite(Number(endTime))) return;
     const visibleRange = layout.visibleTimeRange || { start: 0, end: 1, duration: 1 };
-    if (Number(endTime) < visibleRange.start || Number(startTime) > visibleRange.end) return;
+    const semanticMarker = Boolean(
+      event.time_based
+      && /^(protocol_|execution_tool|tool_error)/i.test(String(event.type || ""))
+    );
+    const outsideVisibleRange = semanticMarker
+      ? Number(startTime) < visibleRange.start || Number(startTime) > visibleRange.end
+      : Number(endTime) < visibleRange.start || Number(startTime) > visibleRange.end;
+    if (outsideVisibleRange) return;
     const lane = index % layout.laneCount;
     const clippedStartTime = clamp(Number(startTime), visibleRange.start, visibleRange.end);
     const clippedEndTime = clamp(Number(endTime), visibleRange.start, visibleRange.end);
@@ -8160,24 +8202,23 @@ function drawTimelineEvents(ctx, layout, events, count) {
     const x1 = timelineXForTime(layout, visibleRange, clippedEndTime);
     if (!Number.isFinite(x0) || !Number.isFinite(x1)) return;
     const y = layout.top + lane * layout.lanePitch;
-    const singleFrame = eventStartFrame === eventEndFrame || event.time_based;
     const eventLabel = timelineMarkerLabel(event);
-    const semanticMarker = Boolean(
-      event.time_based
-      && /^(protocol_|execution_tool|tool_error)/i.test(String(event.type || ""))
-    );
     const rawVisualW = Math.max(1.5, x1 - x0);
-    const semanticWidth = semanticMarker
-      ? Math.min(150, Math.max(58, eventLabel.length * 5.7 + 14))
-      : 0;
-    const visualW = Math.max(rawVisualW, semanticWidth);
-    const hitW = Math.max(singleFrame ? 7 : 5, visualW);
+    const singleFrame = eventStartFrame === eventEndFrame || semanticMarker;
+    const visualW = semanticMarker ? 1.5 : rawVisualW;
     const clippedW = Math.min(visualW, layout.left + layout.trackWidth - x0);
+    const markerX = x0 + Math.max(1.5, clippedW) / 2;
+    const hitW = Math.max(18, clippedW);
+    const hitX = clamp(
+      markerX - hitW / 2,
+      layout.left,
+      Math.max(layout.left, layout.left + layout.trackWidth - hitW),
+    );
     const rect = {
-      x: x0,
-      y: y + 2,
-      w: Math.min(hitW, layout.left + layout.trackWidth - x0),
-      h: layout.laneHeight - 4,
+      x: hitX,
+      y: y - 2,
+      w: Math.min(hitW, layout.trackWidth),
+      h: layout.laneHeight + 4,
     };
     const selected = selectedDropletId !== null && timelineEventMentionsDroplet(event, selectedDropletId);
     hitboxes.push({
@@ -8202,7 +8243,6 @@ function drawTimelineEvents(ctx, layout, events, count) {
       ctx.stroke();
       ctx.restore();
     }
-    const markerX = x0 + Math.max(1.5, clippedW) / 2;
     if (visualW < 6 || clippedW < 6) {
       ctx.save();
       ctx.shadowColor = timelineEventColor(event.type, 0.5);
@@ -8235,7 +8275,7 @@ function drawTimelineEvents(ctx, layout, events, count) {
       ctx.fillStyle = timelineEventColor(event.type, 1);
       ctx.fill();
     }
-    if (clippedW > 42) {
+    if (!semanticMarker && clippedW > 54) {
       ctx.save();
       ctx.beginPath();
       roundedRect(ctx, x0, y + 2, clippedW, layout.laneHeight - 4, 4);

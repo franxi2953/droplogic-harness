@@ -37,13 +37,24 @@ def test_timeline_keeps_execution_markers_alongside_plan_primitives() -> None:
     assert '|| timelineToolIsExecution(String(runEvent?.tool || "").toLowerCase())' in source
 
 
-def test_timeline_renders_semantic_tool_events_as_readable_badges() -> None:
+def test_timeline_renders_semantic_tool_events_as_hoverable_markers() -> None:
     source = APP_JS.read_text(encoding="utf-8")
 
     assert "function timelineMarkerLabel(event)" in source
     assert "const semanticMarker = Boolean(" in source
-    assert "Math.min(150, Math.max(58, eventLabel.length * 5.7 + 14))" in source
+    assert "const visualW = semanticMarker ? 1.5 : rawVisualW" in source
+    assert "const hitW = Math.max(18, clippedW)" in source
+    assert "if (!semanticMarker && clippedW > 54)" in source
     assert "label: eventLabel" in source
+
+
+def test_timeline_wheel_zoom_anchors_to_cursor_through_time_warp() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "function timelineZoomOffsetForAnchor(" in source
+    assert "oldLayout.timeWarp" in source
+    assert "const warpedAnchor = timelineWarpedTimeForReal(warp, anchor)" in source
+    assert "if (ratioAtOffset(middle) > targetRatio) low = middle" in source
 
 
 def test_timeline_distinguishes_failed_tool_events() -> None:
