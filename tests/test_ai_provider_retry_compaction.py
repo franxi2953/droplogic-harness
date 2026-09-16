@@ -15,6 +15,7 @@ sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
 
 from backend.ai_provider import (
     AiProvider,
+    RetryableProviderStreamError,
     ResponseContextSession,
     compact_consumed_tool_history,
     compact_payload_for_retry,
@@ -35,6 +36,7 @@ from backend.ai_provider import (
     enforce_chat_payload_budget,
     enforce_model_payload_budget,
     extract_chat_reasoning,
+    is_retryable_provider_stream_error,
     normalized_provider_attempt_limit,
     provider_retry_metrics,
     provider_retry_delay_seconds,
@@ -152,8 +154,25 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         async def lines():
             yield 'data: {"type":"error","error":{"message":"upstream failed"}}'
 
-        with self.assertRaisesRegex(RuntimeError, "upstream failed"):
+        with self.assertRaisesRegex(RetryableProviderStreamError, "upstream failed"):
             asyncio.run(decode_response_event_stream(lines()))
+
+    def test_response_stream_does_not_retry_permanent_request_error(self) -> None:
+        async def lines():
+            yield (
+                'data: {"type":"response.failed","error":'
+                '{"type":"invalid_request_error","message":"invalid tool schema"}}'
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "invalid tool schema") as raised:
+            asyncio.run(decode_response_event_stream(lines()))
+        self.assertNotIsInstance(raised.exception, RetryableProviderStreamError)
+
+    def test_response_stream_error_classifier_defaults_transient_but_rejects_permanent_errors(self) -> None:
+        self.assertTrue(is_retryable_provider_stream_error({"message": "Upstream request failed"}))
+        self.assertTrue(is_retryable_provider_stream_error({"code": "server_error"}))
+        self.assertFalse(is_retryable_provider_stream_error({"type": "invalid_request_error"}))
+        self.assertFalse(is_retryable_provider_stream_error({"code": "model_not_found"}))
 
     def test_http_200_gateway_error_payload_is_not_treated_as_empty_completion(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "serializer rejected the request"):

@@ -98,6 +98,10 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
 )
 
 
+class RetryableProviderStreamError(RuntimeError):
+    """A transient failure reported inside an otherwise successful SSE response."""
+
+
 async def capture_context_payload(
     callback: ContextCaptureCallback | None,
     payload: dict[str, Any],
@@ -1570,6 +1574,28 @@ class AiProvider:
                     if attempt >= attempt_limit:
                         raise RuntimeError(f"Provider request failed after {attempt} attempts: {exc}") from exc
                     continue
+                except RetryableProviderStreamError as exc:
+                    will_retry = attempt < attempt_limit
+                    next_delay = provider_retry_delay_seconds(attempt) if will_retry else 0.0
+                    if on_retry is not None and will_retry:
+                        await on_retry(
+                            {
+                                "attempt": attempt,
+                                "delay_seconds": delay,
+                                "retry_wait_seconds_before_attempt": round(waited_before_attempt, 3),
+                                "cumulative_retry_wait_seconds": round(total_retry_wait_seconds, 3),
+                                "next_retry_delay_seconds": next_delay,
+                                "error": str(exc),
+                                "error_type": type(exc).__name__,
+                                "stream_error": True,
+                                **payload_diagnostics(payload),
+                            }
+                        )
+                    if attempt > 0 and attempt % RETRY_PAYLOAD_COMPACT_EVERY == 0 and on_retry_compact is not None:
+                        await on_retry_compact(attempt)
+                    if attempt >= attempt_limit:
+                        raise RuntimeError(f"Provider request failed after {attempt} attempts: {exc}") from exc
+                    continue
                 raise_for_embedded_provider_error(data)
                 data["_cockpit_retry_attempts"] = attempt
                 data["_cockpit_retry_wait_seconds"] = round(total_retry_wait_seconds, 3)
@@ -2182,7 +2208,9 @@ async def _duplicate_decode_response_event_stream_removed(lines: AsyncIterable[s
         try:
             event = json.loads(encoded)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Provider returned an invalid Responses stream event: {encoded[:220]}") from exc
+            raise RetryableProviderStreamError(
+                f"Provider returned an invalid Responses stream event: {encoded[:220]}"
+            ) from exc
         if not isinstance(event, dict):
             continue
         event_type = str(event.get("type") or "")
@@ -2191,11 +2219,11 @@ async def _duplicate_decode_response_event_stream_removed(lines: AsyncIterable[s
             latest_response = response
         if event_type == "response.completed":
             if not isinstance(response, dict):
-                raise RuntimeError("Responses stream completed without a response object")
+                raise RetryableProviderStreamError("Responses stream completed without a response object")
             return response
         if event_type == "response.incomplete":
             if not isinstance(response, dict):
-                raise RuntimeError("Responses stream ended incomplete without a response object")
+                raise RetryableProviderStreamError("Responses stream ended incomplete without a response object")
             return response
         if event_type in {"response.failed", "error"}:
             error = event.get("error")
@@ -2205,10 +2233,12 @@ async def _duplicate_decode_response_event_stream_removed(lines: AsyncIterable[s
                 message = error.get("message") or error.get("code") or json.dumps(error, ensure_ascii=True)
             else:
                 message = str(error or event_type)
+            if is_retryable_provider_stream_error(error):
+                raise RetryableProviderStreamError(f"Provider Responses stream failed: {message}")
             raise RuntimeError(f"Provider Responses stream failed: {message}")
     if isinstance(latest_response, dict) and latest_response.get("status") in {"completed", "incomplete"}:
         return latest_response
-    raise RuntimeError("Provider Responses stream ended before a completion event")
+    raise RetryableProviderStreamError("Provider Responses stream ended before a completion event")
 
 
 def response_stream_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2216,6 +2246,31 @@ def response_stream_payload(payload: dict[str, Any]) -> dict[str, Any]:
     streamed = deepcopy(payload)
     streamed["stream"] = True
     return streamed
+
+
+NON_RETRYABLE_STREAM_ERROR_MARKERS = (
+    "authentication",
+    "billing",
+    "context_length",
+    "credit",
+    "invalid_api_key",
+    "invalid_model",
+    "invalid_request",
+    "model_not_found",
+    "permission",
+    "quota",
+    "request_too_large",
+)
+
+
+def is_retryable_provider_stream_error(error: Any) -> bool:
+    """Classify errors delivered as SSE events instead of HTTP statuses."""
+    if isinstance(error, dict):
+        description = json.dumps(error, ensure_ascii=True, default=str)
+    else:
+        description = str(error or "")
+    normalized = description.lower().replace(" ", "_").replace("-", "_")
+    return not any(marker in normalized for marker in NON_RETRYABLE_STREAM_ERROR_MARKERS)
 
 
 async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, Any]:
@@ -2231,7 +2286,9 @@ async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, A
         try:
             event = json.loads(encoded)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Provider returned an invalid Responses stream event: {encoded[:220]}") from exc
+            raise RetryableProviderStreamError(
+                f"Provider returned an invalid Responses stream event: {encoded[:220]}"
+            ) from exc
         if not isinstance(event, dict):
             continue
         event_type = str(event.get("type") or "")
@@ -2240,11 +2297,11 @@ async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, A
             latest_response = response
         if event_type == "response.completed":
             if not isinstance(response, dict):
-                raise RuntimeError("Responses stream completed without a response object")
+                raise RetryableProviderStreamError("Responses stream completed without a response object")
             return response
         if event_type == "response.incomplete":
             if not isinstance(response, dict):
-                raise RuntimeError("Responses stream ended incomplete without a response object")
+                raise RetryableProviderStreamError("Responses stream ended incomplete without a response object")
             return response
         if event_type in {"response.failed", "error"}:
             error = event.get("error")
@@ -2254,10 +2311,12 @@ async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, A
                 message = error.get("message") or error.get("code") or json.dumps(error, ensure_ascii=True)
             else:
                 message = str(error or event_type)
+            if is_retryable_provider_stream_error(error):
+                raise RetryableProviderStreamError(f"Provider Responses stream failed: {message}")
             raise RuntimeError(f"Provider Responses stream failed: {message}")
     if isinstance(latest_response, dict) and latest_response.get("status") in {"completed", "incomplete"}:
         return latest_response
-    raise RuntimeError("Provider Responses stream ended before a completion event")
+    raise RetryableProviderStreamError("Provider Responses stream ended before a completion event")
 
 
 def looks_like_html(text: str) -> bool:
