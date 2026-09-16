@@ -2104,8 +2104,7 @@ function renderGoalStrip() {
 
 function setGoalFromPrompt() {
   const input = $("agentPrompt");
-  const currentGoal = state.status?.goal?.objective || "";
-  const trimmed = (input?.value || "").trim() || currentGoal.trim();
+  const trimmed = (input?.value || "").trim();
   if (!trimmed) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -2138,7 +2137,12 @@ function setGoalFromPrompt() {
     },
   };
   renderGoalStrip();
-  send({ type: "goal_set", objective: trimmed, start_agent: true });
+  send({
+    type: "goal_set",
+    objective: trimmed,
+    start_agent: true,
+    run_id: state.selectedRunId || state.status?.run_id || "",
+  });
   input.value = "";
 }
 
@@ -4008,6 +4012,7 @@ function connect() {
     } else if (data.type === "audio_transcription") {
       handleAudioTranscription(data);
     } else if (data.type === "agent_result") {
+      if (data.run_id && data.run_id !== (state.selectedRunId || state.status?.run_id || "")) return;
       $("agentResult").textContent = data.text || JSON.stringify(data, null, 2);
     } else {
       appendEvent(data);

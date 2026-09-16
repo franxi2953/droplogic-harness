@@ -21,3 +21,9 @@ class FrontendConversationContractTests(unittest.TestCase):
             'value.replace(/^\\s*NEXT_GUIDES\\s*:\\s*\\[[^\\r\\n]*\\]\\s*$/gim, "").trim()',
             source,
         )
+
+    def test_setting_goal_requires_new_composer_text_and_targets_selected_run(self) -> None:
+        source = APP_JS.read_text(encoding="utf-8")
+
+        self.assertNotIn("|| currentGoal.trim()", source)
+        self.assertIn('run_id: state.selectedRunId || state.status?.run_id || ""', source)

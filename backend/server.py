@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextvars
 import hashlib
 import http.server
 import json
@@ -230,6 +231,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         runs_dir = Path(config.runs_dir)
         if not runs_dir.is_absolute():
             runs_dir = COCKPIT_ROOT / runs_dir
+        # ``self.recorder`` is the run selected in the dashboard UI unless the
+        # current async task is an agent turn. Agent turns pin their recorder
+        # here so UI navigation cannot move an in-flight turn to another run.
+        self._run_recorder_context: contextvars.ContextVar[RunRecorder | None] = (
+            contextvars.ContextVar("droplogic_agent_run_recorder", default=None)
+        )
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
         self.ai = AiProvider(config.ai)
         self.mcp = McpStdioClient(
@@ -252,6 +259,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._poll_task: asyncio.Task | None = None
         self._stream_task: asyncio.Task | None = None
         self._agent_task: asyncio.Task | None = None
+        self._agent_run_id: str | None = None
         self._dashboard_tasks: set[asyncio.Task[Any]] = set()
         self._dashboard_planning_lock = asyncio.Lock()
         self._agent_queue: list[dict[str, Any]] = []
@@ -269,6 +277,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         # Full model request contexts are captured by default for debugging and
         # reproducibility. The UI can disable this per dashboard process/run.
         self.context_capture_enabled = True
+
+    @property
+    def recorder(self) -> RunRecorder:
+        scoped = getattr(self, "_run_recorder_context", None)
+        if scoped is not None:
+            recorder = scoped.get()
+            if recorder is not None:
+                return recorder
+        return self._selected_recorder
+
+    @recorder.setter
+    def recorder(self, recorder: RunRecorder) -> None:
+        # Assignments always change the run displayed by the dashboard. A
+        # scoped agent keeps seeing its immutable recorder through the getter.
+        self._selected_recorder = recorder
 
     @staticmethod
     def should_background_temperature_hold(arguments: dict[str, Any]) -> bool:
@@ -348,11 +371,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         return DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS
 
     def status(self) -> dict[str, Any]:
+        recorder = self._selected_recorder
         return {
-            "run_id": self.recorder.run_id,
-            "runs": self.recorder.list_runs(),
+            "run_id": recorder.run_id,
+            "runs": recorder.list_runs(),
             "now": self.now,
-            "goal": self.goal_status(),
+            "goal": self.goal_status(run_id=recorder.run_id),
             "calibration": self.calibration.state() if self.calibration else {"active": False},
             "mcp": {
                 "running": self.mcp.running,
@@ -381,6 +405,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             },
             "timeline_control": self.dashboard_timeline_control(),
             "agent_busy": self._agent_task is not None and not self._agent_task.done(),
+            "agent_run_id": self._agent_run_id,
             "agent_queue_length": len(self._agent_queue),
             "event_wakeups": self.active_event_wakeup_summaries(),
             "context_capture": {
@@ -817,9 +842,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             self.clients.discard(client)
 
     async def record(self, event_type: str, **fields: Any) -> dict[str, Any]:
-        fields.setdefault("run_id", self.recorder.run_id)
-        event = self.recorder.append(event_type, **fields)
-        await self.broadcast_event(event)
+        recorder = self.recorder
+        fields.setdefault("run_id", recorder.run_id)
+        event = recorder.append(event_type, **fields)
+        # Do not inject an event from an in-flight agent/background run into a
+        # different run currently displayed in the UI.
+        if recorder.run_id == self._selected_recorder.run_id:
+            await self.broadcast_event(event)
         await self._dispatch_event_wakeups(event)
         return event
 
@@ -838,7 +867,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         )
         fields.setdefault("run_id", target_run_id)
         event = target_recorder.append(event_type, **fields)
-        if target_run_id == self.recorder.run_id:
+        if target_run_id == self._selected_recorder.run_id:
             await self.broadcast_event(event)
         await self._dispatch_event_wakeups(event)
         return event
@@ -2144,6 +2173,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return
 
         if msg_type == "goal_set":
+            requested_run_id = str(message.get("run_id") or "").strip()
+            if requested_run_id and requested_run_id != self.recorder.run_id:
+                raise RuntimeError(
+                    "The goal was submitted for a run that is no longer selected. "
+                    "Wait for the new run to finish loading, then submit the intended goal again."
+                )
             objective = str(message.get("objective", "")).strip()
             if not objective:
                 raise ValueError("Goal objective cannot be empty.")
@@ -2162,7 +2197,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             # should not remain in the grey "No goal" state while that happens.
             await self.broadcast_json({"type": "status", "status": self.status()})
             if message.get("start_agent"):
-                await self.start_agent_task(websocket, objective, event_type="agent_prompt")
+                if requested_run_id:
+                    await self.start_agent_task(
+                        websocket,
+                        objective,
+                        event_type="agent_prompt",
+                        run_id=requested_run_id,
+                    )
+                else:
+                    await self.start_agent_task(websocket, objective, event_type="agent_prompt")
                 return
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
@@ -3726,10 +3769,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             parsed = default
         return max(minimum, min(maximum, parsed))
 
-    def goal_status(self) -> dict[str, Any]:
+    def goal_status(self, run_id: str | None = None) -> dict[str, Any]:
+        recorder = self.recorder
+        target_run_id = str(run_id or recorder.run_id)
         return goal_status_from_events(
-            self.recorder.events_for_run(self.recorder.run_id),
-            self._agent_task is not None and not self._agent_task.done(),
+            recorder.events_for_run(target_run_id),
+            self._agent_task is not None
+            and not self._agent_task.done()
+            and (self._agent_run_id is None or self._agent_run_id == target_run_id),
         )
 
     def goal_pinned_context(self, goal: dict[str, Any]) -> str:
@@ -4131,7 +4178,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             ok=not (isinstance(result, dict) and result.get("ok") is False),
         )
 
-    async def start_agent_task(self, websocket: Any, prompt: str, event_type: str) -> None:
+    async def start_agent_task(
+        self,
+        websocket: Any,
+        prompt: str,
+        event_type: str,
+        run_id: str | None = None,
+    ) -> None:
         if not prompt:
             return
         if self._agent_task is not None and not self._agent_task.done():
@@ -4140,7 +4193,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 {"type": "agent_result", "text": "Agent is already running. Stop or steer first."},
             )
             return
-        self._agent_task = asyncio.create_task(self.run_agent_prompt(websocket, prompt, event_type))
+        agent_run_id = str(run_id or self.recorder.run_id)
+        self._agent_run_id = agent_run_id
+        self._agent_task = asyncio.create_task(
+            self.run_agent_prompt(websocket, prompt, event_type, run_id=agent_run_id)
+        )
         await self.safe_send(websocket, {"type": "status", "status": self.status()})
 
     async def queue_agent_prompt(
@@ -4154,11 +4211,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return
         run_id = requested_run_id or self.recorder.run_id
         if self._agent_task is None or self._agent_task.done():
-            if run_id and run_id != self.recorder.run_id:
-                self._switch_run(self.recorder.open_run(run_id))
-                self.now = f"Loaded run {run_id}"
-                await self.broadcast_run_loaded()
-            await self.start_agent_task(websocket, prompt, event_type=event_type)
+            await self.start_agent_task(websocket, prompt, event_type=event_type, run_id=run_id)
             return
 
         self._agent_queue.append(
@@ -4184,21 +4237,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             if not prompt:
                 continue
             run_id = str(queued.get("run_id") or "").strip()
-            if run_id and run_id != self.recorder.run_id:
-                self._switch_run(self.recorder.open_run(run_id))
-                self.now = f"Loaded run {run_id}"
-                await self.broadcast_run_loaded()
-            await self.record(
+            target_run_id = run_id or self.recorder.run_id
+            await self.record_for_run(
+                target_run_id,
                 "agent_dequeued",
                 prompt=prompt,
-                queued_run_id=run_id or self.recorder.run_id,
+                queued_run_id=target_run_id,
                 queue_length=len(self._agent_queue),
             )
+            self._agent_run_id = target_run_id
             self._agent_task = asyncio.create_task(
                 self.run_agent_prompt(
                     queued.get("websocket"),
                     prompt,
                     str(queued.get("event_type") or "agent_prompt"),
+                    run_id=target_run_id,
                 )
             )
             return True
@@ -4208,18 +4261,33 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         task = self._agent_task
         if task is None or task.done():
             return
+        run_id = self._agent_run_id
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
-        await self.record("agent_finished", level="warning", message=message)
+        if run_id:
+            await self.record_for_run(run_id, "agent_finished", level="warning", message=message)
 
-    async def run_agent_prompt(self, websocket: Any, prompt: str, event_type: str) -> None:
+    async def run_agent_prompt(
+        self,
+        websocket: Any,
+        prompt: str,
+        event_type: str,
+        run_id: str | None = None,
+    ) -> None:
         current_task = asyncio.current_task()
-        await self.record(event_type, prompt=prompt)
-        await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))
+        target_run_id = str(run_id or self._selected_recorder.run_id)
+        agent_recorder = (
+            self._selected_recorder
+            if target_run_id == self._selected_recorder.run_id
+            else self._selected_recorder.open_run(target_run_id)
+        )
+        recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
+            await self.record(event_type, prompt=prompt)
+            await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))
             await self.ensure_mcp_started_for_tool(via="agent", tool="list_tools")
             tools_result = await self.mcp.list_tools()
             tools = tools_result.get("tools", []) if isinstance(tools_result, dict) else []
@@ -4663,9 +4731,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 hidden=already_emitted,
             )
             await self.record("agent_finished", message="Done")
-            await self.safe_send(websocket, {"type": "agent_result", "event": event, "text": text})
+            await self.safe_send(
+                websocket,
+                {"type": "agent_result", "run_id": target_run_id, "event": event, "text": text},
+            )
         except asyncio.CancelledError:
-            await self.safe_send(websocket, {"type": "agent_result", "text": "Stopped by user."})
+            await self.safe_send(
+                websocket,
+                {"type": "agent_result", "run_id": target_run_id, "text": "Stopped by user."},
+            )
             raise
         except Exception as exc:
             if websocket_closed_ok(exc):
@@ -4680,10 +4754,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 error_repr=repr(exc),
             )
             await self.record("agent_finished", level="error", message=message)
-            await self.safe_send(websocket, {"type": "agent_result", "event": event, "text": message})
+            await self.safe_send(
+                websocket,
+                {"type": "agent_result", "run_id": target_run_id, "event": event, "text": message},
+            )
         finally:
+            self._run_recorder_context.reset(recorder_token)
             if self._agent_task is current_task:
                 self._agent_task = None
+                self._agent_run_id = None
                 await self.start_next_queued_agent_prompt()
                 await self.broadcast_json({"type": "status", "status": self.status()})
 

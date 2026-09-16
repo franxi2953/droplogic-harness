@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import tempfile
 import unittest
@@ -43,6 +44,7 @@ from backend.agent_tools import (
     filter_agent_tools,
 )
 from backend.mcp_client import McpStdioClient
+from backend.recorder import RunRecorder
 from backend.runtime_utils import websocket_closed_ok
 from backend.server import CockpitApp, exception_diagnostic, parse_next_guide_declaration
 
@@ -856,6 +858,76 @@ class DashboardGoalCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "complete")
         self.assertTrue(result["ok"])
         self.assertEqual(recorded[0][0], "goal_completed")
+
+
+class AgentRunIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_run_change_cannot_move_agent_events_or_goal_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            run_a = RunRecorder(runs_dir)
+            run_a.append("goal_set", objective="Finish run A")
+            run_b = RunRecorder(runs_dir)
+
+            app = object.__new__(CockpitApp)
+            app._run_recorder_context = contextvars.ContextVar("test_agent_recorder", default=None)
+            app.recorder = run_b
+            app._agent_task = asyncio.current_task()
+            app._agent_run_id = run_a.run_id
+            app._event_wakeups = {}
+            app.now = "Thinking"
+            broadcast_events: list[dict[str, object]] = []
+
+            async def broadcast_event(event: dict[str, object]) -> None:
+                broadcast_events.append(event)
+
+            async def no_dispatch(_event: dict[str, object]) -> None:
+                return None
+
+            async def no_broadcast(_payload: dict[str, object]) -> None:
+                return None
+
+            app.broadcast_event = broadcast_event
+            app._dispatch_event_wakeups = no_dispatch
+            app.broadcast_json = no_broadcast
+            app.status = lambda: {"run_id": app._selected_recorder.run_id}
+
+            token = app._run_recorder_context.set(run_a)
+            try:
+                await app.record("agent_thinking", text="Still working on A")
+                result = await app.complete_goal_from_agent(
+                    {"summary": "Run A complete", "evidence": "Verified in A"}
+                )
+            finally:
+                app._run_recorder_context.reset(token)
+
+            events_a = run_a.events_for_run(run_a.run_id)
+            events_b = run_b.events_for_run(run_b.run_id)
+            self.assertTrue(result["ok"])
+            self.assertIn("agent_thinking", [event["type"] for event in events_a])
+            self.assertIn("goal_completed", [event["type"] for event in events_a])
+            self.assertEqual(events_b, [])
+            self.assertEqual(broadcast_events, [])
+
+    async def test_stale_goal_submission_is_rejected_instead_of_crossing_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            old_run = RunRecorder(runs_dir)
+            new_run = RunRecorder(runs_dir)
+            app = object.__new__(CockpitApp)
+            app._run_recorder_context = contextvars.ContextVar("test_selected_recorder", default=None)
+            app.recorder = new_run
+
+            with self.assertRaisesRegex(RuntimeError, "no longer selected"):
+                await app.handle_message(
+                    None,
+                    {
+                        "type": "goal_set",
+                        "run_id": old_run.run_id,
+                        "objective": "This belongs to the old run",
+                    },
+                )
+
+            self.assertEqual(new_run.events_for_run(new_run.run_id), [])
 
 
 class GuideContextBudgetTests(unittest.IsolatedAsyncioTestCase):
