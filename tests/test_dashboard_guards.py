@@ -38,6 +38,7 @@ sys.modules.setdefault("mcp.server.stdio", SimpleNamespace(stdio_server=None))
 from backend.agent_tools import (
     DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
     DASHBOARD_EVENT_WAKE_TOOL,
+    DASHBOARD_LIST_EVENTS_TOOL,
     dashboard_event_wakeup_tools,
     filter_agent_tools,
 )
@@ -1000,10 +1001,10 @@ class EventWakeupToolTests(unittest.TestCase):
         tools = dashboard_event_wakeup_tools()
         self.assertEqual(
             [tool["name"] for tool in tools],
-            [DASHBOARD_EVENT_WAKE_TOOL, DASHBOARD_CANCEL_EVENT_WAKE_TOOL],
+            [DASHBOARD_LIST_EVENTS_TOOL, DASHBOARD_EVENT_WAKE_TOOL, DASHBOARD_CANCEL_EVENT_WAKE_TOOL],
         )
-        self.assertEqual(tools[0]["inputSchema"]["required"], ["event_types", "instruction"])
-        self.assertEqual(tools[1]["inputSchema"]["required"], ["subscription_id"])
+        self.assertEqual(tools[1]["inputSchema"]["required"], ["event_types", "instruction"])
+        self.assertEqual(tools[2]["inputSchema"]["required"], ["subscription_id"])
 
     def test_event_filter_requires_exact_type_and_fields(self) -> None:
         app = object.__new__(CockpitApp)
@@ -1085,8 +1086,8 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         app.broadcast_event = lambda _event: asyncio.sleep(0)
         result = await app.arm_event_wakeup(
             {
-                "event_types": ["dashboard_event_wakeup_armed"],
-                "instruction": "Do not react to the arm confirmation.",
+                "event_types": ["melting_curve_capture_finished"],
+                "instruction": "Verify the final capture.",
             },
             websocket=None,
         )
@@ -1094,6 +1095,18 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(recorded), 1)
         self.assertEqual(recorded[0][0], "dashboard_event_wakeup_armed")
         self.assertEqual(len(app._event_wakeups), 1)
+
+    async def test_unknown_event_is_rejected_with_catalog_hint(self) -> None:
+        app = object.__new__(CockpitApp)
+        app._event_wakeups = {}
+        app.recorder = SimpleNamespace(run_id="run-1")
+        result = await app.arm_event_wakeup(
+            {"event_types": ["execution_breakpoint_reached"], "instruction": "Continue."},
+            websocket=None,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn(DASHBOARD_LIST_EVENTS_TOOL, result["error"])
+        self.assertIn("execution_breakpoint_reached", result["unsupported_event_types"])
 
 
 if __name__ == "__main__":

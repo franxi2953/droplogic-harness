@@ -26,7 +26,9 @@ if __package__ in {None, ""}:
     from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
     from backend.agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+        DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
+        DASHBOARD_LIST_EVENTS_TOOL,
         dashboard_event_wakeup_tools,
         filter_agent_tools,
         parse_optional_float,
@@ -62,7 +64,9 @@ else:
     from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
     from .agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+        DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
+        DASHBOARD_LIST_EVENTS_TOOL,
         dashboard_event_wakeup_tools,
         filter_agent_tools,
         parse_optional_float,
@@ -873,6 +877,41 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._event_wakeups = {}
         self._restore_event_wakeups()
 
+    def dashboard_event_catalog(self, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return exact, documented event names available to agent wakeups."""
+        arguments = arguments or {}
+        category = str(arguments.get("category") or "").strip()
+        entries = []
+        for event_type, details in sorted(DASHBOARD_EVENT_CATALOG.items()):
+            if category and str(details.get("category") or "") != category:
+                continue
+            entries.append({"event_type": event_type, **details})
+        observed: list[str] = []
+        if bool(arguments.get("include_observed", True)):
+            observed = sorted(
+                {
+                    str(event.get("type") or "")
+                    for event in self.recorder.events_for_run(self.recorder.run_id)
+                    if str(event.get("type") or "").strip()
+                }
+            )
+        return {
+            "ok": True,
+            "run_id": self.recorder.run_id,
+            "category": category or None,
+            "events": entries,
+            "subscribable_event_types": [
+                entry["event_type"] for entry in entries if entry.get("subscribable")
+            ],
+            "observed_event_types": observed,
+            "matching": "event_types and filter fields use exact equality; dotted filter keys address nested fields.",
+            "important": (
+                "Only catalog event_type names are subscribable. A similarly named field inside an MCP tool result "
+                "is not an event. In particular, execution_breakpoint_reached is not currently emitted; continue "
+                "an execution background wait with execution_wait_status instead of inventing that event name."
+            ),
+        }
+
     @staticmethod
     def _event_wakeup_value(event: dict[str, Any], key: str) -> Any:
         value: Any = event
@@ -979,6 +1018,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         event_types = list(dict.fromkeys(str(item).strip() for item in raw_types if str(item).strip()))
         if not event_types or len(event_types) > 8:
             return {"ok": False, "error": "event_types must contain between 1 and 8 event types."}
+        unsupported = [
+            event_type
+            for event_type in event_types
+            if event_type not in DASHBOARD_EVENT_CATALOG
+            or not DASHBOARD_EVENT_CATALOG[event_type].get("subscribable")
+        ]
+        if unsupported:
+            return {
+                "ok": False,
+                "error": (
+                    "Unknown or non-subscribable dashboard event type(s): "
+                    f"{unsupported}. Call {DASHBOARD_LIST_EVENTS_TOOL} and use exact event_type names from its catalog."
+                ),
+                "unsupported_event_types": unsupported,
+                "subscribable_event_types": sorted(
+                    event_type
+                    for event_type, details in DASHBOARD_EVENT_CATALOG.items()
+                    if details.get("subscribable")
+                ),
+                "isError": True,
+            }
         instruction = str(arguments.get("instruction") or "").strip()
         if not instruction:
             return {"ok": False, "error": "instruction is required so the next turn knows what to verify."}
@@ -3555,7 +3615,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
                 "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
                 "Do not count a planned-but-unexecuted segment as completed hardware work. Do not count a tool result with `ok=false`, `primitive_validation.ok=false`, `move_validation.ok=false`, or `planning_success=false` as successful progress.",
-                f"For background work or asynchronous routines, use `{DASHBOARD_EVENT_WAKE_TOOL}` with the exact terminal event type and a concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
+                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
                 f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
                 "If progress is blocked, say what input or external state is needed.",
@@ -4095,7 +4155,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     )
                     return result
 
-                if tool in {DASHBOARD_EVENT_WAKE_TOOL, DASHBOARD_CANCEL_EVENT_WAKE_TOOL}:
+                if tool in {
+                    DASHBOARD_LIST_EVENTS_TOOL,
+                    DASHBOARD_EVENT_WAKE_TOOL,
+                    DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
+                }:
                     call_event = await self.record(
                         "dashboard_tool_call",
                         tool=tool,
@@ -4103,7 +4167,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                         via="agent",
                     )
                     try:
-                        if tool == DASHBOARD_EVENT_WAKE_TOOL:
+                        if tool == DASHBOARD_LIST_EVENTS_TOOL:
+                            result = self.dashboard_event_catalog(arguments)
+                        elif tool == DASHBOARD_EVENT_WAKE_TOOL:
                             result = await self.arm_event_wakeup(arguments, websocket)
                         else:
                             result = await self.cancel_event_wakeup(arguments)
