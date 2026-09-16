@@ -2149,12 +2149,18 @@ function setGoalFromPrompt() {
 function toggleGoalPaused() {
   const goal = state.status?.goal || {};
   if (!goal.objective) return;
-  send({ type: goal.status === "paused" ? "goal_resume" : "goal_pause" });
+  send({
+    type: goal.status === "paused" ? "goal_resume" : "goal_pause",
+    run_id: state.selectedRunId || state.status?.run_id || "",
+  });
 }
 
 function clearGoal() {
   if (!state.status?.goal?.objective) return;
-  send({ type: "goal_clear" });
+  send({
+    type: "goal_clear",
+    run_id: state.selectedRunId || state.status?.run_id || "",
+  });
 }
 
 function goalEventSummary(event) {

@@ -163,6 +163,7 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
         messages: list[dict[str, object]] = []
         order: list[str] = []
         app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(run_id="run-1")
         app.goal_status = lambda: {
             "objective": "move the droplet",
             "status": "active",
@@ -187,7 +188,12 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
 
         await app.handle_message(
             Socket(),
-            {"type": "goal_set", "objective": "move the droplet", "start_agent": True},
+            {
+                "type": "goal_set",
+                "run_id": "run-1",
+                "objective": "move the droplet",
+                "start_agent": True,
+            },
         )
 
         self.assertEqual(order, ["record", "broadcast", "start_agent"])
@@ -861,6 +867,16 @@ class DashboardGoalCompletionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentRunIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_submission_without_run_id_is_rejected_as_stale_client(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(run_id="new-run")
+
+        with self.assertRaisesRegex(RuntimeError, "Reload the page"):
+            await app.handle_message(
+                None,
+                {"type": "goal_set", "objective": "stale browser objective"},
+            )
+
     async def test_selected_run_change_cannot_move_agent_events_or_goal_completion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runs_dir = Path(directory)

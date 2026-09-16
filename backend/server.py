@@ -2174,7 +2174,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
 
         if msg_type == "goal_set":
             requested_run_id = str(message.get("run_id") or "").strip()
-            if requested_run_id and requested_run_id != self.recorder.run_id:
+            if not requested_run_id:
+                raise RuntimeError(
+                    "This dashboard page is stale and did not identify the selected run. "
+                    "Reload the page before setting a goal."
+                )
+            if requested_run_id != self.recorder.run_id:
                 raise RuntimeError(
                     "The goal was submitted for a run that is no longer selected. "
                     "Wait for the new run to finish loading, then submit the intended goal again."
@@ -2197,20 +2202,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             # should not remain in the grey "No goal" state while that happens.
             await self.broadcast_json({"type": "status", "status": self.status()})
             if message.get("start_agent"):
-                if requested_run_id:
-                    await self.start_agent_task(
-                        websocket,
-                        objective,
-                        event_type="agent_prompt",
-                        run_id=requested_run_id,
-                    )
-                else:
-                    await self.start_agent_task(websocket, objective, event_type="agent_prompt")
+                await self.start_agent_task(
+                    websocket,
+                    objective,
+                    event_type="agent_prompt",
+                    run_id=requested_run_id,
+                )
                 return
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
 
         if msg_type == "goal_pause":
+            self.require_selected_run_id(message, "pausing a goal")
             goal = self.goal_status()
             if not goal.get("objective"):
                 raise RuntimeError("No goal is set.")
@@ -2220,6 +2223,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return
 
         if msg_type == "goal_resume":
+            self.require_selected_run_id(message, "resuming a goal")
             goal = self.goal_status()
             if not goal.get("objective"):
                 raise RuntimeError("No goal is set.")
@@ -2229,6 +2233,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return
 
         if msg_type == "goal_clear":
+            self.require_selected_run_id(message, "clearing a goal")
             goal = self.goal_status()
             self.now = "Goal cleared"
             await self.record("goal_cleared", objective=goal.get("objective"))
@@ -3778,6 +3783,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             and not self._agent_task.done()
             and (self._agent_run_id is None or self._agent_run_id == target_run_id),
         )
+
+    def require_selected_run_id(self, message: dict[str, Any], action: str) -> str:
+        requested_run_id = str(message.get("run_id") or "").strip()
+        if not requested_run_id:
+            raise RuntimeError(
+                f"This dashboard page is stale and did not identify the selected run while {action}. "
+                "Reload the page and try again."
+            )
+        if requested_run_id != self.recorder.run_id:
+            raise RuntimeError(
+                f"The request for {action} belongs to a run that is no longer selected. "
+                "Wait for the selected run to finish loading and try again."
+            )
+        return requested_run_id
 
     def goal_pinned_context(self, goal: dict[str, Any]) -> str:
         if goal.get("status") != "active" or not goal.get("objective"):
