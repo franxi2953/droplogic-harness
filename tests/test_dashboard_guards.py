@@ -1067,6 +1067,7 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("wake_1", app._event_wakeups)
         self.assertEqual(len(queued), 1)
         self.assertEqual(queued[0][2:], ("run-1", "agent_event_wakeup"))
+        self.assertIn("continuation of the same dashboard run and agent thread", queued[0][1])
         self.assertIn("Verify the final capture", queued[0][1])
         self.assertEqual(lifecycle[0][0], "dashboard_event_wakeup_triggered")
 

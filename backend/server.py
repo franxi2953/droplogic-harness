@@ -946,8 +946,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         if len(encoded) > 12000:
             encoded = encoded[:12000] + "\n...[event payload truncated by dashboard]"
         return (
+            "This is a continuation of the same dashboard run and agent thread, not a new user request. "
+            "Preserve the prior goal, decisions, tool results, guide choices, and execution history. "
+            "Do not re-initialize, reset, delete, or otherwise restart work merely because this is a new reasoning turn.\n\n"
             "A dashboard event you explicitly asked to monitor has fired. Continue the active objective from "
-            "the current authoritative state; do not assume the objective is complete.\n\n"
+            "the current authoritative state; re-check live state and do not assume the objective is complete.\n\n"
+            f"RUN CONTINUATION: run_id={subscription.get('run_id')}, subscription_id={subscription.get('subscription_id')}\n\n"
             f"WAKEUP INSTRUCTION:\n{subscription.get('instruction', '')}\n\n"
             f"TRIGGER EVENT:\n{encoded}"
         )
