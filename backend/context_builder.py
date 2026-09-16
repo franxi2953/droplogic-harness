@@ -50,6 +50,7 @@ RECENT_TOOL_EVENT_ALWAYS_KEEP = 4
 RECENT_TOOL_RESULT_MAX_AGE_EVENTS = 80
 RECENT_PENDING_TOOL_CALL_MAX_AGE_EVENTS = 20
 MAX_COMPLETED_STEPS = 24
+MAX_ACTIVE_EVENT_WAITS = 20
 MAX_LEDGER_RESULT_CHARS = 700
 NOISY_LIVE_EVENT_TYPES = {
     "live_poll_error",
@@ -318,8 +319,9 @@ def build_authoritative_current_state(
         ),
     }
     generated_at = datetime.now(timezone.utc).isoformat()
+    active_event_waits = build_active_event_waits(events)
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "section": "CURRENT_STATE",
         "authority": "latest_dashboard_observations_and_confirmed_tool_results",
         "generated_at": generated_at,
@@ -343,13 +345,74 @@ def build_authoritative_current_state(
             "steps": completed_steps,
         },
         "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
+        "ACTIVE_EVENT_WAITS": active_event_waits,
         "LATEST_TOOL_RESULT": latest_tool,
         "state_rules": [
             "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
             "A missing fact is unknown; never infer it from an older event.",
             "COMPLETED_STEPS records confirmed calls, while CURRENT_STATE_ESSENTIAL says what is true now.",
+            "ACTIVE_EVENT_WAITS lists every pending dashboard continuation for this run; do not arm a duplicate wait.",
             "If a required lifecycle fact is unknown or too old for the action, call the appropriate status tool before acting.",
         ],
+    }
+
+
+def build_active_event_waits(
+    events: list[dict[str, Any]],
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Reconstruct pending event continuations from append-only lifecycle events."""
+
+    active: dict[str, dict[str, Any]] = {}
+    for event in events:
+        event_type = str(event.get("type") or "")
+        subscription_id = str(event.get("subscription_id") or "").strip()
+        if not subscription_id:
+            continue
+        if event_type == "dashboard_event_wakeup_armed":
+            active[subscription_id] = {
+                "subscription_id": subscription_id,
+                "event_types": [str(item) for item in event.get("event_types") or [] if str(item).strip()],
+                "filter": bounded_projection(dict(event.get("filter") or {}), 800),
+                "instruction": short_text(str(event.get("instruction") or ""), 800),
+                "once": bool(event.get("once", True)),
+                "max_triggers": max(1, int(event.get("max_triggers") or 1)),
+                "trigger_count": 0,
+                "armed_at": event.get("created_at") or event_timestamp(event),
+                "listen_since_t": event.get("listen_since_t"),
+                "expires_at": event.get("expires_at"),
+            }
+            continue
+        if event_type == "dashboard_event_wakeup_triggered":
+            subscription = active.get(subscription_id)
+            if subscription is None:
+                continue
+            trigger_count = int(event.get("trigger_count") or subscription.get("trigger_count") or 0)
+            subscription["trigger_count"] = trigger_count
+            if subscription.get("once", True) or trigger_count >= int(subscription.get("max_triggers") or 1):
+                active.pop(subscription_id, None)
+            continue
+        if event_type in {"dashboard_event_wakeup_cancelled", "dashboard_event_wakeup_expired"}:
+            active.pop(subscription_id, None)
+
+    current_time = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    waits = []
+    for subscription in active.values():
+        expires_at = subscription.get("expires_at")
+        try:
+            expired = expires_at is not None and float(expires_at) <= current_time
+        except (TypeError, ValueError):
+            expired = False
+        if not expired:
+            waits.append(subscription)
+    waits = waits[-MAX_ACTIVE_EVENT_WAITS:]
+    return {
+        "count": len(waits),
+        "waits": waits,
+        "semantics": (
+            "Pending event-driven continuations in this run. Each matching future event resumes the same goal and "
+            "agent context; an empty list means no automatic continuation is currently armed."
+        ),
     }
 
 

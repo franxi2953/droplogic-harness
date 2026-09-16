@@ -1096,6 +1096,57 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded[0][0], "dashboard_event_wakeup_armed")
         self.assertEqual(len(app._event_wakeups), 1)
 
+    async def test_arm_returns_same_turn_event_immediately_without_stale_wait(self) -> None:
+        class Recorder:
+            run_id = "run-1"
+
+            def __init__(self) -> None:
+                self.events = [
+                    {"type": "agent_started", "t": 100.0, "run_id": self.run_id},
+                    {
+                        "type": "melting_curve_capture_finished",
+                        "t": 105.0,
+                        "run_id": self.run_id,
+                        "routine_id": "r-7",
+                        "ok": True,
+                    },
+                ]
+
+            def events_for_run(self, _run_id: str) -> list[dict[str, object]]:
+                return list(self.events)
+
+            def append(self, event_type: str, **fields: object) -> dict[str, object]:
+                event = {"type": event_type, "t": 110.0 + len(self.events), **fields}
+                self.events.append(event)
+                return event
+
+        app = object.__new__(CockpitApp)
+        app._event_wakeups = {}
+        app.recorder = Recorder()
+        app.broadcast_event = lambda _event: asyncio.sleep(0)
+        queued: list[str] = []
+
+        async def queue(_websocket: object, prompt: str, **_kwargs: object) -> None:
+            queued.append(prompt)
+
+        app.queue_agent_prompt = queue
+        result = await app.arm_event_wakeup(
+            {
+                "event_types": ["melting_curve_capture_finished"],
+                "filter": {"routine_id": "r-7"},
+                "instruction": "Verify the final capture and complete the goal.",
+            },
+            websocket=None,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["triggered_immediately"])
+        self.assertFalse(result["armed"])
+        self.assertEqual(result["matched_event"]["routine_id"], "r-7")
+        self.assertEqual(app._event_wakeups, {})
+        self.assertEqual(queued, [])
+        self.assertIn("dashboard_event_wakeup_triggered", [event["type"] for event in app.recorder.events])
+
     async def test_unknown_event_is_rejected_with_catalog_hint(self) -> None:
         app = object.__new__(CockpitApp)
         app._event_wakeups = {}

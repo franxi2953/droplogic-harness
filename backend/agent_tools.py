@@ -153,7 +153,8 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
             "description": (
                 "Dashboard orchestration: list the authoritative event names that can be used with "
                 "dashboard_wait_for_event, including descriptions and supported exact-match filter fields. "
-                "Call this before arming a wait when the exact event name is not already known; never invent names."
+                "The result also lists every active wait in the current run. Call this before arming a wait when "
+                "the exact event name is not already known, and never invent names or duplicate an active wait."
             ),
             "inputSchema": {
                 "type": "object",
@@ -177,7 +178,9 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                 "This returns immediately; when a matching event occurs the dashboard queues a new agent turn "
                 "with the active goal, current state, and the event. Use this after starting a background routine "
                 "or wait, and do not claim completion merely because the wakeup was armed. Event names must come "
-                "from dashboard_list_events; unknown or invented event names are rejected."
+                "from dashboard_list_events; unknown or invented event names are rejected. If the matching event "
+                "already occurred during the current agent turn, it is returned immediately instead of leaving a "
+                "stale wait armed."
             ),
             "inputSchema": {
                 "type": "object",

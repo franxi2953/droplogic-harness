@@ -110,6 +110,7 @@ DEFAULT_AGENT_EXECUTION_WAIT_SECONDS = 30.0
 DEFAULT_AGENT_PLANNING_WAIT_SECONDS = 15.0
 DASHBOARD_PLANNING_TIMEOUT_SECONDS = 135.0
 DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS = 45.0
+MAX_ACTIVE_EVENT_WAKEUPS_PER_RUN = 20
 FRAME_DELAY_AGENT_TOOLS = {"start_plan", "execute_segment_to_breakpoint"}
 MCP_STATEFUL_EXECUTION_TOOLS = {
     "cancel_execution_wait",
@@ -381,18 +382,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "timeline_control": self.dashboard_timeline_control(),
             "agent_busy": self._agent_task is not None and not self._agent_task.done(),
             "agent_queue_length": len(self._agent_queue),
-            "event_wakeups": [
-                {
-                    "subscription_id": subscription.get("subscription_id"),
-                    "event_types": list(subscription.get("event_types") or []),
-                    "filter": dict(subscription.get("filter") or {}),
-                    "once": bool(subscription.get("once", True)),
-                    "max_triggers": int(subscription.get("max_triggers") or 1),
-                    "trigger_count": int(subscription.get("trigger_count") or 0),
-                    "expires_at": subscription.get("expires_at"),
-                }
-                for subscription in self._event_wakeups.values()
-            ],
+            "event_wakeups": self.active_event_wakeup_summaries(),
             "context_capture": {
                 "enabled": self.context_capture_enabled,
                 "default_enabled": True,
@@ -875,6 +865,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     "max_triggers": int(event.get("max_triggers") or 1),
                     "trigger_count": 0,
                     "created_at": event.get("created_at"),
+                    "listen_since_t": event.get("listen_since_t"),
                     "expires_at": expires_at,
                     "websocket": None,
                 }
@@ -896,6 +887,33 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         """Switch the active run without discarding other live subscriptions."""
         self.recorder = recorder
         self._restore_event_wakeups()
+
+    def active_event_wakeup_summaries(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Return all unexpired subscriptions for one run in a model-safe shape."""
+        target_run_id = str(run_id or self.recorder.run_id)
+        now = time.time()
+        summaries = []
+        for subscription in self._event_wakeups.values():
+            if str(subscription.get("run_id") or "") != target_run_id:
+                continue
+            expires_at = parse_optional_float(subscription.get("expires_at"))
+            if expires_at is not None and expires_at <= now:
+                continue
+            summaries.append(
+                {
+                    "subscription_id": subscription.get("subscription_id"),
+                    "event_types": list(subscription.get("event_types") or []),
+                    "filter": dict(subscription.get("filter") or {}),
+                    "instruction": str(subscription.get("instruction") or "")[:800],
+                    "once": bool(subscription.get("once", True)),
+                    "max_triggers": int(subscription.get("max_triggers") or 1),
+                    "trigger_count": int(subscription.get("trigger_count") or 0),
+                    "created_at": subscription.get("created_at"),
+                    "listen_since_t": subscription.get("listen_since_t"),
+                    "expires_at": subscription.get("expires_at"),
+                }
+            )
+        return sorted(summaries, key=lambda item: str(item.get("created_at") or ""))
 
     def dashboard_event_catalog(self, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return exact, documented event names available to agent wakeups."""
@@ -923,6 +941,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "subscribable_event_types": [
                 entry["event_type"] for entry in entries if entry.get("subscribable")
             ],
+            "active_waits": self.active_event_wakeup_summaries(),
             "observed_event_types": observed,
             "matching": "event_types and filter fields use exact equality; dotted filter keys address nested fields.",
             "important": (
@@ -975,22 +994,34 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     reason="timeout",
                 )
         for subscription in matching:
-            subscription_id = str(subscription.get("subscription_id") or "")
-            current = self._event_wakeups.get(subscription_id)
-            if current is None:
-                continue
-            trigger_count = int(current.get("trigger_count") or 0) + 1
-            current["trigger_count"] = trigger_count
-            once = bool(current.get("once", True))
-            max_triggers = max(1, int(current.get("max_triggers") or 1))
-            if once or trigger_count >= max_triggers:
-                self._event_wakeups.pop(subscription_id, None)
-            await self._record_event_wakeup_lifecycle(
-                "dashboard_event_wakeup_triggered",
-                current,
-                event=event,
-                trigger_count=trigger_count,
-            )
+            await self._trigger_event_wakeup(subscription, event, queue_agent=True)
+
+    async def _trigger_event_wakeup(
+        self,
+        subscription: dict[str, Any],
+        event: dict[str, Any],
+        *,
+        queue_agent: bool,
+    ) -> bool:
+        """Consume one matching event and optionally enqueue a fresh agent turn."""
+        subscription_id = str(subscription.get("subscription_id") or "")
+        current = self._event_wakeups.get(subscription_id)
+        if current is None:
+            return False
+        trigger_count = int(current.get("trigger_count") or 0) + 1
+        current["trigger_count"] = trigger_count
+        once = bool(current.get("once", True))
+        max_triggers = max(1, int(current.get("max_triggers") or 1))
+        if once or trigger_count >= max_triggers:
+            self._event_wakeups.pop(subscription_id, None)
+        await self._record_event_wakeup_lifecycle(
+            "dashboard_event_wakeup_triggered",
+            current,
+            event=event,
+            trigger_count=trigger_count,
+            immediate=not queue_agent,
+        )
+        if queue_agent:
             prompt = self._event_wakeup_prompt(current, event)
             await self.queue_agent_prompt(
                 current.get("websocket"),
@@ -998,6 +1029,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 requested_run_id=str(current.get("run_id") or self.recorder.run_id),
                 event_type="agent_event_wakeup",
             )
+        return True
 
     @staticmethod
     def _event_wakeup_prompt(subscription: dict[str, Any], event: dict[str, Any]) -> str:
@@ -1028,6 +1060,40 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             event_types=subscription.get("event_types"),
             **fields,
         )
+
+    @staticmethod
+    def _event_time_value(event: dict[str, Any]) -> float:
+        value = parse_optional_float(event.get("t"))
+        if value is not None:
+            return value
+        timestamp = str(event.get("ts") or "").strip()
+        if not timestamp:
+            return 0.0
+        try:
+            return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return 0.0
+
+    def _current_agent_turn_started_at(self, events: list[dict[str, Any]]) -> float:
+        for event in reversed(events):
+            if str(event.get("type") or "") == "agent_started":
+                started_at = self._event_time_value(event)
+                if started_at > 0:
+                    return started_at
+        return time.time()
+
+    def _matching_event_since(
+        self,
+        subscription: dict[str, Any],
+        events: list[dict[str, Any]],
+        listen_since_t: float,
+    ) -> dict[str, Any] | None:
+        for event in reversed(events):
+            if self._event_time_value(event) < listen_since_t:
+                break
+            if self._event_wakeup_matches(subscription, event):
+                return event
+        return None
 
     async def arm_event_wakeup(self, arguments: dict[str, Any], websocket: Any) -> dict[str, Any]:
         raw_types = arguments.get("event_types")
@@ -1075,6 +1141,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         max_triggers = max(1, min(20, max_triggers))
         if once:
             max_triggers = 1
+        active_for_run = self.active_event_wakeup_summaries(self.recorder.run_id)
+        if len(active_for_run) >= MAX_ACTIVE_EVENT_WAKEUPS_PER_RUN:
+            return {
+                "ok": False,
+                "error": (
+                    f"This run already has {len(active_for_run)} active event waits; cancel or let one expire "
+                    "before arming another."
+                ),
+                "active_waits": active_for_run,
+                "isError": True,
+            }
+        events_for_run = getattr(self.recorder, "events_for_run", None)
+        run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
+        listen_since_t = self._current_agent_turn_started_at(run_events)
         subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
         subscription = {
             "subscription_id": subscription_id,
@@ -1086,10 +1166,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "max_triggers": max_triggers,
             "trigger_count": 0,
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "listen_since_t": listen_since_t,
             "expires_at": time.time() + timeout_seconds,
             "websocket": websocket,
         }
-        self._event_wakeups[subscription_id] = subscription
         # Record directly instead of going through ``record`` so an agent
         # cannot accidentally wake itself by subscribing to the lifecycle
         # event that confirms the subscription was armed.
@@ -1101,8 +1181,32 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             once=once,
             max_triggers=max_triggers,
             created_at=subscription["created_at"],
+            listen_since_t=listen_since_t,
             expires_at=subscription["expires_at"],
         )
+        self._event_wakeups[subscription_id] = subscription
+        # Re-read after recording the subscription lifecycle. A background
+        # event can be appended while that await yields; scanning afterward
+        # closes the gap without allowing both an immediate result and a
+        # separately queued continuation for the same event.
+        run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else run_events
+        recent_match = self._matching_event_since(subscription, run_events, listen_since_t)
+        if recent_match is not None and subscription_id in self._event_wakeups:
+            await self._trigger_event_wakeup(subscription, recent_match, queue_agent=False)
+            return {
+                "ok": True,
+                "armed": False,
+                "triggered_immediately": True,
+                "subscription_id": subscription_id,
+                "run_id": self.recorder.run_id,
+                "event_types": event_types,
+                "filter": filters,
+                "matched_event": recent_match,
+                "message": (
+                    "A matching event had already occurred during this agent turn. It is returned here for "
+                    "immediate handling; no duplicate background continuation remains armed."
+                ),
+            }
         return {
             "ok": True,
             "armed": True,
@@ -1112,6 +1216,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "filter": filters,
             "once": once,
             "max_triggers": max_triggers,
+            "listen_since_t": listen_since_t,
             "expires_at": subscription["expires_at"],
             "message": "The dashboard will queue a fresh agent turn when a matching event is recorded.",
         }

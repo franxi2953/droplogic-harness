@@ -312,6 +312,48 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(latest["result"]["recommended_status_call"]["tool"], "droplets_summary")
         self.assertNotIn("duplicatedduplicated", encoded)
 
+    def test_current_state_lists_all_active_event_waits_and_removes_terminal_ones(self) -> None:
+        events = [
+            {
+                "type": "dashboard_event_wakeup_armed",
+                "t": 10.0,
+                "subscription_id": "wake_capture",
+                "event_types": ["melting_curve_capture_finished"],
+                "filter": {"routine_id": "r-1"},
+                "instruction": "Verify capture and finish the goal.",
+                "once": True,
+                "max_triggers": 1,
+                "created_at": "2026-09-16T15:00:00+00:00",
+                "listen_since_t": 5.0,
+                "expires_at": 9999999999,
+            },
+            {
+                "type": "dashboard_event_wakeup_armed",
+                "t": 11.0,
+                "subscription_id": "wake_monitor",
+                "event_types": ["melting_curve_capture_monitor_error"],
+                "filter": {"routine_id": "r-2"},
+                "instruction": "Report the monitor error.",
+                "once": True,
+                "max_triggers": 1,
+                "created_at": "2026-09-16T15:00:01+00:00",
+                "expires_at": 9999999999,
+            },
+            {
+                "type": "dashboard_event_wakeup_triggered",
+                "t": 12.0,
+                "subscription_id": "wake_capture",
+                "trigger_count": 1,
+            },
+        ]
+
+        waits = build_authoritative_current_state(events)["ACTIVE_EVENT_WAITS"]
+
+        self.assertEqual(waits["count"], 1)
+        self.assertEqual(waits["waits"][0]["subscription_id"], "wake_monitor")
+        self.assertEqual(waits["waits"][0]["filter"], {"routine_id": "r-2"})
+        self.assertIn("Pending event-driven continuations", waits["semantics"])
+
     def test_old_tool_events_keep_only_latest_result_per_tool(self) -> None:
         events = []
         for index in range(10):
