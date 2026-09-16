@@ -1791,6 +1791,15 @@ function conversationRenderItems() {
   for (const event of state.events) {
     if (!isConversationEvent(event)) continue;
     if (event.type === "agent_response" && event.hidden) continue;
+    if (
+      (event.type === "agent_response" || event.type === "agent_message") &&
+      !cleanAgentResponseText(event.text || event.error || "")
+    ) {
+      // A response made only of NEXT_GUIDES is continuation metadata, not a
+      // user-facing final message. Preserve the raw event in state/history,
+      // but do not render an empty assistant bubble after cleaning it.
+      continue;
+    }
     const item = { ...event };
     if (item.type === "mcp_tool_call" || item.type === "mcp_tool_result") {
       toolBoundary = true;
