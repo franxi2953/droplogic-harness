@@ -827,8 +827,29 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             self.clients.discard(client)
 
     async def record(self, event_type: str, **fields: Any) -> dict[str, Any]:
+        fields.setdefault("run_id", self.recorder.run_id)
         event = self.recorder.append(event_type, **fields)
         await self.broadcast_event(event)
+        await self._dispatch_event_wakeups(event)
+        return event
+
+    async def record_for_run(self, run_id: str, event_type: str, **fields: Any) -> dict[str, Any]:
+        """Record a background event in the run that created the work.
+
+        Long-lived monitors can outlive the run currently selected in the UI.
+        They must never append their results to whichever run happens to be
+        active when the event arrives.
+        """
+        target_run_id = str(run_id or self.recorder.run_id)
+        target_recorder = (
+            self.recorder
+            if target_run_id == self.recorder.run_id
+            else self.recorder.open_run(target_run_id)
+        )
+        fields.setdefault("run_id", target_run_id)
+        event = target_recorder.append(event_type, **fields)
+        if target_run_id == self.recorder.run_id:
+            await self.broadcast_event(event)
         await self._dispatch_event_wakeups(event)
         return event
 
@@ -872,9 +893,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     self._event_wakeups.pop(subscription_id, None)
 
     def _switch_run(self, recorder: Any) -> None:
-        """Switch the active run and restore only that run's wakeups."""
+        """Switch the active run without discarding other live subscriptions."""
         self.recorder = recorder
-        self._event_wakeups = {}
         self._restore_event_wakeups()
 
     def dashboard_event_catalog(self, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1001,14 +1021,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         subscription: dict[str, Any],
         **fields: Any,
     ) -> None:
-        await self.broadcast_event(
-            self.recorder.append(
-                event_type,
-                subscription_id=subscription.get("subscription_id"),
-                run_id=subscription.get("run_id"),
-                event_types=subscription.get("event_types"),
-                **fields,
-            )
+        await self.record_for_run(
+            str(subscription.get("run_id") or self.recorder.run_id),
+            event_type,
+            subscription_id=subscription.get("subscription_id"),
+            event_types=subscription.get("event_types"),
+            **fields,
         )
 
     async def arm_event_wakeup(self, arguments: dict[str, Any], websocket: Any) -> dict[str, Any]:
@@ -1103,10 +1121,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         subscription = self._event_wakeups.pop(subscription_id, None)
         if subscription is None:
             return {"ok": False, "error": f"Unknown or already inactive event-wakeup subscription: {subscription_id}"}
-        await self.record(
+        await self._record_event_wakeup_lifecycle(
             "dashboard_event_wakeup_cancelled",
-            subscription_id=subscription_id,
-            run_id=subscription.get("run_id"),
+            subscription,
             reason="cancelled_by_agent",
         )
         return {"ok": True, "cancelled": True, "subscription_id": subscription_id}
@@ -1176,6 +1193,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 metadata_path=metadata_path,
                 call_event_id=call_event_id,
                 via=via,
+                run_id=self.recorder.run_id,
             )
         )
         self._melting_curve_monitor_tasks[task_key] = task
@@ -1238,6 +1256,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         metadata_path: str,
         call_event_id: Any = None,
         via: str = "",
+        run_id: str = "",
     ) -> None:
         path = Path(metadata_path) if metadata_path else None
         idle_after_finished = 0
@@ -1258,11 +1277,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                         routine_id=routine_id or str(status.get("routine_id") or ""),
                         call_event_id=call_event_id,
                         via=via,
+                        run_id=run_id,
                     )
                     if status.get("running") is False:
                         idle_after_finished += 1
                         if idle_after_finished >= 2:
-                            await self.record(
+                            await self.record_for_run(
+                                run_id,
                                 "melting_curve_capture_finished",
                                 tool="start_melting_curve_capture",
                                 routine_id=routine_id or status.get("routine_id"),
@@ -1277,7 +1298,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                             )
                             break
             except Exception as exc:
-                await self.record(
+                await self.record_for_run(
+                    run_id,
                     "melting_curve_capture_monitor_error",
                     level="warning",
                     routine_id=routine_id,
@@ -1294,6 +1316,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         routine_id: str = "",
         call_event_id: Any = None,
         via: str = "",
+        run_id: str = "",
     ) -> None:
         results = status.get("results")
         if not isinstance(results, list):
@@ -1335,7 +1358,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     "output_dir": capture.get("output_dir"),
                     "metadata_path": capture.get("metadata_path") or status.get("metadata_path"),
                 }
-                await self.record(
+                await self.record_for_run(
+                    run_id,
                     "melting_curve_capture_photo",
                     t=captured_t,
                     ts=captured_ts,
@@ -3651,6 +3675,26 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             }
         ]
 
+    def continuation_guide_paths(self, event_type: str) -> list[str]:
+        """Restore the latest NEXT_GUIDES selection for an event continuation."""
+        if event_type != "agent_event_wakeup":
+            return []
+        allowed = {
+            str(item.get("path") or "")
+            for item in self.available_guide_shards()
+            if item.get("path")
+        }
+        for event in reversed(self.recorder.events_for_run(self.recorder.run_id)):
+            if event.get("type") not in {"guide_context_changed", "guide_context_selected"}:
+                continue
+            raw_paths = event.get("effective_paths") or event.get("selected_paths") or []
+            if not isinstance(raw_paths, list):
+                continue
+            paths = [str(path) for path in raw_paths if str(path) in allowed]
+            if paths:
+                return paths
+        return []
+
     @staticmethod
     def required_guide_context_paths(tool: str, arguments: dict[str, Any]) -> list[str]:
         """Return detailed guides that must be loaded before specialized MCP actions."""
@@ -4080,13 +4124,22 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             # request an asynchronous continuation without the dashboard
             # guessing which events matter for its objective.
             tools = [*tools, *dashboard_event_wakeup_tools()]
+            restored_guide_paths = self.continuation_guide_paths(event_type)
             guide_context_state: dict[str, Any] = {
-                "paths": [],
-                "reason": "",
-                "revision": 0,
+                "paths": restored_guide_paths,
+                "reason": "Restored from the latest NEXT_GUIDES declaration for this run continuation." if restored_guide_paths else "",
+                "revision": 1 if restored_guide_paths else 0,
                 "last_request_paths": [],
                 "active_round": None,
             }
+            if restored_guide_paths:
+                await self.record(
+                    "guide_context_restored",
+                    internal=True,
+                    source="agent_event_wakeup",
+                    effective_paths=restored_guide_paths,
+                    message="Latest NEXT_GUIDES selection restored for the event continuation.",
+                )
             guide_declaration_state: dict[str, Any] = {
                 "round": None,
                 "status": "initial",

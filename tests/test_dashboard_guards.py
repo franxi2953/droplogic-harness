@@ -1108,6 +1108,60 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(DASHBOARD_LIST_EVENTS_TOOL, result["error"])
         self.assertIn("execution_breakpoint_reached", result["unsupported_event_types"])
 
+    async def test_background_event_is_written_to_originating_run(self) -> None:
+        appended: dict[str, list[dict[str, object]]] = {"old-run": [], "new-run": []}
+
+        class Recorder:
+            def __init__(self, run_id: str) -> None:
+                self.run_id = run_id
+
+            def open_run(self, run_id: str) -> "Recorder":
+                return Recorder(run_id)
+
+            def append(self, event_type: str, **fields: object) -> dict[str, object]:
+                event = {"type": event_type, **fields}
+                appended[self.run_id].append(event)
+                return event
+
+        app = object.__new__(CockpitApp)
+        app.recorder = Recorder("new-run")
+        app._event_wakeups = {}
+        broadcasts: list[dict[str, object]] = []
+
+        async def broadcast(event: dict[str, object]) -> None:
+            broadcasts.append(event)
+
+        app.broadcast_event = broadcast
+        await app.record_for_run("old-run", "melting_curve_capture_finished", routine_id="r-1")
+
+        self.assertEqual(appended["new-run"], [])
+        self.assertEqual(appended["old-run"][0]["run_id"], "old-run")
+        self.assertEqual(broadcasts, [])
+
+
+class EventWakeupGuideContinuityTests(unittest.TestCase):
+    def test_wakeup_restores_latest_next_guides_from_same_run(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(
+            run_id="run-1",
+            events_for_run=lambda _run_id: [
+                {
+                    "type": "guide_context_changed",
+                    "effective_paths": ["agent-guide/11-temperature.md"],
+                }
+            ],
+        )
+        app.available_guide_shards = lambda: [
+            {"path": "agent-guide/11-temperature.md"},
+            {"path": "agent-guide/10-imaging-light-vision.md"},
+        ]
+
+        self.assertEqual(
+            app.continuation_guide_paths("agent_event_wakeup"),
+            ["agent-guide/11-temperature.md"],
+        )
+        self.assertEqual(app.continuation_guide_paths("agent_prompt"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

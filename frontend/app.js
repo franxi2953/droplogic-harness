@@ -2275,7 +2275,12 @@ function formatToolResultText(event) {
 
 function cleanAgentResponseText(text) {
   const value = String(text || "").trim();
-  if (!looksLikeRawProviderResponse(value)) return value;
+  if (!looksLikeRawProviderResponse(value)) {
+    // NEXT_GUIDES is machine-readable continuation metadata. Keep it in the
+    // append-only event/model context, but do not expose it as user-facing
+    // prose or include it when the visible message is copied.
+    return value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "").trim();
+  }
   return "Provider returned only tool calls; raw response hidden.";
 }
 
@@ -3532,6 +3537,25 @@ function contextValueType(value) {
   return typeof value;
 }
 
+function contextValueBytes(value) {
+  try {
+    const encoded = JSON.stringify(value);
+    return new TextEncoder().encode(encoded === undefined ? String(value ?? "") : encoded).length;
+  } catch {
+    return new TextEncoder().encode(String(value ?? "")).length;
+  }
+}
+
+function appendContextLabelWithSize(parent, label, value) {
+  const name = document.createElement("span");
+  name.className = "context-label-name";
+  name.textContent = label;
+  const size = document.createElement("span");
+  size.className = "context-label-size";
+  size.textContent = formatByteCount(contextValueBytes(value));
+  parent.append(name, size);
+}
+
 function renderContextInspector(value) {
   const root = $("contextViewerStructured");
   if (!root) return;
@@ -3546,7 +3570,7 @@ function renderContextInspector(value) {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
-      tab.textContent = contextLabel(key);
+      appendContextLabelWithSize(tab, contextLabel(key), value[key]);
       tab.dataset.section = key;
       tab.title = `${key} · ${contextValueType(value[key])}`;
       tab.addEventListener("click", () => {
@@ -3576,7 +3600,7 @@ function renderContextValue(value, parent, depth, label) {
     const summary = document.createElement("summary");
     summary.innerHTML = `<span class="context-node-label"></span><span class="context-node-type"></span>`;
     summary.querySelector(".context-node-label").textContent = contextLabel(label);
-    summary.querySelector(".context-node-type").textContent = contextValueType(value);
+    summary.querySelector(".context-node-type").textContent = `${contextValueType(value)} · ${formatByteCount(contextValueBytes(value))}`;
     details.append(summary);
     const body = document.createElement("div");
     body.className = "context-node-body";
@@ -3591,7 +3615,11 @@ function renderContextValue(value, parent, depth, label) {
         row.className = "context-field";
         const fieldLabel = document.createElement("div");
         fieldLabel.className = "context-field-label";
-        fieldLabel.textContent = Array.isArray(value) ? `[${key}]` : contextLabel(key);
+        appendContextLabelWithSize(
+          fieldLabel,
+          Array.isArray(value) ? `[${key}]` : contextLabel(key),
+          child,
+        );
         fieldLabel.title = String(key);
         const fieldValue = document.createElement("div");
         fieldValue.className = "context-field-value";
@@ -4719,6 +4747,8 @@ function queueAgentPrompt() {
 function createAndJoinNewRun() {
   try {
     state.runsOpen = false;
+    const prompt = $("agentPrompt");
+    if (prompt) prompt.value = "";
     resetTimelineLiveBootstrap();
     resetTimelineLiveState();
     renderRuns();
@@ -5667,7 +5697,9 @@ function copyLastOutput() {
 function lastAgentOutput() {
   for (const event of [...state.events].reverse()) {
     if (event.type === "agent_response" && event.hidden) continue;
-    if (event.type === "agent_response" || event.type === "agent_message") return event.text || event.error || "";
+    if (event.type === "agent_response" || event.type === "agent_message") {
+      return cleanAgentResponseText(event.text || event.error || "");
+    }
   }
   return "";
 }

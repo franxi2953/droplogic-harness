@@ -4732,8 +4732,22 @@ pre {
 
 .context-section-tab {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
   padding: 7px 10px;
   border: 1px solid rgba(255, 255, 255, .08);
+}
+
+.context-label-size {
+  color: rgba(158, 182, 190, .72);
+  font: 8px/1 Consolas, ui-monospace, monospace;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.context-section-tab.active .context-label-size {
+  color: rgba(223, 249, 255, .72);
 }
 
 .context-section-panel {
@@ -4783,11 +4797,20 @@ pre {
 }
 
 .context-field-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 7px;
   overflow: hidden;
   color: #9eb6be;
   font: 10px/1.45 Consolas, ui-monospace, monospace;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.context-field-label .context-label-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .context-field-value {
