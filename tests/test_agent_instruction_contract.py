@@ -26,6 +26,12 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("preserve whole_chip_camera for every segment", instructions)
         self.assertIn("do not switch back to follow_droplets", instructions)
 
+    def test_visual_frame_is_only_requested_when_pixels_need_interpretation(self) -> None:
+        instructions = DASHBOARD_AGENT_INSTRUCTIONS
+
+        self.assertIn("only when you genuinely need to interpret visual pixels", instructions)
+        self.assertIn("image attachments may add provider vision tokens or cost", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

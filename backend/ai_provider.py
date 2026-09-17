@@ -88,8 +88,10 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "A successful load_system or restart_system is initialization already completed: never initialize "
     "or clear state again in the same request unless a later tool result explicitly proves the runtime "
     "failed. Match every emitted tool call to the immediate next action stated in your reasoning. "
-    "When the user asks to show the whole cartridge, use whole_chip_camera and request a streamer "
-    "visualizer_frame so the camera image is actually recorded and previewable. When the request says "
+    "When the user asks to show the whole cartridge, use whole_chip_camera. The dashboard live view can "
+    "show that camera without adding an image to model context. Request a streamer visualizer_frame only "
+    "when you genuinely need to interpret visual pixels or the user explicitly asks for a saved snapshot; "
+    "image attachments may add provider vision tokens or cost. When the request says "
     "to show the whole cartridge during the protocol, preserve whole_chip_camera for every segment; "
     "do not switch back to follow_droplets unless the user requests a microscope inspection. "
     "At the end of every reasoning summary, emit exactly one standalone `NEXT_GUIDES: [...]` line. "
@@ -1027,6 +1029,8 @@ class AiProvider:
                 self.annotate_and_calibrate_context_metrics(metrics, followup)
                 metrics["compacted_prior_tool_outputs"] = compacted_tools
                 metrics["compacted_prior_tool_history"] = compacted_tool_history
+                if context_capture:
+                    metrics["context_capture"] = context_capture
                 await on_model_response(metrics)
             degrade_image_messages(input_list, image_message_indices)
             await emit_response_text(data, round_index, emitted_texts, on_text)

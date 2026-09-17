@@ -4,8 +4,8 @@ This MCP server was launched by DropLogic Dashboard.
 
 - The dashboard browser is the primary visual surface. Do not open, raise, or rely on separate OpenCV visualizer windows unless the user explicitly asks.
 - `load_system(system="boxmini")` still prepares the matrix and streamer visualizers, but they run headless so the dashboard can render them through `visualizer_frame`.
-- Use `visualizer_status` and `visualizer_frame` to inspect what the user sees in the dashboard.
-- For actual model vision, call `visualizer_frame` for the relevant visualizer/source. Dashboard stores the returned frame as a run artifact and attaches it once to the next model request as an image; do not paste or request raw base64 in chat.
+- Use `visualizer_status` for visualizer metadata. The dashboard's live matrix/streamer views already show routine protocol progress to the user without putting an image in model context.
+- Call `visualizer_frame` only when visual pixel interpretation is genuinely necessary for the next decision, or when the user explicitly requests a saved snapshot. Dashboard stores the returned frame as a run artifact and attaches it once to the next model request as an image; image inputs may add provider vision tokens or cost. Do not capture an image merely to prove that a view mode was selected, and do not paste or request raw base64 in chat.
 - After an image is inspected, rely on the artifact path/metadata and your written observation. Re-request a fresh frame only when the current visual state matters.
 - When image capture tools save files outside Dashboard's run directory, rely on returned `artifact`/`artifacts` or `capture`/`captures` metadata, not requested `output_path` values. Dashboard uses recorded saved artifact metadata for timeline photo previews and file reveal.
 - If a visualizer reports `window_mode="headless"` or `runtime_mode.visualizer_delivery="cockpit_frames"`, that is expected and healthy.

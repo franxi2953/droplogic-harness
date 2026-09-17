@@ -814,6 +814,82 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertFalse(wrong_model.loaded_from_disk)
         self.assertEqual(wrong_model.items, [])
 
+    def test_responses_followup_metrics_keep_full_context_capture_reference(self) -> None:
+        async def exercise() -> list[dict]:
+            provider = AiProvider(
+                AiConfig(
+                    base_url="https://example.invalid/v1",
+                    model="gpt-5.6-terra",
+                    api_key="test-key",
+                    wire_api="responses",
+                )
+            )
+            responses = [
+                {
+                    "id": "resp_tool",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_status",
+                            "name": "runtime_status",
+                            "arguments": "{}",
+                        }
+                    ],
+                },
+                {
+                    "id": "resp_done",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Done."}],
+                        }
+                    ],
+                },
+            ]
+            metrics: list[dict] = []
+
+            async def fake_post(_: dict, **__: object) -> dict:
+                return responses.pop(0)
+
+            async def call_tool(_: str, __: dict) -> dict:
+                return {"ok": True}
+
+            async def capture(_: dict, metadata: dict) -> dict:
+                round_index = int(metadata["round"])
+                return {
+                    "artifact_path": f"artifacts/model_context/rounds/{round_index}.json",
+                    "round": round_index,
+                    "transport": metadata["transport"],
+                }
+
+            async def model_response(value: dict) -> None:
+                metrics.append(value)
+
+            provider._post_response = fake_post  # type: ignore[method-assign]
+            await provider.ask_with_tools(
+                prompt="Check status",
+                events=[],
+                tools=[
+                    {
+                        "name": "runtime_status",
+                        "description": "Read status",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                ],
+                call_tool=call_tool,
+                on_context_capture=capture,
+                on_model_response=model_response,
+            )
+            return metrics
+
+        metrics = asyncio.run(exercise())
+
+        self.assertEqual([item["round"] for item in metrics], [0, 1])
+        self.assertEqual(metrics[0]["context_capture"]["round"], 0)
+        self.assertEqual(metrics[1]["context_capture"]["round"], 1)
+        self.assertTrue(metrics[1]["context_capture"]["artifact_path"].endswith("1.json"))
+
     def test_response_context_replays_opaque_items_on_the_next_dashboard_prompt(self) -> None:
         async def exercise() -> tuple[list[dict], str | None]:
             config = AiConfig(

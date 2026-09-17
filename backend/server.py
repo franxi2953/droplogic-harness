@@ -213,6 +213,88 @@ FRONTEND_OMITTED_EVENT_TYPES = {
     "live_scene_error",
     "live_stream_error",
 }
+MODEL_CONTEXT_ARTIFACT_RE = re.compile(
+    r"^(?P<stamp>\d{8}T\d{12}Z)_(?P<round>\d{3})_(?P<transport>.+)_[0-9a-fA-F]{8}\.json$"
+)
+
+
+def saved_model_context_captures(run_dir: Path) -> list[dict[str, Any]]:
+    """Return lightweight metadata for context artifacts, including legacy runs.
+
+    Context payloads deliberately live outside ``events.jsonl`` because they can
+    be large.  Older Responses rounds saved the files but failed to copy their
+    references into ``agent_model_response`` events, so discover those files by
+    their stable filename metadata when a run is loaded.
+    """
+    rounds_dir = run_dir / "artifacts" / "model_context" / "rounds"
+    if not rounds_dir.is_dir():
+        return []
+    captures: list[dict[str, Any]] = []
+    for path in rounds_dir.glob("*.json"):
+        match = MODEL_CONTEXT_ARTIFACT_RE.match(path.name)
+        if match is None:
+            continue
+        try:
+            captured_at = datetime.strptime(match.group("stamp"), "%Y%m%dT%H%M%S%fZ").replace(
+                tzinfo=timezone.utc
+            ).timestamp()
+            byte_count = path.stat().st_size
+            with path.open("r", encoding="utf-8") as handle:
+                preview = handle.read(361).rstrip()
+        except (OSError, ValueError):
+            continue
+        if len(preview) > 360:
+            preview = preview[:360].rstrip() + "\n… [preview truncated]"
+        captures.append(
+            {
+                "artifact_path": path.relative_to(run_dir).as_posix(),
+                "bytes": byte_count,
+                "round": int(match.group("round")),
+                "transport": match.group("transport"),
+                "preview": preview,
+                "captured_at": captured_at,
+            }
+        )
+    return sorted(captures, key=lambda item: (item["captured_at"], item["artifact_path"]))
+
+
+def attach_saved_model_contexts(events: list[dict[str, Any]], run_dir: Path) -> list[dict[str, Any]]:
+    """Attach saved context references missing from legacy response events."""
+    captures = saved_model_context_captures(run_dir)
+    if not captures:
+        return events
+    used_paths = {
+        str(event.get("context_capture", {}).get("artifact_path") or "")
+        for event in events
+        if isinstance(event.get("context_capture"), dict)
+    }
+    enriched: list[dict[str, Any]] = []
+    for original in events:
+        event = dict(original)
+        if event.get("type") != "agent_model_response" or isinstance(event.get("context_capture"), dict):
+            enriched.append(event)
+            continue
+        try:
+            round_index = int(event.get("round") or 0)
+            response_at = float(event.get("t"))
+        except (TypeError, ValueError):
+            enriched.append(event)
+            continue
+        eligible = [
+            capture
+            for capture in captures
+            if capture["artifact_path"] not in used_paths
+            and capture["round"] == round_index
+            and capture["captured_at"] <= response_at + 1.0
+        ]
+        if eligible:
+            capture = eligible[-1]
+            used_paths.add(capture["artifact_path"])
+            event["context_capture"] = {
+                key: value for key, value in capture.items() if key != "captured_at"
+            }
+        enriched.append(event)
+    return enriched
 
 
 def exception_diagnostic(exc: BaseException) -> str:
@@ -5460,6 +5542,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             self.recorder.run_id,
             limit=RUN_EVENT_WINDOW_LIMIT,
             omit_types=FRONTEND_OMITTED_EVENT_TYPES,
+        )
+        window["events"] = attach_saved_model_contexts(
+            window["events"],
+            self.recorder.run_dir,
         )
         historical_scene = self.historical_scene_for_run(self.recorder.run_id)
         return {

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend import server as backend_server
-from backend.server import resolve_run_artifact_path
+from backend.server import attach_saved_model_contexts, resolve_run_artifact_path
 
 
 class RunArtifactPathTests(unittest.TestCase):
@@ -34,6 +34,55 @@ class RunArtifactPathTests(unittest.TestCase):
             resolved = resolve_run_artifact_path(runs_dir, run_id, "artifacts/visualizers/frame.png")
 
             self.assertEqual(resolved, artifact.resolve())
+
+    def test_legacy_model_context_artifact_is_attached_to_matching_response_round(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            _, _, run_dir = self.make_run(root)
+            rounds = run_dir / "artifacts" / "model_context" / "rounds"
+            rounds.mkdir(parents=True)
+            artifact = rounds / "20260917T003726020247Z_001_responses_9162e175.json"
+            artifact.write_text('{"model":"gpt-test","input":[]}', encoding="utf-8")
+            response_time = 1789605447.0
+            events = [
+                {
+                    "type": "agent_model_response",
+                    "round": 1,
+                    "t": response_time,
+                    "input_tokens": 100,
+                }
+            ]
+
+            enriched = attach_saved_model_contexts(events, run_dir)
+
+            capture = enriched[0]["context_capture"]
+            self.assertEqual(capture["round"], 1)
+            self.assertEqual(capture["transport"], "responses")
+            self.assertEqual(capture["artifact_path"], artifact.relative_to(run_dir).as_posix())
+            self.assertIn('"model":"gpt-test"', capture["preview"])
+
+    def test_existing_context_capture_is_not_replaced_by_artifact_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            _, _, run_dir = self.make_run(root)
+            rounds = run_dir / "artifacts" / "model_context" / "rounds"
+            rounds.mkdir(parents=True)
+            (rounds / "20260917T003726020247Z_000_responses_9162e175.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            expected = {"artifact_path": "artifacts/model_context/rounds/original.json"}
+            events = [
+                {
+                    "type": "agent_model_response",
+                    "round": 0,
+                    "t": 1789605447.0,
+                    "context_capture": expected,
+                }
+            ]
+
+            enriched = attach_saved_model_contexts(events, run_dir)
+
+            self.assertEqual(enriched[0]["context_capture"], expected)
 
     def test_referenced_external_artifact_resolves(self) -> None:
         with tempfile.TemporaryDirectory() as temp_name:
