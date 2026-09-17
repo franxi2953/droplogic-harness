@@ -1,0 +1,201 @@
+from copy import deepcopy
+import json
+import unittest
+
+from backend.ai_provider import AiProvider, compact_chat_transcript, current_state_message, request_context_message
+from backend.anthropic_cache import complete_transcript
+from backend.config import AiConfig
+from backend.transcript import exchange_groups
+
+
+GOAL = (
+    "Initialize BoxMini. Clear the previous matrix state, during the protocol show the whole cartridge. "
+    "Create six separated 2 x 2 blocks around the periphery. Route four inward; merge them as two pairs "
+    "at a central hub. Mix one product and isometrically split the other into two children; keep two controls. "
+    "Route the children, mixed product, and controls to five separated right/bottom outputs (~2 electrodes space). "
+    "Use the temperature module for a short melting-style routine, 30 to 45 C in 5 C steps, capturing "
+    "whole-cartridge state at each step; return to 30 C and stop. Do not claim wet validation."
+)
+
+
+class LongContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_120_rounds_changing_guides_wakeups_and_compaction(self):
+        """Transport stress test, not a claim of simulated physical validation."""
+        provider = AiProvider(AiConfig(enabled=True, api_key="test", model="claude-test", base_url="https://test.invalid/v1",
+            wire_api="anthropic_messages", max_context_tokens=60_000))
+        requests, compactions = [], []
+        counter = 0
+        state = {"PENDING_OBJECTIVE": {"status": "active", "objective": GOAL},
+                 "CURRENT_STATE_ESSENTIAL": {"matrix_size": [128, 128], "execution_frame": 0},
+                 "COMPLETED_STEPS": {"steps": []}, "ACTIVE_EVENT_WAITS": {"count": 1, "waits": ["wake"]}}
+
+        async def post(payload, **kwargs):
+            nonlocal counter
+            requests.append(deepcopy(payload))
+            counter += 1
+            if counter % 15 == 0:
+                return {"content": [{"type": "text", "text": "Waiting for the armed event.\nNEXT_GUIDES: []"}]}
+            return {"content": [{"type": "thinking", "thinking": "reasoning " * 500,
+                        "signature": f"immutable-{counter}"},
+                    {"type": "tool_use", "name": "test_operation", "id": f"call-{counter}",
+                     "input": {"sequence": counter}}],
+                    "usage": {"input_tokens": 100, "cache_creation_input_tokens": 5000,
+                              "cache_read_input_tokens": 0, "output_tokens": 40}}
+
+        async def tool(name, args):
+            state["CURRENT_STATE_ESSENTIAL"]["execution_frame"] = counter
+            state["COMPLETED_STEPS"]["steps"].append({"tool": name, "frame": counter})
+            return {"ok": True, "frame_count": counter + 380, "details": "result " * 300}
+
+        async def compact(details): compactions.append(details)
+        provider._post_anthropic_message = post
+        for wake in range(8):
+            await provider.ask_with_tools(GOAL if wake == 0 else f"Continuation event {wake}; keep the same goal",
+                [], [{"name": "test_operation", "description": "schema " * 3000}], tool,
+                response_session_key="same-run", current_state_provider=lambda: state,
+                pinned_context=lambda: "Pinned safety and completion contract\n# Turn-Scoped Detailed Guide Expansions\n"
+                    + (f"guide revision {counter % 4} " * 500) + "\n# Next-turn guide declaration\nInclude metadata AND actions.",
+                on_context_compacted=compact)
+        self.assertEqual(len(requests), 120)
+        self.assertGreaterEqual(len(compactions), 3)
+        for payload in requests:
+            encoded = json.dumps(payload, ensure_ascii=True)
+            self.assertLessEqual(len(encoded), 120_000)
+            self.assertEqual(encoded.count("CURRENT_STATE (authoritative, replaceable):"), 1)
+            self.assertEqual(encoded.count("CURRENT_OPERATING_GUIDES (current selection):"), 1)
+            self.assertEqual(payload["tools"], requests[0]["tools"])
+            self.assertEqual(payload["system"], requests[0]["system"])
+            self.assertIn(GOAL, encoded)
+            transcript = deepcopy(payload["messages"])
+            transcript[-1]["content"].pop()
+            self.assertTrue(complete_transcript(transcript))
+            for message in transcript:
+                for block in message["content"]:
+                    if block.get("type") == "thinking":
+                        self.assertEqual(block["thinking"], "reasoning " * 500)
+                        self.assertTrue(block["signature"].startswith("immutable-"))
+        self.assertTrue(all(row["reason"] == "context_budget" for row in compactions))
+
+    async def test_metadata_only_repair_is_bounded_preserves_goal_and_never_replays_tools(self):
+        for transport in ("responses", "chat_completions", "anthropic_messages"):
+            with self.subTest(transport=transport):
+                provider = AiProvider(AiConfig(enabled=True, api_key="test", wire_api=transport))
+                calls, prompts, retries = [], [], []
+                state = {"PENDING_OBJECTIVE": {"status": "active", "objective": GOAL},
+                         "ACTIVE_EVENT_WAITS": {"count": 0}}
+                async def one(prompt, events, tools, call_tool, **kwargs):
+                    prompts.append(prompt)
+                    await kwargs["on_model_response"]({"round": 0})
+                    if len(prompts) == 1:
+                        await call_tool("start_plan", {})
+                        return {"text": "NEXT_GUIDES: []", "tool_calls": [{"name": "start_plan"}]}
+                    self.assertIn("start_plan", str(events))
+                    self.assertIn(GOAL, prompt)
+                    await call_tool("dashboard_wait_for_event", {})
+                    state["ACTIVE_EVENT_WAITS"]["count"] = 1
+                    return {"text": "NEXT_GUIDES: []"}
+                async def tool(name, args):
+                    calls.append(name)
+                    return {"ok": True}
+                async def retry(event): retries.append(event)
+                provider._ask_with_tools_once = one
+                result = await provider.ask_with_tools(GOAL, [], [], tool,
+                    current_state_provider=lambda: state, on_retry=retry)
+                self.assertEqual(calls, ["start_plan", "dashboard_wait_for_event"])
+                self.assertEqual(result["semantic_retries"], 1)
+                self.assertEqual(len(retries), 1)
+
+    async def test_persistent_empty_output_errors_instead_of_false_done(self):
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        attempts = []
+        async def one(*args, **kwargs):
+            attempts.append(1)
+            return {"text": ""}
+        provider._ask_with_tools_once = one
+        async def tool(*args): self.fail("No hardware calls allowed")
+        with self.assertRaisesRegex(RuntimeError, "goal remains active"):
+            await provider.ask_with_tools(GOAL, [], [], tool,
+                current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"}})
+        self.assertEqual(len(attempts), 3)
+
+    async def test_substantive_blocker_or_question_is_not_forced_into_tool_use(self):
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        async def one(*args, **kwargs): return {"text": "Hardware unavailable. Please reconnect the camera."}
+        provider._ask_with_tools_once = one
+        result = await provider.ask_with_tools(GOAL, [], [], None,
+            current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"}})
+        self.assertEqual(result["semantic_retries"], 0)
+
+    async def test_wait_firing_during_inference_does_not_schedule_duplicate_continuation(self):
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        async def one(prompt, events, tools, tool, **kwargs):
+            await tool("dashboard_wait_for_event", {})
+            return {"text": "NEXT_GUIDES: []"}
+        async def tool(*args): return {"ok": True, "armed": True}
+        provider._ask_with_tools_once = one
+        result = await provider.ask_with_tools(GOAL, [], [], tool,
+            current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"},
+                                           "ACTIVE_EVENT_WAITS": {"count": 0}})
+        self.assertEqual(result["semantic_retries"], 0)
+
+    async def test_long_chat_and_responses_runs_obey_full_payload_budget(self):
+        for transport in ("responses", "chat_completions"):
+            with self.subTest(transport=transport):
+                provider = AiProvider(AiConfig(enabled=True, api_key="test", model="test",
+                    base_url="https://test.invalid/v1", wire_api=transport, max_context_tokens=30_000))
+                captures, compactions = [], []
+                counter = 0
+                async def post(payload, **kwargs):
+                    nonlocal counter
+                    captures.append(deepcopy(payload))
+                    counter += 1
+                    if transport == "responses":
+                        output = ([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Blocked: need user input."}]}]
+                                  if counter > 120 else [{"type": "function_call", "id": f"fc-{counter}",
+                                    "call_id": f"call-{counter}", "name": "test_operation", "arguments": "{}"}])
+                        return {"id": f"response-{counter}", "output": output, "usage": {}}
+                    message = ({"role": "assistant", "content": "Blocked: need user input."} if counter > 120 else
+                        {"role": "assistant", "content": "Step " + "narrative " * 300, "tool_calls": [{"id": f"call-{counter}",
+                         "type": "function", "function": {"name": "test_operation", "arguments": "{}"}}]})
+                    return {"choices": [{"message": message}], "usage": {}}
+                async def tool(*args): return {"ok": True, "details": "status " * 700, "frame_count": counter}
+                async def compact(details): compactions.append(details)
+                provider._post_response = provider._post_chat_completion = post
+                result = await provider.ask_with_tools(GOAL, [], [{"name": "test_operation", "description": "schema " * 1500}], tool,
+                    current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active", "objective": GOAL},
+                        "CURRENT_STATE_ESSENTIAL": {"frame": counter}, "COMPLETED_STEPS": {"steps": []},
+                        "ACTIVE_EVENT_WAITS": {"count": 0}}, on_context_compacted=compact)
+                self.assertEqual(len(captures), 121)
+                self.assertEqual(len(result["tool_calls"]), 120)
+                self.assertGreaterEqual(len(compactions), 3)
+                self.assertIn('"frame": 120', json.dumps(captures[-1]).replace('\\"', '"'))
+                for payload in captures:
+                    self.assertLessEqual(len(json.dumps(payload)), 60_000)
+                    self.assertIn(GOAL, json.dumps(payload))
+                    self.assertIn("CURRENT_STATE_ESSENTIAL", json.dumps(payload))
+
+    def test_parallel_tool_batches_are_atomic_in_every_transport(self):
+        for transport in ("responses", "chat_completions", "anthropic_messages"):
+            with self.subTest(transport=transport):
+                history = [current_state_message({"PENDING_OBJECTIVE": GOAL}), request_context_message(GOAL)]
+                for index in range(30):
+                    ids = [f"{index}-{i}" for i in range(4)]
+                    if transport == "responses":
+                        history.append({"type": "reasoning", "encrypted_content": "opaque" * 100})
+                        history.extend({"type": "function_call", "call_id": cid, "name": "test", "arguments": "{}"} for cid in ids)
+                        history.extend({"type": "function_call_output", "call_id": cid, "output": "x" * 500} for cid in ids)
+                    elif transport == "chat_completions":
+                        history.append({"role": "assistant", "tool_calls": [{"id": cid} for cid in ids]})
+                        history.extend({"role": "tool", "tool_call_id": cid, "content": "x" * 500} for cid in ids)
+                    else:
+                        history.append({"role": "assistant", "content": [{"type": "tool_use", "id": cid} for cid in ids]})
+                        history.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": cid, "content": "x" * 500} for cid in ids]})
+                compact_chat_transcript(history, max_chars=10_000)
+                self.assertLessEqual(len(json.dumps(history)), 10_000)
+                groups = exchange_groups(history[3:])
+                self.assertTrue(groups)
+                for group in groups:
+                    encoded = json.dumps(group)
+                    for cid in [f"{i}-{j}" for i in range(30) for j in range(4)]:
+                        self.assertIn(encoded.count('"' + cid + '"'), (0, 2))
+                self.assertIn("29-3", json.dumps(history))

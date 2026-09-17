@@ -753,6 +753,7 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
                 "selected_paths": [
                     "agent-guide/10-imaging-light-vision.md",
                     "agent-guide/11-temperature.md",
+                    "agent-guide/06-planning-execution-rhythm.md",
                 ],
                 "reason": "Required guide context for start_melting_curve_capture.",
                 "revision": 4,
@@ -785,7 +786,8 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0][0], "select_guide_context")
         self.assertEqual(
             calls[0][1]["paths"],
-            ["agent-guide/10-imaging-light-vision.md", "agent-guide/11-temperature.md"],
+            ["agent-guide/10-imaging-light-vision.md", "agent-guide/11-temperature.md",
+             "agent-guide/06-planning-execution-rhythm.md"],
         )
         self.assertEqual(state["paths"], calls[0][1]["paths"])
         self.assertEqual(recorded[0][0], "guide_context_changed")
@@ -1126,6 +1128,9 @@ class AgentGuideDeclarationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(applied)
         self.assertIn("THE PREVIOUS NEXT_GUIDES LINE WAS INVALID", declaration_state["alert"])
         self.assertIn("agent-guide/a.md", declaration_state["alert"])
+        self.assertIn("alongside your normal task response and tool calls", declaration_state["alert"])
+        self.assertIn("Do not reply with only metadata", declaration_state["alert"])
+        self.assertNotIn("EMIT EXACTLY ONE CORRECTED STANDALONE LINE", declaration_state["alert"])
 
 class EventWakeupToolTests(unittest.TestCase):
     def test_dashboard_tools_are_explicit_and_not_mcp_tools(self) -> None:

@@ -134,6 +134,7 @@ def build_authoritative_current_state(
     latest_event_at: str | None = None
     state_sections: dict[str, dict[str, Any]] = {}
     initialization: dict[str, Any] | None = None
+    observed_operations: dict[str, dict[str, Any]] = {}
 
     def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
         if value is None:
@@ -174,6 +175,18 @@ def build_authoritative_current_state(
         if timestamp:
             latest_event_at = timestamp
         event_type = str(event.get("type") or "")
+
+        if event.get("operation_id") and isinstance(event.get("state"), dict):
+            observed_operations[str(event["operation_id"])] = {
+                "operation_id": event["operation_id"], "source": event.get("source"),
+                "observed_at": timestamp, "event": event_type,
+                "state": bounded_projection(event["state"], 1800),
+                "ok": event.get("ok"), "reason": event.get("reason"),
+            }
+            source = str(event.get("source") or "")
+            section = {"execution": "executor", "execution_wait": "execution_wait", "temperature_routine": "temperature_routine"}.get(source)
+            if section:
+                set_section(section, event["state"], event, "dashboard_state_observer")
 
         if event_type == "timeline_default_off":
             set_fact("timeline_paused", True, event, "dashboard_run_start")
@@ -346,6 +359,7 @@ def build_authoritative_current_state(
         },
         "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
         "ACTIVE_EVENT_WAITS": active_event_waits,
+        "OBSERVED_OPERATIONS": list(observed_operations.values())[-12:],
         "LATEST_TOOL_RESULT": latest_tool,
         "state_rules": [
             "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
@@ -374,6 +388,7 @@ def build_active_event_waits(
                 "subscription_id": subscription_id,
                 "event_types": [str(item) for item in event.get("event_types") or [] if str(item).strip()],
                 "filter": bounded_projection(dict(event.get("filter") or {}), 800),
+                "conditions": bounded_projection(event.get("conditions") or [], 800),
                 "instruction": short_text(str(event.get("instruction") or ""), 800),
                 "once": bool(event.get("once", True)),
                 "max_triggers": max(1, int(event.get("max_triggers") or 1)),
@@ -389,7 +404,8 @@ def build_active_event_waits(
                 continue
             trigger_count = int(event.get("trigger_count") or subscription.get("trigger_count") or 0)
             subscription["trigger_count"] = trigger_count
-            if subscription.get("once", True) or trigger_count >= int(subscription.get("max_triggers") or 1):
+            terminal_failure = (event.get("event") or {}).get("type") in {"dashboard_event_wait_timeout", "operation_monitor_failed"}
+            if subscription.get("once", True) or trigger_count >= int(subscription.get("max_triggers") or 1) or terminal_failure:
                 active.pop(subscription_id, None)
             continue
         if event_type in {"dashboard_event_wakeup_cancelled", "dashboard_event_wakeup_expired"}:
@@ -782,12 +798,8 @@ def build_completed_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build a bounded progress ledger from confirmed tool results in this run."""
 
     calls = tool_call_arguments_by_event_id(events)
-    current_orientation: dict[str, str] | None = None
     steps: list[dict[str, Any]] = []
     for event in events:
-        if event.get("type") == "agent_thinking":
-            current_orientation = reasoning_orientation(str(event.get("text") or ""))
-            continue
         if event.get("type") != "mcp_tool_result" or not confirmed_progress_event(event):
             continue
         tool = str(event.get("tool") or "")
@@ -808,11 +820,9 @@ def build_completed_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "observed_at": event_timestamp(event),
             "tool": tool,
             "ok": True,
-            "arguments": bounded_projection(arguments, 500),
-            "outcome": project_tool_result(tool, event.get("result")),
+            "arguments": bounded_projection(arguments, 160),
+            "outcome": bounded_projection(project_tool_result(tool, event.get("result")), 200),
         }
-        if current_orientation and event.get("via") == "agent":
-            step["reasoner_orientation"] = current_orientation
         steps.append(step)
 
     if len(steps) <= MAX_COMPLETED_STEPS:
@@ -997,6 +1007,10 @@ def build_model_context(
 
 
 def compact_repeated_noisy_live_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Keep only the latest observation of each operation in model context.
+    # Full transitions remain in the append-only log, and terminal events stay.
+    latest_observations = {str(e.get("operation_id")): i for i, e in enumerate(events) if e.get("type") == "state_changed"}
+    events = [e for i, e in enumerate(events) if e.get("type") != "state_changed" or latest_observations.get(str(e.get("operation_id"))) == i]
     compacted: list[dict[str, Any]] = []
     counts: dict[tuple[str, str], int] = {}
     first_event: dict[tuple[str, str], dict[str, Any]] = {}

@@ -276,7 +276,27 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertNotIn("runtime_status", [step["tool"] for step in steps])
         self.assertNotIn("action_29", [step["tool"] for step in steps])
         self.assertEqual(steps[-1]["tool"], "action_28")
-        self.assertEqual(steps[-1]["reasoner_orientation"]["title"], "Step 28")
+        self.assertTrue(all("reasoner_orientation" not in step for step in steps))
+        self.assertEqual(steps[-1]["outcome"], {"ok": True})
+
+    def test_completed_steps_do_not_copy_large_machine_snapshots_or_reasoning(self) -> None:
+        events = [{"type": "agent_thinking", "text": "Old reasoning " * 10_000}]
+        for index in range(30):
+            events.append({"type": "mcp_tool_result", "tool": "plan_move", "ok": True,
+                           "via": "agent", "t": float(index + 1),
+                           "arguments": {"targets": [[i, i] for i in range(500)]},
+                           "result": {"ok": True, "executor": {"is_executing": False,
+                               "last_frame": {"large_data": list(range(5_000))}},
+                               "plan": {"planning_success": True, "frame_count": 20_000,
+                                        "trajectories": {str(i): {"length": 100} for i in range(100)}}}})
+        current = build_authoritative_current_state(events)
+        ledger = current["COMPLETED_STEPS"]
+        self.assertEqual(ledger["retained"], 24)
+        self.assertNotIn("Old reasoning", json.dumps(ledger))
+        self.assertLess(len(json.dumps(ledger)), 15_000)
+        for step in ledger["steps"]:
+            self.assertLess(len(json.dumps(step)), 650)
+        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["machine"]["plan"]["value"]["frame_count"], 20_000)
 
     def test_latest_tool_error_keeps_retry_instructions_without_duplicate_envelope(self) -> None:
         events = [

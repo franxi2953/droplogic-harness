@@ -1,12 +1,17 @@
 # Model Context Contract
 
-The dashboard owns provider-agnostic context assembly. The same ordering and
-compaction rules apply to Responses, Chat Completions, Anthropic Messages, and
-the DGX gateway.
+The dashboard owns context assembly and the same state-authority rules for all
+providers. Claude Messages uses a cached conversation prefix plus a replaceable
+state suffix; Responses and Chat Completions retain their existing layout. See
+[Claude caching](anthropic-prompt-caching.md) for ordering, compaction and billing.
 
 ## Priority order
 
-Each reasoning round receives these sections in priority order:
+Each reasoning round must interpret these sections in priority order. This is
+semantic priority, not necessarily their physical position in the request.
+For Claude, only the final `CURRENT_STATE` block is authoritative; selected guides
+appear once in the same replaceable suffix, outside the cached conversation
+prefix. Changing the selected guides does not invalidate that prefix.
 
 1. `CURRENT_STATE_ESSENTIAL`
    - Fresh MCP/runtime health and loaded-system facts.
@@ -17,8 +22,9 @@ Each reasoning round receives these sections in priority order:
    - A bounded chronological ledger of successful, meaningful tool calls in the
      current dashboard run.
    - Each entry contains its timestamp, tool name, compact arguments, compact
-     outcome, and optional reasoner title/summary.
-   - Tool results are evidence. Reasoner text is orientation only.
+     outcome. Arguments and outcomes have small bounded projections, not nested
+     runtime snapshots or copies of the model's reasoning.
+   - Tool results are evidence; a successful planning call is not proof of execution.
 3. `PENDING_OBJECTIVE`
    - The active dashboard goal, or the current user request when no goal exists.
    - The goal remains the completion criterion until the dashboard records it as
@@ -33,9 +39,10 @@ Each reasoning round receives these sections in priority order:
 ## DGX round summaries
 
 The DGX gateway may return a descriptive title and one-sentence round summary.
-The dashboard associates that text with the confirmed tool result for the same
-round and stores it in `COMPLETED_STEPS.reasoner_orientation`. This preserves the
-useful "what I was doing" cue without trusting narrative text as machine state.
+That text remains in the original reasoning events and transcript, not copied into
+every `COMPLETED_STEPS` entry. The current-state ledger contains only timestamped,
+confirmed calls with bounded arguments/outcomes. This avoids carrying pre-action
+reasoning and obsolete machine descriptions into the authoritative state block.
 
 There is no separate unbounded gateway memory in the dashboard. The full event
 log remains in `events.jsonl`, while the ledger is rebuilt from that run's
@@ -55,6 +62,26 @@ The active objective, essential current state, compact confirmed-step ledger,
 latest causal tool result, system instructions, and tool schema have priority.
 The append-only run log and context-capture artifacts are not modified by model
 context compaction.
+
+Compaction removes complete causal exchanges (including parallel tool batches),
+not individual messages that could leave orphaned tool results. Signed thinking
+and opaque reasoning are not shortened. The latest complete exchange is protected;
+if the protected core cannot fit, the request fails before network submission.
+Compaction targets about 70% of the full request ceiling to leave growth room.
+Results are compacted before first submission; old results are not rewritten on
+every round. Cache misses are logged, but do not trigger extra compaction.
+
+## Guide-only response recovery
+
+Guide correction accompanies normal work; it never asks for a metadata-only
+answer. A required per-tool guide is added without erasing the agent's remaining
+ranked selection; the existing priority budget can still omit lower-priority
+entries and records which ones. For all transports, an empty or guide-only final
+response with an active goal and no event continuation receives up to two
+continuation requests. These never replay executed tools, do not force a specific
+action, and never infer goal completion. Genuine user questions/blocker messages
+and armed waits are not retried. Exhaustion is a visible error with the goal left
+active. Model requests, captures, usage and retry attempts remain recorded.
 
 ## Example
 
@@ -81,7 +108,9 @@ context compaction.
       {
         "tool": "load_system",
         "ok": true,
-        "reasoner_orientation": {"title": "Initialize BoxMini"}
+        "observed_at": "...",
+        "arguments": {"system": "boxmini", "reset_matrix": true},
+        "outcome": {"ok": true}
       }
     ]
   },

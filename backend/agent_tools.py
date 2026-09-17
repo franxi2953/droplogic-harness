@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from .state_events import STATE_SOURCES
 
 
 DASHBOARD_INTERNAL_TOOLS = {"dashboard_scene", "select_guide_context"}
@@ -14,6 +15,16 @@ DASHBOARD_LIST_EVENTS_TOOL = "dashboard_list_events"
 # event must not be advertised merely because a similarly named field exists
 # inside an MCP result.
 DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
+    "state_changed": {
+        "category": "state", "description": "A registered read-only observer saw a changed state, or took its initial sample. Use watch and conditions for field/threshold triggers.",
+        "producer": "dashboard state observer", "filter_fields": ["source", "operation_id", "initial"],
+        "terminal": False, "subscribable": True,
+    },
+    "operation_monitor_failed": {
+        "category": "state", "description": "An observer lost its operation, or could not read status after three attempts. Wake and inspect; this is not protocol success.",
+        "producer": "dashboard state observer", "filter_fields": ["source", "operation_id", "reason"],
+        "terminal": True, "subscribable": True,
+    },
     "melting_curve_capture_photo": {
         "category": "background_capture",
         "description": "A new image from a monitored melting-curve capture was saved.",
@@ -139,6 +150,14 @@ DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
+for _source, _spec in STATE_SOURCES.items():
+    if _spec.get("terminal_event"):
+        DASHBOARD_EVENT_CATALOG[_spec["terminal_event"]] = {
+            "category": "operation", "description": f"The {_source} operation ended or paused. Inspect ok, completed, reason and state; terminal does not imply success.",
+            "producer": "dashboard state observer", "filter_fields": ["operation_id", _spec["identity"], "ok", "completed", "reason"],
+            "terminal": True, "subscribable": True,
+        }
+
 
 def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
     """Tools that let an agent explicitly arm/cancel a future continuation.
@@ -196,6 +215,24 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                         "type": "object",
                         "additionalProperties": {"type": ["string", "number", "boolean", "null"]},
                         "description": "Optional exact top-level event-field matches, such as routine_id or tool.",
+                    },
+                    "watch": {
+                        "type": "object",
+                        "properties": {
+                            "source": {"type": "string", "enum": list(STATE_SOURCES)},
+                            "path": {"type": "string", "description": "For source=state only: dotted MCP state path, e.g. temperature.current."},
+                        },
+                        "required": ["source"], "additionalProperties": False,
+                        "description": "Start/join a read-only state observer. Use event_types=[state_changed] and optional conditions. Dashboard polls hardware without model inference, binds the operation_id automatically and also wakes on observer failure or timeout.",
+                    },
+                    "conditions": {
+                        "type": "array", "maxItems": 10,
+                        "items": {"type": "object", "properties": {
+                            "path": {"type": "string", "description": "Dotted event field, e.g. state.current_frame or state.value.current."},
+                            "op": {"type": "string", "enum": ["eq", "ne", "gt", "gte", "lt", "lte", "changed"]},
+                            "value": {"type": ["string", "number", "boolean", "null"]},
+                        }, "required": ["path", "op"], "additionalProperties": False},
+                        "description": "All comparisons must match. changed uses state.<field> and the previous observed sample. Prefer terminal events for long operations; crossing a temperature threshold alone is not thermal settling.",
                     },
                     "instruction": {
                         "type": "string",

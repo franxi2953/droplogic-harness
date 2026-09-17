@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from .transcript import exchange_groups
 
+from .anthropic_cache import (AnthropicTranscript, CACHE_POLICY, cache_usage_metrics, cache_prefix_metrics, cached_messages_payload,
+                              compact_cached_transcript, remove_historical_state_copies, split_pinned_context, split_turn_guides)
 from .config import AiConfig, active_ai_profile_public, ai_profiles_public, select_ai_profile
 from .context_builder import (
     build_authoritative_current_state,
@@ -62,8 +65,8 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
     "read it in order as CURRENT_STATE_ESSENTIAL, COMPLETED_STEPS, PENDING_OBJECTIVE, ACTIVE_EVENT_WAITS, "
     "then LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. COMPLETED_STEPS is a "
-    "bounded ledger of confirmed successful calls in this run; its reasoner titles/summaries are "
-    "orientation metadata, while the tool outcomes are the evidence. Continue from that ledger rather "
+    "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
+    "historical evidence, not proof that planned work executed. Continue from that ledger rather "
     "than restarting confirmed work. PENDING_OBJECTIVE remains the completion criterion. "
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
     "CURRENT_STATE is replaced after tool results. HISTORICAL_TIMELINE contains timestamped past events only "
@@ -78,13 +81,17 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "action and the single immediate unmet requirement, then call exactly the next tool needed. "
     "Reason as far ahead as necessary to choose that action safely, but do not repeatedly enumerate "
     "or re-plan the entire protocol. Treat required_next_tool and recommended_status_call in an MCP "
-    "result as authoritative unless they conflict with safety or the named tool is unavailable. "
+    "result as authoritative unless they conflict with safety, the named tool is unavailable, "
+    "or dashboard_operation supplies the supported event continuation to use in Dashboard. "
     "Do not query status after every action; when fresh live state is needed, prefer "
     "execution_status_summary() over separate runtime/executor/matrix/droplet/plan status calls. "
-    "If execute_segment_to_breakpoint starts a background wait, call "
-    "execution_wait_status(wait_seconds=recommended_wait_seconds) as a timer and avoid "
-    "repeated immediate status calls. If background planning is running, call "
-    "planning_job_status once and wait for its returned result instead of polling in a tight loop. "
+    "For background execution, planning, temperature or captures, prefer the returned "
+    "dashboard_operation event_types and filter: arm dashboard_wait_for_event and end the turn. "
+    "The dashboard observes progress and wakes this same run with its goal and guides. "
+    "Use dashboard_list_events for state sources and conditional triggers. Wakeups may report "
+    "failure or timeout; verify the outcome before continuing or completing the goal. "
+    "Only when no dashboard observer is available, use execution_wait_status with its "
+    "recommended wait interval or the appropriate MCP status tool. "
     "A successful load_system or restart_system is initialization already completed: never initialize "
     "or clear state again in the same request unless a later tool result explicitly proves the runtime "
     "failed. Match every emitted tool call to the immediate next action stated in your reasoning. "
@@ -95,9 +102,13 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "captures cautiously because image attachments may add provider vision tokens or cost. When the request says "
     "to show the whole cartridge during the protocol, preserve whole_chip_camera for every segment; "
     "do not switch back to follow_droplets unless the user requests a microscope inspection. "
-    "At the end of every reasoning summary, emit exactly one standalone `NEXT_GUIDES: [...]` line. "
+    "In every response, include one standalone `NEXT_GUIDES: [...]` line in returned assistant text "
+    "alongside any tool calls, or in the provider's structured next_guides metadata. Do not put it "
+    "only in private thinking: a reasoning summary can omit it. "
     "It must be a JSON array of exact guide paths, ranked from highest to lowest priority, for the NEXT "
-    "reasoning turn. The available paths are in pinned context. This is metadata, not a tool call. "
+    "reasoning turn. The available paths are in pinned context. This is metadata, not a tool call "
+    "or a substitute for task work. Correct missing metadata alongside normal actions, never by "
+    "returning only a NEXT_GUIDES line while work remains and no event wait is armed. "
     "Use `NEXT_GUIDES: []` only when no detailed guide will be relevant next."
 )
 
@@ -159,9 +170,8 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
     else:
         prefix = messages[:2]
         tail = messages[2:]
-    kept = tail[-CHAT_TRANSCRIPT_RECENT_MESSAGES:]
-    if kept and kept[0].get("role") == "tool" and len(tail) > len(kept):
-        kept.insert(0, tail[-CHAT_TRANSCRIPT_RECENT_MESSAGES - 1])
+    groups = exchange_groups(tail)
+    kept_groups = groups[-5:]
     marker = {
         "role": "user",
         "content": (
@@ -169,23 +179,12 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
             "Use the authoritative event log and recent tool result; do not repeat confirmed actions."
         ),
     }
-    compacted = [*prefix, marker, *kept]
-    # Keep the most recent state if the initial snapshot itself is unusually large.
-    while encoded_json_length(compacted) > max_chars and len(compacted) > len(prefix) + 1:
-        compacted.pop(len(prefix) + 1)
-    if encoded_json_length(compacted) > max_chars:
-        for item in compacted:
-            if tagged_current is not None and (
-                item.get("role") == "system"
-                or is_dashboard_current_state_message(item)
-                or is_dashboard_request_message(item)
-            ):
-                continue
-            content = item.get("content")
-            if isinstance(content, str) and len(content) > 2_000:
-                item["content"] = content[-2_000:]
-        while encoded_json_length(compacted) > max_chars and len(compacted) > len(prefix):
-            compacted.pop(len(prefix))
+    compacted = [*prefix, marker, *(item for group in kept_groups for item in group)]
+    while encoded_json_length(compacted) > max_chars and len(kept_groups) > 1:
+        kept_groups.pop(0)
+        compacted = [*prefix, marker, *(item for group in kept_groups for item in group)]
+    # Leave an oversized protected tail intact. The authoritative budget gate
+    # will reject it, rather than silently cutting a tool pair or current state.
     removed = sum(
         1 for original in original_messages
         if not any(original is retained for retained in compacted)
@@ -265,7 +264,10 @@ def enforce_model_payload_budget(
         target_chars=max(4_000, item_limit // 2),
     )
     compacted_tool_history = compact_consumed_tool_history(items)
-    removed_messages = compact_chat_transcript(items, max_chars=item_limit)
+    # Leave growth room after a boundary instead of trimming to just below
+    # the ceiling and compacting again on the very next round.
+    target_item_limit = max(4_000, int(request_limit * 0.70) - fixed_chars)
+    removed_messages = compact_chat_transcript(items, max_chars=target_item_limit)
     after = encoded_json_length(payload)
     if after > request_limit:
         raise RuntimeError(
@@ -285,6 +287,7 @@ def enforce_model_payload_budget(
         "estimated_chars_after": after,
         "request_char_limit": request_limit,
         "message_char_limit": item_limit,
+        "target_request_chars": int(request_limit * 0.70),
         "compacted_user_context_sections": compacted_context_sections,
         "compacted_prior_tool_history": compacted_tool_history,
         "removed_messages": removed_messages,
@@ -425,6 +428,7 @@ class AiProvider:
     def __init__(self, config: AiConfig):
         self.config = config
         self._response_context_sessions: dict[str, ResponseContextSession] = {}
+        self._anthropic_transcripts: dict[str, AnthropicTranscript] = {}
         self._context_chars_per_token: dict[str, float] = {}
 
     def context_estimator_key(self) -> str:
@@ -521,6 +525,9 @@ class AiProvider:
             "context_compaction_strategy": context_compaction_strategy(self.config),
             "native_response_compaction_enabled": bool(self.config.native_response_compaction_enabled),
             "native_response_compaction_threshold": self.config.native_response_compaction_threshold,
+            "anthropic_prompt_cache_enabled": self.config.anthropic_prompt_cache_enabled,
+            "anthropic_cache_ttl": self.config.anthropic_cache_ttl,
+            "anthropic_cache_mode": self.config.anthropic_cache_mode,
             "has_api_key": bool(self.config.api_key),
             "active_profile": self.config.active_profile,
             "profile": active_ai_profile_public(self.config),
@@ -664,6 +671,8 @@ class AiProvider:
         max_chars: int = 6_000,
         on_retry: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_context_capture: ContextCaptureCallback | None = None,
     ) -> str:
         if not self.configured:
             raise RuntimeError("AI provider is not configured.")
@@ -679,6 +688,25 @@ class AiProvider:
             "Return plain text with short sections. Keep it concise."
         )
         context = json.dumps(events, ensure_ascii=True, default=str)
+
+        async def capture_summary(request: dict[str, Any], transport: str) -> dict[str, Any] | None:
+            if on_context_capture is None:
+                return None
+            return await on_context_capture(
+                deepcopy(request), {"round": 0, "transport": transport, "purpose": "context_summary"}
+            )
+
+        async def record_summary(data: dict[str, Any], request: dict[str, Any], metrics_fn: Any,
+                                 started: float, capture: dict[str, Any] | None) -> None:
+            if on_model_response is None:
+                return
+            metrics = metrics_fn(data, round_index=0, elapsed_seconds=time.monotonic() - started, payload=request)
+            metrics.update({"usage_purpose": "context_summary", "raw_usage": deepcopy(data.get("usage", {}))})
+            self.annotate_and_calibrate_context_metrics(metrics, request)
+            if capture:
+                metrics["context_capture"] = capture
+            await on_model_response(metrics)
+
         payload = {
             "model": self.config.model,
             "instructions": instructions,
@@ -708,6 +736,8 @@ class AiProvider:
                 ],
             }
             apply_anthropic_options(anthropic_payload, self.config)
+            capture = await capture_summary(anthropic_payload, "anthropic_messages")
+            started = time.monotonic()
             data = await self._post_anthropic_message(
                 anthropic_payload,
                 on_retry=on_retry,
@@ -718,6 +748,7 @@ class AiProvider:
                     on_context_compacted=on_context_compacted,
                 ),
             )
+            await record_summary(data, anthropic_payload, anthropic_model_response_metrics, started, capture)
             text = extract_anthropic_text(data).strip()
             if len(text) > max_chars:
                 text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
@@ -738,6 +769,8 @@ class AiProvider:
                 ],
             }
             apply_chat_options(chat_payload, self.config)
+            capture = await capture_summary(chat_payload, "chat_completions")
+            started = time.monotonic()
             data = await self._post_chat_completion(
                 chat_payload,
                 on_retry=on_retry,
@@ -748,11 +781,14 @@ class AiProvider:
                     on_context_compacted=on_context_compacted,
                 ),
             )
+            await record_summary(data, chat_payload, chat_model_response_metrics, started, capture)
             text = extract_chat_response_text(data).strip()
             if len(text) > max_chars:
                 text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
             return text
         apply_response_context_options(payload, self.config)
+        capture = await capture_summary(payload, "responses")
+        started = time.monotonic()
         data = await self._post_response(
             payload,
             on_retry=on_retry,
@@ -763,12 +799,105 @@ class AiProvider:
                 on_context_compacted=on_context_compacted,
             ),
         )
+        await record_summary(data, payload, model_response_metrics, started, capture)
         text = extract_response_text(data).strip()
         if len(text) > max_chars:
             text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
         return text
 
     async def ask_with_tools(
+        self,
+        prompt: str,
+        events: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Repair empty/metadata-only turns, not legitimate final answers or waits.
+
+        The retry asks the model to choose; it neither invents a hardware call
+        nor replays an earlier one. All transports use the same bounded policy.
+        """
+        retry_events = list(events)
+        all_calls: list[dict[str, Any]] = []
+        all_reasoning: list[str] = []
+        next_prompt = prompt
+        round_offset = 0
+        last_tool: tuple[str, Any] | None = None
+        for attempt in range(3):
+            seen_rounds = 0
+            async def tracked_tool(name: str, arguments: dict[str, Any]) -> Any:
+                nonlocal last_tool
+                result = await call_tool(name, arguments)
+                last_tool = (name, deepcopy(result))
+                retry_events.append({"type": "mcp_tool_result", "tool": name,
+                    "arguments": deepcopy(arguments), "result": deepcopy(result),
+                    "ok": not (isinstance(result, dict) and (result.get("isError") or result.get("ok") is False)),
+                    "ts": time.time()})
+                return result
+
+            async def tracked_metrics(metrics: dict[str, Any]) -> None:
+                nonlocal seen_rounds
+                seen_rounds = max(seen_rounds, int(metrics.get("round") or 0) + 1)
+                metrics["round"] = int(metrics.get("round") or 0) + round_offset
+                metrics["semantic_retry_attempt"] = attempt
+                callback = options.get("on_model_response")
+                if callback:
+                    await callback(metrics)
+
+            async def tracked_text(text: str, index: int) -> None:
+                if options.get("on_text"):
+                    await options["on_text"](text, index + round_offset)
+
+            async def tracked_reasoning(text: str, index: int) -> None:
+                if options.get("on_reasoning"):
+                    await options["on_reasoning"](text, index + round_offset)
+
+            async def tracked_capture(payload: dict[str, Any], metadata: dict[str, Any]) -> Any:
+                if options.get("on_context_capture"):
+                    return await options["on_context_capture"](payload, {
+                        **metadata, "round": int(metadata.get("round") or 0) + round_offset,
+                        "semantic_retry_attempt": attempt})
+                return None
+
+            result = await self._ask_with_tools_once(next_prompt, retry_events, tools, tracked_tool,
+                **{**options, "on_model_response": tracked_metrics, "on_text": tracked_text,
+                   "on_reasoning": tracked_reasoning, "on_context_capture": tracked_capture})
+            all_calls.extend(result.get("tool_calls") or [])
+            all_reasoning.extend(result.get("reasoning") or [])
+            current = options["current_state_provider"]() if options.get("current_state_provider") else {}
+            objective = current.get("PENDING_OBJECTIVE") or {}
+            waits = current.get("ACTIVE_EVENT_WAITS") or {}
+            visible = re.sub(r"(?im)^\s*NEXT_GUIDES\s*:.*$", "", str(result.get("text") or "")).strip()
+            empty = visible in {"", "The model returned no user-facing text."}
+            completed = any(successful_goal_completion(call.get("name"), call.get("result")) for call in all_calls)
+            # An armed wait may have fired during inference and already queued
+            # its wakeup. Do not create a second continuation in that race.
+            yielded_wait = bool(last_tool and last_tool[0] == "dashboard_wait_for_event"
+                and isinstance(last_tool[1], dict) and last_tool[1].get("ok") is True
+                and last_tool[1].get("armed") is True)
+            should_retry = (empty and objective.get("status") == "active"
+                            and not waits.get("count") and not waits.get("waits")
+                            and not completed and not yielded_wait and not result.get("stopped_reason"))
+            if not should_retry:
+                return {**result, "tool_calls": all_calls, "reasoning": all_reasoning,
+                        "semantic_retries": attempt}
+            if attempt == 2:
+                raise RuntimeError("Agent returned only guide metadata or empty output after two correction attempts; "
+                                   "the goal remains active and no event continuation is armed.")
+            if options.get("on_retry"):
+                await options["on_retry"]({"kind": "semantic_response", "attempt": attempt + 1,
+                    "retry_delay_seconds": 0, "reason": "metadata_only_without_continuation",
+                    "message": "No task response or armed event wait. Requesting continuation, not replaying tools."})
+            next_prompt = (prompt + "\n\nTURN CONTINUATION: Your last response contained only guide metadata "
+                "or no user-facing output. The goal is still active and no event wait is armed. "
+                "Read the current state and continue from confirmed work; do not restart or replay it. "
+                "Choose the next necessary tool, arm the appropriate event wait if work is running, "
+                "or explain a genuine blocker to the user. NEXT_GUIDES must accompany normal task work, "
+                "not replace it. Do not declare completion without evidence.")
+            round_offset += max(1, seen_rounds)
+
+    async def _ask_with_tools_once(
         self,
         prompt: str,
         events: list[dict[str, Any]],
@@ -799,6 +928,9 @@ class AiProvider:
                 tools,
                 call_tool,
                 pinned_context=pinned_context,
+                session_key=response_session_key,
+                session_path=response_session_path,
+                session_profile_id=response_session_profile_id,
                 current_state_provider=current_state_provider,
                 on_reasoning=on_reasoning,
                 on_text=on_text,
@@ -874,13 +1006,6 @@ class AiProvider:
             response_session.items = []
             response_context_meta["reused"] = False
             response_context_meta["reset_reason"] = "response_context_budget_exceeded_before_request"
-        elif input_list:
-            response_context_meta["preflight_compacted_tool_history"] = compact_consumed_tool_history(input_list)
-            response_context_meta["preflight_compacted_tool_outputs"] = await compact_consumed_tool_outputs(
-                input_list,
-                max_chars=max_tool_output_chars,
-                on_context_compacted=on_context_compacted,
-            )
         input_list.extend(context_input)
         payload = {
             "model": self.config.model,
@@ -987,12 +1112,9 @@ class AiProvider:
             if image_messages:
                 image_message_indices = list(range(len(input_list), len(input_list) + len(image_messages)))
                 input_list.extend(image_messages)
-            compacted_tool_history = compact_consumed_tool_history(input_list)
-            compacted_tools = await compact_consumed_tool_outputs(
-                input_list,
-                max_chars=max_tool_output_chars,
-                on_context_compacted=on_context_compacted,
-            )
+            # Results are already compacted before their first submission.
+            # Rewrite historical evidence only at the full-request budget gate.
+            compacted_tool_history = compacted_tools = 0
             effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
             input_list = [item for item in input_list if not is_dashboard_current_state_message(item)]
             input_list.insert(0, current_state_message(current))
@@ -1218,13 +1340,7 @@ class AiProvider:
                 # The completion tool is terminal. Do not ask the model for
                 # another turn after the dashboard has cleared the goal.
                 break
-            compacted_tool_history = compact_consumed_tool_history(messages)
-            compacted_tools = await compact_consumed_tool_outputs(
-                messages,
-                max_chars=max_tool_output_chars,
-                on_context_compacted=on_context_compacted,
-            )
-            compact_chat_transcript(messages)
+            compacted_tool_history = compacted_tools = 0
             messages[0] = {
                 "role": "system",
                 "content": instructions_with_pinned_context(instructions, pinned_context),
@@ -1320,7 +1436,19 @@ class AiProvider:
         max_tool_output_chars: int = 6_000,
         on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_context_capture: ContextCaptureCallback | None = None,
+        session_key: str | None = None,
+        session_path: str | Path | None = None,
+        session_profile_id: str | None = None,
     ) -> dict[str, Any]:
+        if self.config.anthropic_prompt_cache_enabled:
+            return await self.ask_with_cached_anthropic_tools(
+                prompt, events, tools, call_tool, pinned_context=pinned_context,
+                current_state_provider=current_state_provider, on_reasoning=on_reasoning,
+                on_text=on_text, on_model_response=on_model_response, on_retry=on_retry,
+                max_tool_rounds=max_tool_rounds, max_tool_output_chars=max_tool_output_chars,
+                on_context_compacted=on_context_compacted, on_context_capture=on_context_capture,
+                session_key=session_key, session_path=session_path, session_profile_id=session_profile_id,
+            )
         current, history, _request = dashboard_context_sections(events, prompt)
         if current_state_provider is not None:
             current = current_state_provider()
@@ -1417,12 +1545,7 @@ class AiProvider:
                     }
                 )
             messages.append({"role": "user", "content": tool_results})
-            compacted_tool_history = compact_consumed_tool_history(messages)
-            compacted_tools = await compact_consumed_tool_outputs(
-                messages,
-                max_chars=max_tool_output_chars,
-                on_context_compacted=on_context_compacted,
-            )
+            compacted_tool_history = compacted_tools = 0
             effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
             messages.insert(0, current_state_message(current))
@@ -1485,6 +1608,268 @@ class AiProvider:
             "pending_tool_calls": pending_calls,
             "stopped_reason": stopped_reason,
             "raw": data,
+        }
+
+    async def ask_with_cached_anthropic_tools(
+        self,
+        prompt: str,
+        events: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
+        pinned_context: str | Callable[[], str] | None = None,
+        current_state_provider: Callable[[], dict[str, Any]] | None = None,
+        on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
+        on_text: Callable[[str, int], Awaitable[None]] | None = None,
+        on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_retry: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        max_tool_rounds: int | None = None,
+        max_tool_output_chars: int = 6_000,
+        on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_context_capture: ContextCaptureCallback | None = None,
+        session_key: str | None = None,
+        session_path: str | Path | None = None,
+        session_profile_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cache conversation evidence with one replaceable, authoritative state."""
+        current, history, _ = dashboard_context_sections(events, prompt)
+        state_events = list(events)
+
+        def initial_messages(memory: dict[str, Any]) -> list[dict[str, Any]]:
+            return [{"role": "user", "content": [
+                {"type": "text", "text": historical_context_message(memory)["content"]},
+                {"type": "text", "text": request_context_message(prompt)["content"]},
+            ]}]
+
+        session = None
+        if session_key:
+            identity = {"session_key": session_key,
+                        "profile": session_profile_id or self.config.active_profile,
+                        "model": self.config.model, "base_url": self.config.base_url,
+                        "cache_mode": self.config.anthropic_cache_mode}
+            path = Path(session_path).with_suffix(".anthropic.json") if session_path else None
+            session = self._anthropic_transcripts.get(session_key)
+            if session is None or session.identity != identity or session.path != path:
+                session = AnthropicTranscript(identity, path)
+                if len(self._anthropic_transcripts) >= 16:
+                    self._anthropic_transcripts.pop(next(iter(self._anthropic_transcripts)))
+                self._anthropic_transcripts[session_key] = session
+        reused = bool(session and session.messages)
+        session_meta = {"enabled": session is not None, "reused": reused,
+                        "loaded_from_disk": bool(session and session.loaded_from_disk),
+                        "prior_message_count": len(session.messages) if session else 0,
+                        "reset_reason": session.reset_reason if session else None}
+        messages = deepcopy(session.messages) if reused else initial_messages(history)
+        session_meta["removed_historical_state_copies"] = remove_historical_state_copies(messages)
+        if reused:
+            continuation = {"type": "text", "text": request_context_message(prompt)["content"]}
+            if messages[-1]["role"] == "user":
+                messages[-1]["content"].append(continuation)
+            else:
+                messages.append({"role": "user", "content": [continuation]})
+
+        def save_transcript(*, complete: bool = True) -> None:
+            if session is not None:
+                session.save(messages, complete=complete)
+                session_meta["persistence_error"] = session.persistence_error
+                if not complete and session.persistence_error:
+                    raise RuntimeError("Cannot checkpoint Claude tool execution safely: " + session.persistence_error)
+
+        anthropic_tools = sorted(mcp_tools_to_anthropic_tools(tools), key=lambda tool: tool["name"])
+        previous_boundary: int | None = None
+        round_index = 0
+        compaction_count = 0
+        low_reuse_streak = 0
+        cost_guard_active = False
+        previous_prefix: str | None = None
+        previous_epoch = 0
+        all_reasoning: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        pending_calls: list[dict[str, Any]] = []
+        emitted_texts: set[str] = set()
+        emitted_reasoning: set[str] = set()
+        goal_completion_result = None
+
+        while True:
+            if current_state_provider is not None:
+                current = current_state_provider()
+            pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
+            stable_pinned, turn_guides = split_pinned_context(pinned)
+            selected_guides, guide_feedback = split_turn_guides(turn_guides)
+            system = instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned)
+            system += (
+                "\n\nClaude context layout: only the final user-message text block contains the "
+                "authoritative CURRENT_STATE and current guide-declaration feedback. Read that block "
+                "first on every round. CURRENT_OPERATING_GUIDES in that final block contains only "
+                "the currently selected detailed guides. Tool results, assistant reasoning and narrative "
+                "memory in the transcript are historical evidence, not current machine state. "
+                "The dashboard replaces current state and guide selection; it does not retain old copies."
+            )
+            volatile = current_state_message(current)["content"]
+            if guide_feedback:
+                volatile += "\n\n" + guide_feedback
+
+            def make_payload(transcript=None) -> dict[str, Any]:
+                result = cached_messages_payload(
+                    model=self.config.model, system=system, tools=anthropic_tools,
+                    transcript=messages if transcript is None else transcript, volatile_text=volatile,
+                    guide_text=selected_guides,
+                    ttl=self.config.anthropic_cache_ttl, previous_boundary=previous_boundary,
+                    automatic=self.config.anthropic_cache_mode == "automatic",
+                )
+                apply_anthropic_options(result, self.config)
+                return result
+
+            token_limit = effective_context_token_limit(self.config)
+            char_limit = (
+                int(token_limit * self.context_chars_per_token())
+                if token_limit else self.config.max_context_chars
+            )
+            payload = make_payload()
+            soft_limit = char_limit
+            # Cache misses are diagnostics, not context pressure. Compacting on
+            # misses destroys the very prefix we need the provider to reuse.
+
+            async def compact_prefix(*, force: bool = False) -> None:
+                nonlocal messages, previous_boundary, compaction_count
+                before = encoded_json_length(payload)
+                if not force and before <= soft_limit:
+                    return
+                original = messages
+                # Rebuild only at a context boundary. Retain complete assistant/
+                # tool-result exchanges, including their original signed thinking.
+                compact_history = build_historical_timeline([build_run_memory(state_events)])
+                head = initial_messages(compact_history)
+                previous_boundary = None
+                messages, candidate, retained_count = compact_cached_transcript(
+                    original, head, make_payload, char_limit=char_limit,
+                    target_chars=min(int(char_limit * 0.70), soft_limit))
+                after = encoded_json_length(candidate)
+                payload.clear()
+                payload.update(candidate)
+                compaction_count += 1
+                if on_context_compacted is not None:
+                    await on_context_compacted({
+                        "scope": "global_context_budget", "transport": "anthropic_messages",
+                        "message": "Claude transcript compacted at a boundary; static cache prefix preserved.",
+                        "cache_policy": CACHE_POLICY, "cache_epoch": compaction_count,
+                        "estimated_chars_before": before, "estimated_chars_after": after,
+                        "max_context_tokens": token_limit, "request_char_limit": char_limit,
+                        "retained_tool_exchanges": retained_count,
+                        "removed_messages": max(0, len(original) - len(messages)),
+                        "reason": "provider_retry" if force else "context_budget",
+                        "soft_request_char_limit": soft_limit,
+                    })
+
+            await compact_prefix()
+            save_transcript()
+
+            async def retry_compact(_attempt: int) -> None:
+                nonlocal capture
+                await compact_prefix(force=True)
+                capture = await capture_context_payload(on_context_capture, payload, round_index, "anthropic_messages")
+
+            capture = await capture_context_payload(on_context_capture, payload, round_index, "anthropic_messages")
+            started = time.monotonic()
+            data = await self._post_anthropic_message(
+                payload, on_retry=on_retry, on_retry_compact=retry_compact,
+            )
+            metrics = anthropic_model_response_metrics(
+                data, round_index, time.monotonic() - started, payload=payload,
+            )
+            self.annotate_and_calibrate_context_metrics(metrics, payload)
+            read_fraction = metrics.get("cache_read_fraction")
+            warm_prefix = previous_prefix == system and previous_epoch == compaction_count
+            if (warm_prefix and isinstance(read_fraction, (int, float))
+                    and (metrics.get("total_input_tokens") or 0) >= 4096):
+                if read_fraction < 0.10:
+                    low_reuse_streak += 1
+                    if low_reuse_streak >= 3:
+                        cost_guard_active = True
+                else:
+                    low_reuse_streak = 0
+                    cost_guard_active = False
+            previous_prefix, previous_epoch = system, compaction_count
+            metrics.update({"cache_policy": CACHE_POLICY, "cache_ttl": self.config.anthropic_cache_ttl,
+                            "cache_mode": self.config.anthropic_cache_mode,
+                            "cache_epoch": compaction_count, "usage_purpose": "agent_turn",
+                            "cache_low_reuse_streak": low_reuse_streak,
+                            "cache_cost_guard_active": False,
+                            "cache_low_reuse_warning": cost_guard_active})
+            metrics["anthropic_context"] = dict(session_meta)
+            metrics["cache_prefix"] = cache_prefix_metrics(payload)
+            metrics["context_layout"] = {"policy": CACHE_POLICY,
+                                         "current_state_chars": len(current_state_message(current)["content"]),
+                                         "selected_guide_chars": len(selected_guides),
+                                         "guide_feedback_chars": len(guide_feedback),
+                                         "transcript_chars": encoded_json_length(messages),
+                                         "retained_state_copies": 0}
+            if cost_guard_active:
+                metrics["cache_warning"] = (
+                    "Provider reported less than 10% cache reuse on three eligible warm rounds; "
+                    "cache savings are not confirmed. The normal full-request budget remains in force; "
+                    "cache misses alone do not trigger compaction."
+                )
+            if capture:
+                metrics["context_capture"] = capture
+            if on_model_response is not None:
+                await on_model_response(metrics)
+            await emit_anthropic_thinking(data, round_index, emitted_reasoning, on_reasoning)
+            all_reasoning.extend(extract_anthropic_thinking(data))
+            await emit_anthropic_text(data, round_index, emitted_texts, on_text)
+            calls = extract_anthropic_tool_calls(data)
+            if not calls:
+                messages.append(deepcopy(anthropic_assistant_message(data)))
+                save_transcript()
+                break
+            if max_tool_rounds is not None and round_index >= max_tool_rounds:
+                pending_calls = calls
+                break
+            previous_boundary = len(messages) - 1
+            messages.append(deepcopy(anthropic_assistant_message(data)))
+            save_transcript(complete=False)
+            tool_results = []
+            output_limit = active_tool_output_chars(max_tool_output_chars, len(calls))
+            for call_index, call in enumerate(calls):
+                name, arguments = call["name"], call["arguments"]
+                result = await call_tool(name, arguments)
+                ok = not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError")))
+                state_events.append({
+                    "type": "mcp_tool_result", "tool": name, "ok": ok,
+                    "result": deepcopy(result), "arguments": arguments, "ts": time.time(),
+                })
+                current = (current_state_provider() if current_state_provider is not None
+                           else build_authoritative_current_state(state_events))
+                result, _attachments = pop_model_attachments(result)
+                compacted = annotate_recent_tool_result(compact_chat_tool_result(result, output_limit), current, name)
+                tool_calls.append({"name": name, "arguments": arguments, "result": compacted})
+                # Compact once, before first submission, and never rewrite this
+                # tool_result while extending the cached transcript.
+                tool_results.append({
+                    "type": "tool_result", "tool_use_id": call["call_id"],
+                    "content": json.dumps(compacted, ensure_ascii=True, default=str), "is_error": not ok,
+                })
+                if successful_goal_completion(name, result):
+                    goal_completion_result = result
+                    tool_results.extend({"type": "tool_result", "tool_use_id": skipped["call_id"],
+                                         "content": "Not executed: goal completed before this call.",
+                                         "is_error": True} for skipped in calls[call_index + 1:])
+                    break
+            messages.append({"role": "user", "content": tool_results})
+            save_transcript()
+            if goal_completion_result is not None:
+                break
+            round_index += 1
+
+        text = extract_anthropic_text(data)
+        if pending_calls:
+            text = f"Stopped after {max_tool_rounds} tool rounds with pending tool calls. Send a follow-up to continue."
+        elif goal_completion_result is not None:
+            text = str(goal_completion_result.get("summary") or text or "Goal completed.")
+        return {
+            "text": text or "The model returned no user-facing text.", "reasoning": all_reasoning,
+            "tool_calls": tool_calls, "pending_tool_calls": pending_calls,
+            "stopped_reason": "max_tool_rounds" if pending_calls else None, "raw": data,
+            "anthropic_context": dict(session_meta),
         }
 
     async def _post_response(
@@ -2620,6 +3005,7 @@ def anthropic_model_response_metrics(
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     calls = extract_anthropic_tool_calls(data)
     metrics = {
+        **cache_usage_metrics(usage),
         "round": round_index,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "status": data.get("stop_reason") or "completed",

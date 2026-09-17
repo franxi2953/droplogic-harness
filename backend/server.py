@@ -35,6 +35,7 @@ if __package__ in {None, ""}:
         parse_optional_float,
     )
     from backend.audio_handlers import AudioHandlersMixin
+    from backend.state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
     from backend.calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from backend.config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
     from backend.context_builder import build_authoritative_current_state, build_model_context
@@ -73,6 +74,7 @@ else:
         parse_optional_float,
     )
     from .audio_handlers import AudioHandlersMixin
+    from .state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
     from .calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from .config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
     from .context_builder import build_authoritative_current_state, build_model_context
@@ -307,7 +309,7 @@ def exception_diagnostic(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {detail}"
 
 
-class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
+class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, StateEventsMixin):
     def __init__(self, config: CockpitConfig):
         self.config = config
         runs_dir = Path(config.runs_dir)
@@ -353,6 +355,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         self._melting_curve_seen_captures: set[str] = set()
         self._event_wakeups: dict[str, dict[str, Any]] = {}
         self._restore_event_wakeups()
+        self._init_state_events()
         self._audio_transcriber: Any | None = None
         self._audio_transcriber_lock = threading.Lock()
         self._audio_preload_task: asyncio.Task | None = None
@@ -413,7 +416,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         payload["dashboard_actual_tool"] = actual_tool
         payload["next"] = (
             "This long temperature hold was started as a background routine; "
-            "poll temperature_routine_status() instead of keeping a blocking call open."
+            "use the dashboard_operation terminal event to resume when it ends. "
+            "If no observer is available, check temperature_routine_status at its recommended interval."
         )
         return replace_mcp_text_payload(result, payload)
 
@@ -746,10 +750,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         sections = [
             "# Next-turn guide declaration",
             (
-                "In every reasoning turn, emit exactly one standalone line selecting the detailed guides "
+                "In every turn, include one standalone NEXT_GUIDES line in returned assistant text "
+                "alongside tool calls (or structured provider metadata), not only in private thinking. Select the detailed guides "
                 "needed for the NEXT reasoning turn. Rank paths from highest to lowest priority. Use exact "
                 f"catalog paths and JSON syntax. Use `{NEXT_GUIDES_MARKER}: []` only when no detailed guide "
-                "will be relevant next. This declaration is metadata, not a tool call."
+                "will be relevant next. This declaration is metadata, not a tool call or a replacement "
+                "for task work. Include it alongside your normal response and next tool call. "
+                "Before yielding for background work, actually arm the event wait; metadata alone "
+                "does not schedule another turn."
             ),
             f'Example: {NEXT_GUIDES_MARKER}: ["agent-guide/06-planning-execution-rhythm.md", "agent-guide/07-droplets-reservoirs-injection.md"]',
             "## Available guide paths\n" + "\n".join(catalog_lines),
@@ -777,7 +785,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             details.append("Invalid names: " + ", ".join(invalid))
         details.extend(
             [
-                "IN THIS RESPONSE, EMIT EXACTLY ONE CORRECTED STANDALONE LINE.",
+                "Include one corrected NEXT_GUIDES line alongside your normal task response and tool calls. "
+                "Do not reply with only metadata. Continue the current step, or arm the required event "
+                "wait before yielding. Guide correction does not replace task execution.",
                 f'Example: {NEXT_GUIDES_MARKER}: ["agent-guide/06-planning-execution-rhythm.md"]',
                 "Allowed paths: " + ", ".join(allowed_paths),
             ]
@@ -972,6 +982,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     "run_id": str(event.get("run_id") or self.recorder.run_id),
                     "event_types": [str(item) for item in event.get("event_types") or [] if str(item).strip()],
                     "filter": dict(event.get("filter") or {}),
+                    "conditions": list(event.get("conditions") or []),
+                    "goal_event_id": event.get("goal_event_id"),
                     "instruction": str(event.get("instruction") or ""),
                     "once": bool(event.get("once", True)),
                     "max_triggers": int(event.get("max_triggers") or 1),
@@ -988,7 +1000,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     if subscription is not None:
                         trigger_count = int(event.get("trigger_count") or 0)
                         subscription["trigger_count"] = trigger_count
-                        if subscription.get("once", True) or trigger_count >= max(1, int(subscription.get("max_triggers") or 1)):
+                        terminal_failure = (event.get("event") or {}).get("type") in {"dashboard_event_wait_timeout", "operation_monitor_failed"}
+                        if subscription.get("once", True) or trigger_count >= max(1, int(subscription.get("max_triggers") or 1)) or terminal_failure:
                             self._event_wakeups.pop(subscription_id, None)
             elif event_type in {"dashboard_event_wakeup_cancelled", "dashboard_event_wakeup_expired"}:
                 subscription_id = str(event.get("subscription_id") or "").strip()
@@ -1016,6 +1029,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     "subscription_id": subscription.get("subscription_id"),
                     "event_types": list(subscription.get("event_types") or []),
                     "filter": dict(subscription.get("filter") or {}),
+                    "conditions": list(subscription.get("conditions") or []),
                     "instruction": str(subscription.get("instruction") or "")[:800],
                     "once": bool(subscription.get("once", True)),
                     "max_triggers": int(subscription.get("max_triggers") or 1),
@@ -1054,12 +1068,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 entry["event_type"] for entry in entries if entry.get("subscribable")
             ],
             "active_waits": self.active_event_wakeup_summaries(),
+            "active_operations": self.active_operation_summaries(),
+            "state_sources": STATE_SOURCES,
             "observed_event_types": observed,
             "matching": "event_types and filter fields use exact equality; dotted filter keys address nested fields.",
             "important": (
                 "Only catalog event_type names are subscribable. A similarly named field inside an MCP tool result "
-                "is not an event. In particular, execution_breakpoint_reached is not currently emitted; continue "
-                "an execution background wait with execution_wait_status instead of inventing that event name."
+                "is not an event. Prefer terminal events plus operation_monitor_failed, filtered by operation_id. "
+                "For any supported state field use state_changed with watch and conditions. "
+                "Observers run without model calls. Every wait also wakes on timeout; verify ok/reason on wakeup."
             ),
         }
 
@@ -1077,12 +1094,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         event_run = str(event.get("run_id") or "")
         if subscription_run and event_run and subscription_run != event_run:
             return False
+        if (event.get("type") == "operation_monitor_failed"
+                and (subscription.get("filter") or {}).get("operation_id") == event.get("operation_id")
+                and event.get("operation_id")):
+            return True
         if str(event.get("type") or "") not in set(subscription.get("event_types") or []):
             return False
         filters = subscription.get("filter") or {}
         if not isinstance(filters, dict):
             return False
-        return all(self._event_wakeup_value(event, key) == value for key, value in filters.items())
+        if event.get("type") == "state_changed" and event.get("initial") and not subscription.get("conditions") and filters.get("initial") is not True:
+            return False
+        return (all(self._event_wakeup_value(event, key) == value for key, value in filters.items())
+                and matches_conditions(event, subscription.get("conditions") or []))
 
     async def _dispatch_event_wakeups(self, event: dict[str, Any]) -> None:
         if not self._event_wakeups:
@@ -1100,11 +1124,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         for subscription_id in expired:
             subscription = self._event_wakeups.pop(subscription_id, None)
             if subscription is not None:
-                await self._record_event_wakeup_lifecycle(
-                    "dashboard_event_wakeup_expired",
-                    subscription,
-                    reason="timeout",
-                )
+                # The independent observer timer delivers the timeout even if
+                # no hardware/UI event arrives. Keep it armed until that tick.
+                self._event_wakeups[subscription_id] = subscription
         for subscription in matching:
             await self._trigger_event_wakeup(subscription, event, queue_agent=True)
 
@@ -1120,11 +1142,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         current = self._event_wakeups.get(subscription_id)
         if current is None:
             return False
+        if not self.wakeup_goal_is_current(current["run_id"], current.get("goal_event_id")):
+            self._event_wakeups.pop(subscription_id, None)
+            await self._record_event_wakeup_lifecycle("dashboard_event_wakeup_cancelled", current, reason="goal_replaced_or_completed")
+            self.persist_event_observers()
+            return False
         trigger_count = int(current.get("trigger_count") or 0) + 1
         current["trigger_count"] = trigger_count
         once = bool(current.get("once", True))
         max_triggers = max(1, int(current.get("max_triggers") or 1))
-        if once or trigger_count >= max_triggers:
+        if once or trigger_count >= max_triggers or event.get("type") in {"dashboard_event_wait_timeout", "operation_monitor_failed"}:
             self._event_wakeups.pop(subscription_id, None)
         await self._record_event_wakeup_lifecycle(
             "dashboard_event_wakeup_triggered",
@@ -1135,12 +1162,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         )
         if queue_agent:
             prompt = self._event_wakeup_prompt(current, event)
+            if hasattr(self, "_wakeup_outbox"):
+                delivery_id = f"{subscription_id}:{trigger_count}"
+                self._wakeup_outbox[delivery_id] = {"prompt": prompt, "run_id": current["run_id"], "goal_event_id": current.get("goal_event_id")}
+                self.persist_event_observers()
             await self.queue_agent_prompt(
                 current.get("websocket"),
                 prompt,
                 requested_run_id=str(current.get("run_id") or self.recorder.run_id),
                 event_type="agent_event_wakeup",
             )
+        self.persist_event_observers()
         return True
 
     @staticmethod
@@ -1243,6 +1275,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         filters = arguments.get("filter") or {}
         if not isinstance(filters, dict) or len(filters) > 20:
             return {"ok": False, "error": "filter must be an object with at most 20 exact field matches."}
+        filters = dict(filters)
+        conditions = arguments.get("conditions") or []
+        watch = arguments.get("watch")
+        watch_error = validate_watch(watch, conditions)
+        if watch_error:
+            return {"ok": False, "isError": True, "error": watch_error}
         timeout_seconds = parse_optional_float(arguments.get("timeout_seconds"))
         timeout_seconds = 3600.0 if timeout_seconds is None else max(1.0, min(86400.0, timeout_seconds))
         once = bool(arguments.get("once", True))
@@ -1264,15 +1302,30 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 "active_waits": active_for_run,
                 "isError": True,
             }
+        initial_watch_event = None
+        if watch is not None:
+            try:
+                monitor, observed = await self.prepare_state_watch(watch, filters)
+            except Exception as exc:
+                return {"ok": False, "isError": True, "error": str(exc)}
+            filters["operation_id"] = monitor["operation_id"]
+            initial_watch_event = {"type": "state_changed", "run_id": self.recorder.run_id,
+                                   **self.monitor_event_fields(monitor), "state": observed,
+                                   "previous": observed, "initial": True, "t": time.time()}
+        # A failed observer must wake a terminal/conditional wait too. Do not
+        # apply success-only field conditions to infrastructure failures.
         events_for_run = getattr(self.recorder, "events_for_run", None)
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
         listen_since_t = self._current_agent_turn_started_at(run_events)
+        goal_event_id = next((e.get("t") for e in reversed(run_events) if e.get("type") == "goal_set"), None)
         subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
         subscription = {
             "subscription_id": subscription_id,
             "run_id": self.recorder.run_id,
             "event_types": event_types,
             "filter": filters,
+            "conditions": conditions,
+            "goal_event_id": goal_event_id,
             "instruction": instruction,
             "once": once,
             "max_triggers": max_triggers,
@@ -1289,6 +1342,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "dashboard_event_wakeup_armed",
             subscription,
             filter=filters,
+            conditions=conditions,
+            goal_event_id=goal_event_id,
             instruction=instruction,
             once=once,
             max_triggers=max_triggers,
@@ -1297,12 +1352,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             expires_at=subscription["expires_at"],
         )
         self._event_wakeups[subscription_id] = subscription
+        self.persist_event_observers()
+        self.ensure_state_event_monitoring()
         # Re-read after recording the subscription lifecycle. A background
         # event can be appended while that await yields; scanning afterward
         # closes the gap without allowing both an immediate result and a
         # separately queued continuation for the same event.
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else run_events
         recent_match = self._matching_event_since(subscription, run_events, listen_since_t)
+        if recent_match is None and initial_watch_event is not None and self._event_wakeup_matches(subscription, initial_watch_event):
+            recent_match = initial_watch_event
         if recent_match is not None and subscription_id in self._event_wakeups:
             await self._trigger_event_wakeup(subscription, recent_match, queue_agent=False)
             return {
@@ -1343,6 +1402,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             subscription,
             reason="cancelled_by_agent",
         )
+        self.persist_event_observers()
         return {"ok": True, "cancelled": True, "subscription_id": subscription_id}
 
     async def capture_model_context(
@@ -1382,6 +1442,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             "round": round_index,
             "transport": transport,
             "preview": preview,
+            "usage_purpose": metadata.get("purpose") or "agent_turn",
         }
 
     def maybe_start_melting_curve_monitor(
@@ -1391,6 +1452,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         call_event_id: Any = None,
         via: str = "",
     ) -> None:
+        if hasattr(self, "_state_monitors"):
+            return  # Unified observer owns capture and terminal delivery.
         if str(tool or "") != "start_melting_curve_capture":
             return
         reference = self.extract_melting_curve_status_reference(*payloads)
@@ -2504,6 +2567,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                     if routed_tool:
                         result = self.annotate_routed_tool_result(result, tool, actual_tool)
                 result = mark_failed_mcp_payload(result)
+                result = await self.track_mcp_operation(actual_tool, result, call_event_id=event.get("t"))
                 if actual_tool == "move_stage" and stage_motion_invoked:
                     await self.broadcast_stage_motion_end(
                         actual_arguments,
@@ -4115,11 +4179,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             return None
 
         previous = list(guide_context_state.get("paths") or [])
+        # Add the immediate tool contract without silently replacing the
+        # agent's ranked selection for subsequent work. Only the normal
+        # priority budget may omit the remaining, lower-priority guides.
+        requested = list(dict.fromkeys([*required, *previous]))
         reason = f"Required guide context for {tool}."
         try:
             raw_result = await self.call_agent_mcp_tool(
                 GUIDE_CONTEXT_TOOL,
-                {"paths": required, "reason": reason},
+                {"paths": requested, "reason": reason},
             )
             result = compact_tool_payload(mark_failed_mcp_payload(raw_result))
         except Exception as exc:
@@ -4388,6 +4456,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
         )
         recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
+            if event_type == "agent_event_wakeup" and not self.acknowledge_wakeup_delivery(target_run_id, prompt):
+                await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_or_completed_before_delivery")
+                return
             await self.record(event_type, prompt=prompt)
             await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))
             await self.ensure_mcp_started_for_tool(via="agent", tool="list_tools")
@@ -4582,6 +4653,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                                     result = await self.call_agent_mcp_tool(tool, call_arguments)
                     tool_total_seconds = time.monotonic() - tool_started
                     result = mark_failed_mcp_payload(result)
+                    result = await self.track_mcp_operation(tool, result, call_event_id=call_event.get("t"))
                     if tool == "move_stage" and stage_motion_invoked:
                         await self.broadcast_stage_motion_end(
                             call_arguments,
@@ -4700,7 +4772,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                             "source": str(metrics.get("next_guides_source") or "provider_metadata"),
                             "alert": (
                                 f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
-                                "IN THIS RESPONSE, EMIT EXACTLY ONE CORRECTED STANDALONE NEXT_GUIDES JSON ARRAY LINE."
+                                "Include one corrected NEXT_GUIDES JSON array line alongside normal task work; "
+                                "do not respond with only metadata or omit a required event wait."
                             ),
                         }
                     )
@@ -5582,6 +5655,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
 
     async def run(self) -> None:
         await self.record("cockpit_started", host=self.config.host, port=self.config.port)
+        await self.restore_event_observers()
         if self.config.speech.enabled and self.config.speech.preload:
             self._audio_preload_task = asyncio.create_task(self.preload_audio_transcriber_background())
         httpd = None
@@ -5608,6 +5682,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
                 print(f"DropLogic Dashboard Live WS: ws://{self.config.host}:{live_ws_port}")
                 await asyncio.Future()
         finally:
+            if self._state_event_task is not None:
+                self._state_event_task.cancel()
+                await asyncio.gather(self._state_event_task, return_exceptions=True)
             if self._audio_preload_task is not None:
                 self._audio_preload_task.cancel()
             if httpd is not None:

@@ -10,6 +10,44 @@ from backend.config import active_ai_profile_public, load_config, select_ai_prof
 
 
 class CockpitConfigTests(unittest.TestCase):
+    def test_claude_cache_settings_from_canonical_config_and_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            ai_path = Path(temp_dir) / "ai.json"
+            config_path.write_text("{}", encoding="utf-8")
+            ai_path.write_text(json.dumps({"anthropic_prompt_cache_enabled": False,
+                                           "anthropic_cache_mode": "explicit", "anthropic_cache_ttl": "1h"}),
+                               encoding="utf-8")
+            env = {"DASHBOARD_AI_CONFIG": str(ai_path),
+                   "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "missing-auth.json")}
+            with patch.dict("os.environ", env, clear=True):
+                config = load_config(str(config_path))
+            self.assertFalse(config.ai.anthropic_prompt_cache_enabled)
+            self.assertEqual(config.ai.anthropic_cache_ttl, "1h")
+            self.assertEqual(config.ai.anthropic_cache_mode, "explicit")
+            with patch.dict("os.environ", {**env, "COCKPIT_AI_ANTHROPIC_PROMPT_CACHE_ENABLED": "true",
+                                           "COCKPIT_AI_ANTHROPIC_CACHE_MODE": "automatic",
+                                           "COCKPIT_AI_ANTHROPIC_CACHE_TTL": "5m"}, clear=True):
+                config = load_config(str(config_path))
+            self.assertTrue(config.ai.anthropic_prompt_cache_enabled)
+            self.assertEqual(config.ai.anthropic_cache_mode, "automatic")
+            self.assertEqual(config.ai.anthropic_cache_ttl, "5m")
+            with patch.dict("os.environ", {**env, "COCKPIT_AI_ANTHROPIC_CACHE_TTL": "forever"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "anthropic_cache_ttl"):
+                    load_config(str(config_path))
+
+    def test_claude_cache_defaults_to_one_hour_with_five_minute_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.json"
+            path.write_text("{}", encoding="utf-8")
+            with patch.dict("os.environ", {
+                "DASHBOARD_AI_CONFIG": str(Path(temp_dir) / "missing.json"),
+                "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "missing-auth.json"),
+            }, clear=True):
+                self.assertEqual(load_config(str(path)).ai.anthropic_cache_ttl, "1h")
+                with patch.dict("os.environ", {"COCKPIT_AI_ANTHROPIC_CACHE_TTL": "5m"}):
+                    self.assertEqual(load_config(str(path)).ai.anthropic_cache_ttl, "5m")
+
     def test_agent_tool_round_limit_is_unlimited_by_default_and_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.json"

@@ -82,6 +82,9 @@
     "ai_context_summary_enabled": true,
     "ai_context_summary_trigger_chars": 120000,
     "ai_context_summary_max_chars": 12000,
+    "anthropic_prompt_cache_enabled": true,
+    "anthropic_cache_mode": "explicit",
+    "anthropic_cache_ttl": "1h",
     "native_response_compaction_enabled": false,
     "native_response_compaction_threshold": 200000,
     "pinned_context_files": [
