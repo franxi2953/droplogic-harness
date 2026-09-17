@@ -30,6 +30,8 @@ class AgentInstructionContractTests(unittest.TestCase):
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
 
         self.assertIn("only when you genuinely need to interpret visual pixels", instructions)
+        self.assertIn("confirm that a photo was captured correctly", instructions)
+        self.assertIn("Use such confirmation captures cautiously", instructions)
         self.assertIn("image attachments may add provider vision tokens or cost", instructions)
 
 
