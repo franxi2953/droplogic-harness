@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import timedelta
 from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
@@ -13,11 +14,19 @@ from mcp.client.stdio import stdio_client
 
 
 class McpStdioClient:
-    def __init__(self, command: str, args: list[str], env: dict[str, str] | None = None, cwd: str | None = None):
+    def __init__(
+        self,
+        command: str,
+        args: list[str],
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        errlog_path: str | None = None,
+    ):
         self.command = command
         self.args = args
         self.env = env or {}
         self.cwd = cwd
+        self.errlog_path = errlog_path
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
         self._lock = asyncio.Lock()
@@ -44,9 +53,19 @@ class McpStdioClient:
                 cwd=self.cwd,
             )
             stack = AsyncExitStack()
-            read, write = await stack.enter_async_context(stdio_client(params, errlog=sys.stderr))
-            session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=None))
-            await session.initialize()
+            errlog = sys.stderr
+            if self.errlog_path:
+                path = Path(self.errlog_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                errlog = path.open("a", encoding="utf-8", buffering=1)
+                stack.callback(errlog.close)
+            try:
+                read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+                session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=None))
+                await session.initialize()
+            except BaseException:
+                await stack.aclose()
+                raise
             self._stack = stack
             self._session = session
 

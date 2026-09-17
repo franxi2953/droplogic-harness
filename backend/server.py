@@ -326,6 +326,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin):
             args=config.mcp.args,
             env=config.mcp.env,
             cwd=str(DROPLOGIC_ROOT),
+            errlog_path=str(runs_dir / "mcp.stderr.log"),
         )
         self.clients: set[Any] = set()
         self.live_clients: set[Any] = set()

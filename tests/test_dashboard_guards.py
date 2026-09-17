@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -202,6 +203,46 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_uses_persistent_stderr_file_instead_of_process_stream(self) -> None:
+        captured: dict[str, object] = {}
+
+        @asynccontextmanager
+        async def fake_stdio(_params: object, errlog: object):
+            captured["errlog_name"] = getattr(errlog, "name", None)
+            captured["errlog_closed_during_session"] = getattr(errlog, "closed", None)
+            yield object(), object()
+
+        class FakeClientSession:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            async def __aenter__(self) -> "FakeClientSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def initialize(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_name:
+            log_path = Path(temp_name) / "mcp.stderr.log"
+            client = McpStdioClient("py", [], errlog_path=str(log_path))
+            with (
+                patch("backend.mcp_client.stdio_client", new=fake_stdio),
+                patch("backend.mcp_client.ClientSession", new=FakeClientSession),
+                patch(
+                    "backend.mcp_client.StdioServerParameters",
+                    new=lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+            ):
+                await client.start()
+                self.assertEqual(captured["errlog_name"], str(log_path))
+                self.assertFalse(captured["errlog_closed_during_session"])
+                await client.stop()
+
+            self.assertTrue(log_path.exists())
+
     async def test_list_tools_retries_without_restarting_mcp(self) -> None:
         class FakeSession:
             def __init__(self) -> None:
@@ -213,9 +254,11 @@ class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
                     raise AssertionError()
                 return {"tools": []}
 
-        client = McpStdioClient("py", [])
+        client = McpStdioClient("py", [], errlog_path="runs/mcp.stderr.log")
         session = FakeSession()
         client._session = session
+
+        self.assertEqual(client.errlog_path, "runs/mcp.stderr.log")
 
         with patch("backend.mcp_client.asyncio.sleep", new=fake_sleep):
             result = await client.list_tools()
