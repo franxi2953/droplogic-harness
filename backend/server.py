@@ -30,6 +30,8 @@ if __package__ in {None, ""}:
         DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
+        REPORT_GENERATE_TOOL,
+        report_tools,
         dashboard_event_wakeup_tools,
         filter_agent_tools,
         parse_optional_float,
@@ -53,6 +55,7 @@ if __package__ in {None, ""}:
     )
     from backend.recorder import RunRecorder
     from backend.runtime_utils import safe_filename, websocket_closed_ok
+    from backend.reporting import generate_run_report
     from backend.tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -69,6 +72,8 @@ else:
         DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
+        REPORT_GENERATE_TOOL,
+        report_tools,
         dashboard_event_wakeup_tools,
         filter_agent_tools,
         parse_optional_float,
@@ -92,6 +97,7 @@ else:
     )
     from .recorder import RunRecorder
     from .runtime_utils import safe_filename, websocket_closed_ok
+    from .reporting import generate_run_report
     from .tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -330,6 +336,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             cwd=str(DROPLOGIC_ROOT),
             errlog_path=str(runs_dir / "mcp.stderr.log"),
         )
+        self._auxiliary_mcps: dict[str, McpStdioClient] = {}
+        self._auxiliary_run_ids: dict[str, str] = {}
+        self._auxiliary_tool_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[Any] = set()
         self.live_clients: set[Any] = set()
         self._client_send_locks: dict[Any, asyncio.Lock] = {}
@@ -459,6 +468,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
     def status(self) -> dict[str, Any]:
         recorder = self._selected_recorder
+        try:
+            connection_generation = self.mcp.connection_generation
+        except Exception:
+            connection_generation = 0
+        try:
+            stale_transport_count = self.mcp.stale_transport_count
+        except Exception:
+            stale_transport_count = 0
         return {
             "run_id": recorder.run_id,
             "runs": recorder.list_runs(),
@@ -468,6 +485,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "mcp": {
                 "running": self.mcp.running,
                 "command": self.mcp.command_line(),
+                "connection_generation": connection_generation,
+                "stale_transport_count": stale_transport_count,
             },
             "ai": self.ai.status(),
             "speech": {
@@ -542,6 +561,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         await self.mcp.start()
         self.ensure_live_polling()
         self.now = "MCP server auto-started"
+        await self.record_mcp_connection_event(via=via, tool=tool)
         await self.record(
             "mcp_started",
             command=self.mcp.command_line(),
@@ -865,6 +885,23 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             **guide_metadata,
         )
         return True
+
+    async def record_mcp_connection_event(self, *, via: str, tool: str | None = None) -> None:
+        """Record a stale transport detected by the MCP client.
+
+        The event is diagnostic only. No replacement MCP process is started by
+        the client because doing so would lose the in-memory hardware state.
+        """
+        consume_event = getattr(self.mcp, "consume_connection_event", None)
+        event = consume_event() if consume_event is not None else None
+        if not event:
+            return
+        await self.record(
+            "mcp_connection_stale",
+            via=via,
+            tool=tool,
+            **event,
+        )
 
     def load_turn_guide_expansions(self, paths: list[str]) -> tuple[str, dict[str, Any]]:
         header = (
@@ -4461,10 +4498,28 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 return
             await self.record(event_type, prompt=prompt)
             await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))
-            await self.ensure_mcp_started_for_tool(via="agent", tool="list_tools")
-            tools_result = await self.mcp.list_tools()
-            tools = tools_result.get("tools", []) if isinstance(tools_result, dict) else []
-            tools = filter_agent_tools(tools)
+            tools: list[dict[str, Any]] = []
+            try:
+                await self.ensure_mcp_started_for_tool(via="agent", tool="list_tools")
+                tools_result = await self.mcp.list_tools()
+                await self.record_mcp_connection_event(via="agent", tool="list_tools")
+                tools = tools_result.get("tools", []) if isinstance(tools_result, dict) else []
+                tools = filter_agent_tools(tools)
+            except Exception as exc:
+                # A report-only turn must remain useful when the physical MCP
+                # transport is stale.  Do not restart hardware implicitly;
+                # expose report tools and make the missing hardware catalog
+                # explicit in the event log/context.
+                await self.record(
+                    "mcp_catalog_unavailable",
+                    level="warning",
+                    error=exception_diagnostic(exc),
+                    message="Hardware MCP catalog unavailable; continuing with non-hardware tools.",
+                    via="agent",
+                )
+            auxiliary_tools = await self.auxiliary_agent_tools(target_run_id)
+            tools.extend(auxiliary_tools)
+            tools.extend(report_tools())
             # These are dashboard orchestration tools, deliberately kept
             # separate from the hardware/MCP catalog.  They let the model
             # request an asynchronous continuation without the dashboard
@@ -4551,6 +4606,35 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         call_event_id=call_event.get("t"),
                         via="agent",
                         **tool_context_metrics(result),
+                    )
+                    return result
+
+                if tool == REPORT_GENERATE_TOOL:
+                    call_event = await self.record(
+                        "dashboard_tool_call",
+                        tool=tool,
+                        arguments=arguments,
+                        via="agent",
+                    )
+                    try:
+                        requested_run_id = str(arguments.get("run_id") or target_run_id).strip()
+                        if requested_run_id != target_run_id:
+                            result = {
+                                "ok": False,
+                                "isError": True,
+                                "error": "Reports may only be generated for the current agent run.",
+                            }
+                        else:
+                            result = generate_run_report(self.recorder.run_dir, requested_run_id)
+                    except Exception as exc:
+                        result = {"ok": False, "isError": True, "error": exception_diagnostic(exc)}
+                    await self.record(
+                        "dashboard_tool_result",
+                        tool=tool,
+                        ok=bool(isinstance(result, dict) and result.get("ok")),
+                        result=result,
+                        call_event_id=call_event.get("t"),
+                        via="agent",
                     )
                     return result
 
@@ -4941,7 +5025,126 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.start_next_queued_agent_prompt()
                 await self.broadcast_json({"type": "status", "status": self.status()})
 
+    def _auxiliary_values(self, run_id: str) -> dict[str, str]:
+        run_dir = self._selected_recorder.open_run(run_id).run_dir
+        report_dir = run_dir / "artifacts" / "report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "report_dir": str(report_dir),
+            "captures_dir": str(Path.home() / "Documents" / "DropLogic" / "captures"),
+        }
+
+    @staticmethod
+    def _format_auxiliary(value: str, values: dict[str, str]) -> str:
+        try:
+            return value.format(**values)
+        except (KeyError, ValueError):
+            # Configuration errors are reported at startup/turn time rather
+            # than silently passing an unresolved path to a child process.
+            return value
+
+    async def auxiliary_agent_tools(self, run_id: str) -> list[dict[str, Any]]:
+        """Start configured non-hardware MCPs and expose prefixed tools."""
+        tools: list[dict[str, Any]] = []
+        self._auxiliary_tool_routes = {}
+        values = self._auxiliary_values(run_id)
+        for spec in self.config.mcp.auxiliary_servers:
+            if not spec.enabled:
+                continue
+            try:
+                client = self._auxiliary_mcps.get(spec.id)
+                if client is not None and self._auxiliary_run_ids.get(spec.id) != run_id:
+                    await client.stop()
+                    client = None
+                if client is None:
+                    args = [self._format_auxiliary(item, values) for item in spec.args]
+                    env = {
+                        key: self._format_auxiliary(value, values)
+                        for key, value in spec.env.items()
+                    }
+                    cwd = self._format_auxiliary(spec.cwd, values) if spec.cwd else None
+                    if cwd and not Path(cwd).is_absolute():
+                        cwd = str(COCKPIT_ROOT / cwd)
+                    client = McpStdioClient(
+                        command=spec.command,
+                        args=args,
+                        env=env,
+                        cwd=cwd,
+                        errlog_path=str(Path(values["run_dir"]) / f"{spec.id}.stderr.log"),
+                    )
+                    self._auxiliary_mcps[spec.id] = client
+                    self._auxiliary_run_ids[spec.id] = run_id
+                if not client.running:
+                    await client.start()
+                    await self.record(
+                        "auxiliary_mcp_started",
+                        server_id=spec.id,
+                        run_id=run_id,
+                        command=" ".join([spec.command, *[self._format_auxiliary(item, values) for item in spec.args]]),
+                        via="agent",
+                    )
+                result = await client.list_tools()
+                prefix = spec.tool_prefix or f"{spec.id}_"
+                if not prefix.endswith("_"):
+                    prefix += "_"
+                for item in result.get("tools", []) if isinstance(result, dict) else []:
+                    if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                        continue
+                    original_name = str(item["name"])
+                    if spec.allowed_tools and original_name not in spec.allowed_tools:
+                        continue
+                    exposed = dict(item)
+                    exposed["name"] = f"{prefix}{original_name}"
+                    exposed["description"] = (
+                        f"Report sandbox MCP ({spec.id}). "
+                        + str(item.get("description") or "")
+                    ).strip()
+                    tools.append(exposed)
+                    self._auxiliary_tool_routes[exposed["name"]] = (spec.id, original_name)
+            except Exception as exc:
+                await self.record(
+                    "auxiliary_mcp_error",
+                    level="warning",
+                    server_id=spec.id,
+                    run_id=run_id,
+                    error=exception_diagnostic(exc),
+                    message="Optional report MCP unavailable; hardware MCP remains isolated.",
+                    via="agent",
+                )
+        return tools
+
+    async def call_auxiliary_mcp_tool(self, exposed_tool: str, arguments: dict[str, Any]) -> Any:
+        route = self._auxiliary_tool_routes.get(exposed_tool)
+        if route is None:
+            return {"ok": False, "isError": True, "error": f"Unknown auxiliary tool: {exposed_tool}"}
+        server_id, original_tool = route
+        client = self._auxiliary_mcps.get(server_id)
+        if client is None or not client.running:
+            return {
+                "ok": False,
+                "isError": True,
+                "error": f"Auxiliary MCP {server_id} is not running.",
+            }
+        try:
+            result = await client.call_tool(original_tool, arguments, read_timeout_seconds=120)
+            return result
+        except Exception as exc:
+            return {"ok": False, "isError": True, "error": exception_diagnostic(exc)}
+
+    async def stop_auxiliary_mcps(self) -> None:
+        for server_id, client in list(self._auxiliary_mcps.items()):
+            try:
+                await client.stop()
+            finally:
+                self._auxiliary_mcps.pop(server_id, None)
+                self._auxiliary_run_ids.pop(server_id, None)
+        self._auxiliary_tool_routes = {}
+
     async def call_agent_mcp_tool(self, tool: str, call_arguments: dict[str, Any]) -> Any:
+        if tool in getattr(self, "_auxiliary_tool_routes", {}):
+            return await self.call_auxiliary_mcp_tool(tool, call_arguments)
         mcp_auto_started = await self.ensure_mcp_started_for_tool(via="agent", tool=tool)
         if mcp_auto_started and tool in MCP_STATEFUL_EXECUTION_TOOLS:
             return self.mcp_runtime_restarted_result(tool, via="agent")
@@ -5960,6 +6163,7 @@ def main() -> None:
                 app._poll_task.cancel()
             if app._stream_task is not None:
                 app._stream_task.cancel()
+            asyncio.run(app.stop_auxiliary_mcps())
             asyncio.run(app.mcp.stop())
         except Exception:
             pass

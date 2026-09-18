@@ -8,6 +8,7 @@ DASHBOARD_INTERNAL_TOOLS = {"dashboard_scene", "select_guide_context"}
 DASHBOARD_EVENT_WAKE_TOOL = "dashboard_wait_for_event"
 DASHBOARD_CANCEL_EVENT_WAKE_TOOL = "dashboard_cancel_event_wait"
 DASHBOARD_LIST_EVENTS_TOOL = "dashboard_list_events"
+REPORT_GENERATE_TOOL = "report_generate_run_report"
 
 
 # Authoritative event names that the dashboard actually records and can route
@@ -280,6 +281,35 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+    ]
+
+
+def report_tools() -> list[dict[str, Any]]:
+    """Dashboard-local, non-hardware report operation.
+
+    Filesystem read/write tools come from the official filesystem MCP.  This
+    one deterministic operation creates report artifacts without exposing a
+    general-purpose shell to the hardware agent.
+    """
+    return [
+        {
+            "name": REPORT_GENERATE_TOOL,
+            "description": (
+                "Report sandbox: generate a deterministic JSON summary, SVG event chart, and PDF "
+                "for the selected run. It reads only that run's event log and writes only under "
+                "runs/<run_id>/artifacts/report/. It does not initialize hardware or call BoxMini."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Optional run id. Defaults to the current agent run.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        }
     ]
 
 

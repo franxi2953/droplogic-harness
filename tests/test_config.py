@@ -6,10 +6,48 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.config import active_ai_profile_public, load_config, select_ai_profile
+from backend.config import AiConfig, active_ai_profile_public, load_config, select_ai_profile
 
 
 class CockpitConfigTests(unittest.TestCase):
+    def test_static_prefix_is_default(self):
+        self.assertEqual(AiConfig().anthropic_cache_mode, 'static_prefix')
+
+    def test_auxiliary_mcp_server_config_is_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "mcp": {
+                            "auxiliary_servers": [
+                                {
+                                    "id": "report-filesystem",
+                                    "command": "npx",
+                                    "args": ["--yes", "server", "{report_dir}"],
+                                    "tool_prefix": "report_",
+                                    "allowed_tools": ["read_text_file"],
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                "os.environ",
+                {
+                    "DASHBOARD_AI_CONFIG": str(Path(temp_dir) / "missing-ai.json"),
+                    "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "missing-auth.json"),
+                },
+                clear=True,
+            ):
+                config = load_config(str(path))
+        self.assertEqual(len(config.mcp.auxiliary_servers), 1)
+        self.assertEqual(config.mcp.auxiliary_servers[0].tool_prefix, "report_")
+        self.assertIn("{report_dir}", config.mcp.auxiliary_servers[0].args)
+        self.assertEqual(config.mcp.auxiliary_servers[0].allowed_tools, ["read_text_file"])
+
     def test_claude_cache_settings_from_canonical_config_and_environment(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.json"
@@ -32,6 +70,8 @@ class CockpitConfigTests(unittest.TestCase):
             self.assertTrue(config.ai.anthropic_prompt_cache_enabled)
             self.assertEqual(config.ai.anthropic_cache_mode, "automatic")
             self.assertEqual(config.ai.anthropic_cache_ttl, "5m")
+            with patch.dict('os.environ', {**env, 'COCKPIT_AI_ANTHROPIC_CACHE_MODE': 'static_prefix'}, clear=True):
+                self.assertEqual(load_config(str(config_path)).ai.anthropic_cache_mode, 'static_prefix')
             with patch.dict("os.environ", {**env, "COCKPIT_AI_ANTHROPIC_CACHE_TTL": "forever"}, clear=True):
                 with self.assertRaisesRegex(ValueError, "anthropic_cache_ttl"):
                     load_config(str(config_path))

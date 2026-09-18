@@ -17,10 +17,14 @@ if __package__ in {None, ""}:
     from backend.config import load_config
     from backend.server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from backend.tool_payloads import mcp_tool_call_succeeded
+    from backend.agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from backend.reporting import generate_run_report
 else:
     from .config import load_config
     from .server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from .tool_payloads import mcp_tool_call_succeeded
+    from .agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from .reporting import generate_run_report
 
 
 INSTRUCTIONS = """
@@ -39,6 +43,7 @@ async def ensure_mcp_started(app: CockpitApp) -> bool:
     await app.mcp.start()
     app.ensure_live_polling()
     app.now = "MCP server running through cockpit proxy"
+    await app.record_mcp_connection_event(via="cockpit_proxy", tool="start")
     await app.record("mcp_started", command=app.mcp.command_line(), via="cockpit_proxy")
     return True
 
@@ -79,7 +84,11 @@ async def run_proxy(config_path: str | None = None) -> None:
     async def list_tools() -> list[types.Tool]:
         await ensure_mcp_started(app)
         result = await app.mcp.list_tools()
-        return [types.Tool.model_validate(item) for item in result.get("tools", [])]
+        await app.record_mcp_connection_event(via="cockpit_proxy", tool="list_tools")
+        tools = [types.Tool.model_validate(item) for item in result.get("tools", [])]
+        tools.extend(types.Tool.model_validate(item) for item in await app.auxiliary_agent_tools(app.recorder.run_id))
+        tools.extend(types.Tool.model_validate(item) for item in report_tools())
+        return tools
 
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -106,7 +115,11 @@ async def run_proxy(config_path: str | None = None) -> None:
             ),
         )
         try:
-            if mcp_auto_started and actual_name in MCP_STATEFUL_EXECUTION_TOOLS:
+            if name == REPORT_GENERATE_TOOL:
+                result = generate_run_report(app.recorder.run_dir, app.recorder.run_id)
+            elif name in getattr(app, "_auxiliary_tool_routes", {}):
+                result = await app.call_auxiliary_mcp_tool(name, arguments)
+            elif mcp_auto_started and actual_name in MCP_STATEFUL_EXECUTION_TOOLS:
                 result = app.mcp_runtime_restarted_result(actual_name, via="cockpit_proxy")
             else:
                 guard_result = await app.mcp_health_guard_result(
@@ -205,6 +218,9 @@ async def run_proxy(config_path: str | None = None) -> None:
             )
     finally:
         await app.stop_live_polling()
+        stop_auxiliary = getattr(app, "stop_auxiliary_mcps", None)
+        if stop_auxiliary is not None:
+            await stop_auxiliary()
         await app.mcp.stop()
         for active_server in (ws_server, live_ws_server):
             if active_server is not None:

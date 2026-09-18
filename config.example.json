@@ -24,7 +24,42 @@
       "DROPLOGIC_COCKPIT_MODE": "1",
       "DROPLOGIC_VISUALIZER_HEADLESS": "1",
       "DROPLOGIC_MCP_CONTEXT_DIR": "../droplogic-dashboard/context/boxmini"
-    }
+    },
+    "auxiliary_servers": [
+      {
+        "id": "report-filesystem",
+        "enabled": true,
+        "command": "npx",
+        "args": [
+          "--yes",
+          "@modelcontextprotocol/server-filesystem@2026.8.31",
+          "{report_dir}"
+        ],
+        "tool_prefix": "report_"
+      },
+      {
+        "id": "capture-filesystem",
+        "enabled": true,
+        "command": "npx",
+        "args": [
+          "--yes",
+          "@modelcontextprotocol/server-filesystem@2026.8.31",
+          "{captures_dir}"
+        ],
+        "tool_prefix": "capture_",
+        "allowed_tools": [
+          "read_text_file",
+          "read_media_file",
+          "read_multiple_files",
+          "list_directory",
+          "list_directory_with_sizes",
+          "directory_tree",
+          "search_files",
+          "get_file_info",
+          "list_allowed_directories"
+        ]
+      }
+    ]
   },
   "ai": {
     "enabled": true,
@@ -83,7 +118,7 @@
     "ai_context_summary_trigger_chars": 120000,
     "ai_context_summary_max_chars": 12000,
     "anthropic_prompt_cache_enabled": true,
-    "anthropic_cache_mode": "explicit",
+    "anthropic_cache_mode": "static_prefix",
     "anthropic_cache_ttl": "1h",
     "native_response_compaction_enabled": false,
     "native_response_compaction_threshold": 200000,

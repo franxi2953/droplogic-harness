@@ -49,6 +49,23 @@ class McpConfig:
             "DROPLOGIC_LOG_DIR": "%LOCALAPPDATA%/DropLogic/logs",
         }
     )
+    # Optional non-hardware MCP servers.  These are kept separate from the
+    # BoxMini transport so a report/filesystem process can never inherit the
+    # hardware session or its lifecycle.  Paths in args/env may contain the
+    # runtime placeholders ``{run_id}``, ``{run_dir}`` and ``{report_dir}``.
+    auxiliary_servers: list["AuxiliaryMcpConfig"] = field(default_factory=list)
+
+
+@dataclass
+class AuxiliaryMcpConfig:
+    id: str
+    command: str
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    enabled: bool = True
+    tool_prefix: str = "report_"
+    allowed_tools: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -111,7 +128,7 @@ class AiConfig:
     # and a fresh current-state/guide suffix after the reusable prefix.
     anthropic_prompt_cache_enabled: bool = True
     anthropic_cache_ttl: str = "1h"
-    anthropic_cache_mode: str = "explicit"
+    anthropic_cache_mode: str = "static_prefix"
     # Keep the dashboard compaction policy provider-neutral. Native Responses
     # compaction is an explicit opt-in because compatible gateways may reject it.
     native_response_compaction_enabled: bool = False
@@ -183,6 +200,30 @@ def load_config(path: str | None = None) -> CockpitConfig:
     mcp_raw = raw.get("mcp", {}) if isinstance(raw, dict) else {}
     ai_raw = raw.get("ai", {}) if isinstance(raw, dict) else {}
     speech_raw = raw.get("speech", {}) if isinstance(raw, dict) else {}
+    auxiliary_servers: list[AuxiliaryMcpConfig] = []
+    raw_auxiliary = mcp_raw.get("auxiliary_servers", [])
+    if isinstance(raw_auxiliary, list):
+        for item in raw_auxiliary:
+            if not isinstance(item, dict):
+                continue
+            server_id = str(item.get("id") or "").strip()
+            command = str(item.get("command") or "").strip()
+            if not server_id or not command:
+                continue
+            auxiliary_servers.append(
+                AuxiliaryMcpConfig(
+                    id=server_id,
+                    command=command,
+                    args=[str(value) for value in item.get("args", [])],
+                    env={str(key): str(value) for key, value in item.get("env", {}).items()}
+                    if isinstance(item.get("env", {}), dict)
+                    else {},
+                    cwd=str(item["cwd"]) if item.get("cwd") else None,
+                    enabled=bool(item.get("enabled", True)),
+                    tool_prefix=str(item.get("tool_prefix") or "report_"),
+                    allowed_tools=[str(value) for value in item.get("allowed_tools", [])],
+                )
+            )
     cfg = CockpitConfig(
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8787)),
@@ -195,6 +236,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
             command=str(mcp_raw.get("command", "py")),
             args=[str(item) for item in mcp_raw.get("args", McpConfig().args)],
             env={str(k): str(v) for k, v in mcp_raw.get("env", McpConfig().env).items()},
+            auxiliary_servers=auxiliary_servers,
         ),
         ai=AiConfig(
             enabled=bool(ai_raw.get("enabled", True)),
@@ -235,7 +277,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
             ai_context_summary_max_chars=int(ai_raw.get("ai_context_summary_max_chars", 12_000)),
             anthropic_prompt_cache_enabled=bool(ai_raw.get("anthropic_prompt_cache_enabled", True)),
             anthropic_cache_ttl=str(ai_raw.get("anthropic_cache_ttl", "1h")),
-            anthropic_cache_mode=str(ai_raw.get("anthropic_cache_mode", "explicit")),
+            anthropic_cache_mode=str(ai_raw.get("anthropic_cache_mode", "static_prefix")),
             native_response_compaction_enabled=bool(ai_raw.get("native_response_compaction_enabled", False)),
             native_response_compaction_threshold=int(ai_raw.get("native_response_compaction_threshold", 200_000)),
             pinned_context_files=[
@@ -453,8 +495,8 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     if cfg.ai.anthropic_cache_ttl not in {"5m", "1h"}:
         raise ValueError("anthropic_cache_ttl must be '5m' or '1h'")
     cfg.ai.anthropic_cache_mode = os.environ.get("COCKPIT_AI_ANTHROPIC_CACHE_MODE", cfg.ai.anthropic_cache_mode)
-    if cfg.ai.anthropic_cache_mode not in {"automatic", "explicit"}:
-        raise ValueError("anthropic_cache_mode must be 'automatic' or 'explicit'")
+    if cfg.ai.anthropic_cache_mode not in {"static_prefix", "automatic", "explicit"}:
+        raise ValueError("anthropic_cache_mode must be 'static_prefix', 'automatic' or 'explicit'")
     cfg.ai.native_response_compaction_threshold = int(
         os.environ.get(
             "COCKPIT_AI_NATIVE_RESPONSE_COMPACTION_THRESHOLD",
