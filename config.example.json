@@ -107,6 +107,9 @@
       }
     ],
     "ai_config_file": "backend/apis.local.json",
+    "ai_auth_file": "backend/ai_auth.local.json",
+    "external_files_enabled": true,
+    "api_keys": {},
     "max_context_tokens": 122000,
     "max_context_chars": 300000,
     "target_context_chars": 40000,

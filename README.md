@@ -125,16 +125,54 @@ Saving injection holes writes `cartridge.default.json` in the first matching pin
 
 ## AI Provider
 
-The backend reads model profiles and local API credentials from one private Dashboard file:
+The backend can read the complete Dashboard setup from one private configuration
+file.  JSON is used instead of TOML because the same document is already used
+for the browser-facing settings, MCP command templates, runtime paths and model
+profiles:
 
 ```text
-backend/apis.local.json
+config.local.json
 ```
 
-The file is ignored by git. Copy `backend/apis.example.json` to
-`backend/apis.local.json` and edit the endpoint, model, wire API, reasoning
-settings, and `api_keys` in that one file. Existing installations using
-`ai_config.local.json` plus `ai_auth.local.json` remain supported as a fallback.
+Copy `config.example.json` to `config.local.json` and edit the endpoint, model,
+wire API, reasoning settings, API keys, paths, hardware MCP and auxiliary
+filesystem MCP definitions there. `config.local.json` is ignored by git. Set
+`ai.external_files_enabled` to `false` to make it fully self-contained; put
+credentials under `ai.api_keys` or use per-profile `api_key_env`. If it is left
+`true`, the legacy `backend/apis.local.json` and `backend/ai_auth.local.json`
+files may still fill missing values. Existing installations using those files
+remain supported.
+
+When no `COCKPIT_CONFIG` is supplied, Dashboard automatically uses
+`config.local.json` when it exists and otherwise falls back to the versioned
+`config.example.json`. `COCKPIT_CONFIG` can still point to any other file.
+
+The auxiliary filesystem MCPs belong in the same `mcp.auxiliary_servers` list:
+
+```json
+{
+  "mcp": {
+    "auxiliary_servers": [
+      {
+        "id": "report-filesystem",
+        "command": "npx",
+        "args": ["--yes", "@modelcontextprotocol/server-filesystem@2026.8.31", "{report_dir}"],
+        "tool_prefix": "report_"
+      },
+      {
+        "id": "capture-filesystem",
+        "command": "npx",
+        "args": ["--yes", "@modelcontextprotocol/server-filesystem@2026.8.31", "{captures_dir}"],
+        "tool_prefix": "capture_",
+        "allowed_tools": ["read_text_file", "read_media_file", "list_directory", "search_files"]
+      }
+    ]
+  }
+}
+```
+
+The capture server remains read-only even when configured in this unified
+file; its allow-list is enforced by Dashboard.
 
 Profiles may use different RKAPI wire formats. Codex-style profiles can use `wire_api: "responses"`; Claude profiles currently use `wire_api: "anthropic_messages"` so Dashboard can read returned `thinking`, `text`, and `tool_use` blocks.
 

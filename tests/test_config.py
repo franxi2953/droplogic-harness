@@ -48,6 +48,87 @@ class CockpitConfigTests(unittest.TestCase):
         self.assertIn("{report_dir}", config.mcp.auxiliary_servers[0].args)
         self.assertEqual(config.mcp.auxiliary_servers[0].allowed_tools, ["read_text_file"])
 
+    def test_primary_config_can_contain_auxiliary_servers_and_model_keys(self) -> None:
+        """A private config can be the only configuration file we need."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.local.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "runs_dir": "private-runs",
+                        "mcp": {
+                            "auxiliary_servers": [
+                                {
+                                    "id": "report-filesystem",
+                                    "command": "npx",
+                                    "args": ["--yes", "server", "{report_dir}"],
+                                    "tool_prefix": "report_",
+                                },
+                                {
+                                    "id": "capture-filesystem",
+                                    "command": "npx",
+                                    "args": ["--yes", "server", "{captures_dir}"],
+                                    "tool_prefix": "capture_",
+                                    "allowed_tools": ["read_text_file", "list_directory"],
+                                },
+                            ]
+                        },
+                        "ai": {
+                            "external_files_enabled": False,
+                            "active_profile": "dgx",
+                            "api_keys": {"dgx": "inline-secret"},
+                            "profiles": [
+                                {
+                                    "id": "dgx",
+                                    "label": "DGX",
+                                    "base_url": "http://dgx.example/v1",
+                                    "model": "dgx-auto",
+                                    "wire_api": "chat_completions",
+                                    "api_key_id": "dgx",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                "os.environ",
+                {
+                    "DASHBOARD_APIS_FILE": str(Path(temp_dir) / "must-not-load.json"),
+                    "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "must-not-load-auth.json"),
+                },
+                clear=True,
+            ):
+                config = load_config(str(path))
+
+        self.assertEqual(config.runs_dir, "private-runs")
+        self.assertEqual(
+            [server.id for server in config.mcp.auxiliary_servers],
+            ["report-filesystem", "capture-filesystem"],
+        )
+        self.assertEqual(config.ai.active_profile, "dgx")
+        self.assertEqual(config.ai.api_key, "inline-secret")
+        self.assertEqual(config.ai.profiles[0].api_key, "inline-secret")
+        self.assertFalse(config.ai.external_files_enabled)
+
+    def test_config_local_is_preferred_when_no_config_path_is_given(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_root = Path(temp_dir)
+            local_config = local_root / "config.local.json"
+            local_config.write_text(json.dumps({"port": 9123}), encoding="utf-8")
+            with patch("backend.config.COCKPIT_ROOT", local_root), patch.dict(
+                "os.environ",
+                {
+                    "COCKPIT_CONFIG": "",
+                    "DASHBOARD_APIS_FILE": str(local_root / "missing-apis.json"),
+                    "DASHBOARD_AI_AUTH": str(local_root / "missing-auth.json"),
+                },
+                clear=True,
+            ):
+                config = load_config()
+        self.assertEqual(config.port, 9123)
+
     def test_claude_cache_settings_from_canonical_config_and_environment(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.json"

@@ -11,7 +11,8 @@ dashboard filters the advertised catalog and rejects non-advertised tool names,
 so the agent cannot call `write_file`, `edit_file`, `move_file`, or directory
 creation through the capture server.
 
-Configure it under `mcp.auxiliary_servers`:
+Configure it under `mcp.auxiliary_servers` in the private unified
+`config.local.json` file (copied from `config.example.json`):
 
 ```json
 {
@@ -22,6 +23,11 @@ Configure it under `mcp.auxiliary_servers`:
   "tool_prefix": "report_"
 }
 ```
+
+Set `ai.external_files_enabled` to `false` when the same file also contains
+the model profiles and `ai.api_keys`. The dashboard prefers `config.local.json`
+automatically when present, while the older split API files remain supported
+for compatibility.
 
 The dashboard prefixes the server tools (`report_read_text_file`,
 `report_write_file`, and so on), records their provenance, and stops the

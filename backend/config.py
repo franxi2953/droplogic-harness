@@ -103,6 +103,11 @@ class AiConfig:
     # Single local source of truth for model endpoints, profiles, and keys.
     ai_config_file: str = "backend/apis.local.json"
     ai_auth_file: str = "backend/ai_auth.local.json"
+    # When false, the primary Cockpit config is self-contained: profiles and
+    # ``api_keys`` are read only from that file (or from per-profile
+    # ``api_key``/``api_key_env`` values).  The legacy split files remain the
+    # default for existing installations.
+    external_files_enabled: bool = True
     active_profile: str | None = None
     profiles: list[AiProfile] = field(default_factory=list)
     # Authoritative dashboard-wide input budget. Every provider profile uses
@@ -192,7 +197,14 @@ class CockpitConfig:
 
 
 def load_config(path: str | None = None) -> CockpitConfig:
-    config_path = Path(path or os.environ.get("COCKPIT_CONFIG", "config.example.json"))
+    configured_path = path or os.environ.get("COCKPIT_CONFIG")
+    if configured_path:
+        config_path = Path(configured_path)
+    else:
+        # A private full configuration is preferred when present.  Keep the
+        # versioned example as a zero-setup fallback for existing installs.
+        local_path = COCKPIT_ROOT / "config.local.json"
+        config_path = local_path if local_path.exists() else COCKPIT_ROOT / "config.example.json"
     if not config_path.is_absolute():
         config_path = COCKPIT_ROOT / config_path
     raw = load_json(config_path)
@@ -255,6 +267,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
             api_key=ai_raw.get("api_key"),
             ai_config_file=str(ai_raw.get("ai_config_file", "backend/apis.local.json")),
             ai_auth_file=str(ai_raw.get("ai_auth_file", "backend/ai_auth.local.json")),
+            external_files_enabled=bool(ai_raw.get("external_files_enabled", True)),
             active_profile=ai_raw.get("active_profile") or ai_raw.get("active_profile_id"),
             profiles=[
                 parse_ai_profile(item)
@@ -315,6 +328,12 @@ def load_config(path: str | None = None) -> CockpitConfig:
             max_audio_bytes=int(speech_raw.get("max_audio_bytes", 25_000_000)),
         ),
     )
+    # Inline credentials are supported for a single, private configuration
+    # file.  They are applied before the optional legacy files so that the
+    # latter can still fill missing keys without replacing explicit values.
+    inline_keys = ai_raw.get("api_keys") if isinstance(ai_raw, dict) else None
+    if isinstance(inline_keys, dict):
+        apply_ai_auth(cfg.ai, {"api_keys": inline_keys})
     apply_dashboard_ai_files(cfg.ai)
     apply_env_overrides(cfg)
     finalize_ai_profiles(cfg.ai)
@@ -351,6 +370,8 @@ def parse_ai_profile(raw: dict[str, Any]) -> AiProfile:
 
 
 def apply_dashboard_ai_files(ai: AiConfig) -> None:
+    if not ai.external_files_enabled:
+        return
     explicit_config_path = os.environ.get("DASHBOARD_APIS_FILE") or os.environ.get("DASHBOARD_AI_CONFIG")
     config_path = resolve_dashboard_path(
         explicit_config_path or ai.ai_config_file,
