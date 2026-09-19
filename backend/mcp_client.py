@@ -116,11 +116,11 @@ class McpStdioClient:
             ready = asyncio.get_running_loop().create_future()
             self._stop_requested = asyncio.Event()
             self._lifecycle_task = asyncio.create_task(self._run_session(ready), name="dashboard-mcp-session")
-            # An agent turn ending/cancelling must not own or cancel the stdio
-            # task group. Its enter and exit also need to run in the same task.
+            # Agent-turn cancellation must not cancel or inherit ownership of
+            # the long-lived stdio task group.
             await asyncio.shield(ready)
 
-    async def _run_session(self, ready) -> None:
+    async def _run_session(self, ready: asyncio.Future) -> None:
         try:
             env = os.environ.copy()
             env.update(self.env)
@@ -141,12 +141,20 @@ class McpStdioClient:
                 read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
                 session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=None))
                 await session.initialize()
-            except BaseException:
-                await stack.aclose()
-                raise
-            self._stack = stack
-            self._session = session
-            self._connection_generation += 1
+                self._stack = stack
+                self._session = session
+                self._connection_generation += 1
+                ready.set_result(None)
+                await self._stop_requested.wait()
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            elif not isinstance(exc, asyncio.CancelledError):
+                import logging
+                logging.getLogger(__name__).exception("MCP session lifecycle failed")
+        finally:
+            self._session = None
+            self._stack = None
 
     async def stop(self) -> None:
         async with self._lock:
@@ -155,6 +163,7 @@ class McpStdioClient:
             if self._lifecycle_task is not None:
                 await asyncio.shield(self._lifecycle_task)
             self._lifecycle_task = None
+            self._stop_requested = None
 
     async def call_tool(
         self,
@@ -203,7 +212,9 @@ class McpStdioClient:
                     # failure: it may already have reached the hardware. Detach
                     # the dead session and require an explicit recovery decision.
                     await self._mark_stale_connection(error, during=f"tool:{name}")
-                raise
+                raise RuntimeError(
+                    f"MCP {name} failed: {type(error).__name__}: {str(error) or repr(error)}"
+                ) from error
             finished = time.perf_counter()
         timing = {
             "mcp_lock_wait_seconds": round(max(0.0, acquired - started), 4),

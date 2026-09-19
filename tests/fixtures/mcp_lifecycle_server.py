@@ -1,5 +1,8 @@
 """Hardware-free stdio server used to verify real MCP task ownership."""
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP
+except ModuleNotFoundError:  # MCP SDK 2.x renamed FastMCP.
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 server = FastMCP("session-lifetime-test")
 

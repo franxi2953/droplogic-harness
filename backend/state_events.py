@@ -10,11 +10,13 @@ import asyncio
 import copy
 import json
 import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .tool_payloads import compact_tool_payload, replace_mcp_text_payload
+from .atomic_state import write_atomic_text
 
 
 STATE_SOURCES = {
@@ -40,6 +42,7 @@ START_TO_SOURCE = {
     "execute_segment_to_breakpoint": "execution_wait",
     "start_temperature_routine": "temperature_routine",
     "start_melting_curve_capture": "melting_curve",
+    "resume_melting_curve_capture": "melting_curve",
 }
 
 CONDITION_OPS = {"eq", "ne", "gt", "gte", "lt", "lte", "changed"}
@@ -106,7 +109,7 @@ def observed_state(source: str, payload: dict) -> dict:
             "is_executing", "current_frame", "total_frames", "frame_delay", "breakpoint_reached",
             "reason", "error", "cancel_requested", "timed_out", "current_step_index",
             "completed_steps", "requested_steps", "active_step", "last_sample", "last_frame",
-            "target_frame", "method", "executor_status", "finished_at")
+            "target_frame", "method", "executor_status", "finished_at", "paused", "pause_requested")
     state = {key: copy.deepcopy(payload[key]) for key in keys if key in payload}
     if isinstance(state.get("last_frame"), dict):
         state["last_frame"] = {k: state["last_frame"].get(k) for k in ("index", "error")}
@@ -125,7 +128,7 @@ def terminal_outcome(source: str, state: dict) -> dict | None:
                 "completed": complete and not bool(error), "reason": reason, "error": error}
     if source in {"execution_wait", "temperature_routine", "melting_curve", "planning"} and state.get("running") is False:
         return {"ok": state.get("ok") is True, "completed": state.get("completed") is True,
-                "reason": state.get("reason") or ("cancelled" if state.get("cancel_requested") else "completed" if state.get("ok") is True else "failed"),
+                "reason": state.get("reason") or ("paused" if state.get("paused") else "cancelled" if state.get("cancel_requested") else "completed" if state.get("completed") is True else "failed"),
                 "error": state.get("error")}
     return None
 
@@ -155,6 +158,8 @@ class StateEventsMixin:
         self._state_event_task: asyncio.Task | None = None
         self._wakeup_outbox: dict[str, dict] = {}
         self._state_monitor_lock = asyncio.Lock()
+        self._event_persist_lock = threading.Lock()
+        self._event_persisted_content = None
 
     def _event_state_path(self) -> Path:
         return self.recorder.runs_dir / ".event-observers.json"
@@ -162,18 +167,23 @@ class StateEventsMixin:
     def persist_event_observers(self) -> None:
         if not hasattr(self, "_state_monitors"):
             return
-        subscriptions = [{k: v for k, v in s.items() if k != "websocket"} for s in self._event_wakeups.values()]
-        payload = {"version": 1, "monitors": list(self._state_monitors.values()),
-                   "subscriptions": subscriptions, "outbox": self._wakeup_outbox}
-        path = self._event_state_path()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=True, default=str), encoding="utf-8")
-        tmp.replace(path)
+        with self._event_persist_lock:
+            subscriptions = [{k: v for k, v in s.items() if k != "websocket"} for s in self._event_wakeups.values()]
+            payload = {"version": 1, "monitors": list(self._state_monitors.values()),
+                       "subscriptions": subscriptions, "outbox": self._wakeup_outbox}
+            path = self._event_state_path()
+            encoded = json.dumps(payload, ensure_ascii=True, default=str)
+            if self._event_persisted_content == (path, encoded) and path.exists():
+                return
+            write_atomic_text(path, encoded)
+            # Cache only successful commits; a failed write is retried next tick.
+            self._event_persisted_content = (path, encoded)
 
     async def restore_event_observers(self) -> None:
         path = self._event_state_path()
         if path.exists():
             payload = json.loads(path.read_text(encoding="utf-8"))
+            self._event_persisted_content = (path, json.dumps(payload, ensure_ascii=True, default=str))
             self._state_monitors = {m["operation_id"]: m for m in payload.get("monitors", [])}
             self._event_wakeups = {s["subscription_id"]: {**s, "websocket": None} for s in payload.get("subscriptions", [])}
             self._wakeup_outbox = payload.get("outbox", {})
@@ -339,7 +349,6 @@ class StateEventsMixin:
                     payload = samples[key]
                     if not isinstance(payload, dict):
                         raise RuntimeError("Status returned no object")
-                    await self.observe_monitor(monitor, payload)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -347,6 +356,10 @@ class StateEventsMixin:
                     monitor["next_probe_at"] = now + min(30, 2 ** monitor["errors"])
                     if monitor["errors"] >= 3:
                         await self.fail_monitor(monitor, "status_unavailable", str(exc))
+                    continue
+                # Persistence/dispatch failures are not MCP probe failures.
+                # Do not discard healthy monitors as "status_unavailable".
+                await self.observe_monitor(monitor, payload)
         self.persist_event_observers()
 
     async def state_event_loop(self) -> None:
