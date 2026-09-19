@@ -12,6 +12,25 @@ from backend.server import attach_saved_model_contexts, resolve_run_artifact_pat
 
 
 class RunArtifactPathTests(unittest.TestCase):
+    def test_custom_capture_root_requires_recorded_reference(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runs, run_id, run_dir = self.make_run(root)
+            captures = root / "custom-images"
+            captures.mkdir()
+            image = captures / "image.png"
+            image.write_bytes(b"image")
+            with self.assertRaises(ValueError):
+                resolve_run_artifact_path(runs, run_id, "", str(image), captures_dir=str(captures))
+            self.write_events(run_dir, {"type": "mcp_tool_result", "result": {"artifact": {"absolute_path": str(image)}}})
+            self.assertEqual(resolve_run_artifact_path(runs, run_id, "", str(image), captures_dir=str(captures)), image.resolve())
+            # Neither traversal nor a symlink grants access to files outside roots.
+            outside = root / "secret.txt"
+            outside.write_text("private")
+            self.write_events(run_dir, {"type": "mcp_tool_result", "result": {"artifact": {"absolute_path": str(outside)}}})
+            with self.assertRaises(ValueError):
+                resolve_run_artifact_path(runs, run_id, "", str(outside), captures_dir=str(captures))
+
     def make_run(self, root: Path) -> tuple[Path, str, Path]:
         runs_dir = root / "runs"
         run_id = "run-1"

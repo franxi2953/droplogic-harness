@@ -1660,6 +1660,21 @@ class AiProvider:
                         "reset_reason": session.reset_reason if session else None}
         messages = deepcopy(session.messages) if reused else initial_messages(history)
         session_meta["removed_historical_state_copies"] = remove_historical_state_copies(messages)
+        # A completed turn ends with its assistant response. Its preceding user
+        # message was the final cacheable boundary of the last request. Restore
+        # that exact boundary before appending the wakeup, including after disk
+        # restore, instead of relying on a compatible provider's lookback.
+        previous_boundary: int | None = None
+        if (self.config.anthropic_cache_mode != "static_prefix"
+                and reused and messages[-1].get("role") == "assistant"
+                and not session_meta["removed_historical_state_copies"]):
+            previous_boundary = next(
+                (i for i in range(len(messages) - 2, -1, -1)
+                 if messages[i].get("role") == "user" and messages[i].get("content")
+                 and messages[i]["content"][-1].get("type") in {"text", "tool_result"}),
+                None,
+            )
+        session_meta["restored_cache_boundary"] = previous_boundary
         if reused:
             continuation = {"type": "text", "text": request_context_message(prompt)["content"]}
             if messages[-1]["role"] == "user":
@@ -1675,7 +1690,6 @@ class AiProvider:
                     raise RuntimeError("Cannot checkpoint Claude tool execution safely: " + session.persistence_error)
 
         anthropic_tools = sorted(mcp_tools_to_anthropic_tools(tools), key=lambda tool: tool["name"])
-        previous_boundary: int | None = None
         round_index = 0
         compaction_count = 0
         low_reuse_streak = 0
@@ -1715,6 +1729,7 @@ class AiProvider:
                     guide_text=selected_guides,
                     ttl=self.config.anthropic_cache_ttl, previous_boundary=previous_boundary,
                     automatic=self.config.anthropic_cache_mode == "automatic",
+                    static_prefix=self.config.anthropic_cache_mode == "static_prefix",
                 )
                 apply_anthropic_options(result, self.config)
                 return result
@@ -1797,6 +1812,7 @@ class AiProvider:
                             "cache_low_reuse_warning": cost_guard_active})
             metrics["anthropic_context"] = dict(session_meta)
             metrics["cache_prefix"] = cache_prefix_metrics(payload)
+            metrics["cache_prefix"]["previous_boundary_message_index"] = previous_boundary
             metrics["context_layout"] = {"policy": CACHE_POLICY,
                                          "current_state_chars": len(current_state_message(current)["content"]),
                                          "selected_guide_chars": len(selected_guides),
@@ -1824,7 +1840,7 @@ class AiProvider:
             if max_tool_rounds is not None and round_index >= max_tool_rounds:
                 pending_calls = calls
                 break
-            previous_boundary = len(messages) - 1
+            previous_boundary = None if self.config.anthropic_cache_mode == "static_prefix" else len(messages) - 1
             messages.append(deepcopy(anthropic_assistant_message(data)))
             save_transcript(complete=False)
             tool_results = []

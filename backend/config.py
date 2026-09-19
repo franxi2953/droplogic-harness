@@ -24,6 +24,10 @@ def expand_path(value: str | None) -> str | None:
 def load_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
+    if path.suffix.lower() == ".toml":
+        import tomllib
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
     with path.open("r", encoding="utf-8-sig") as handle:
         return json.load(handle)
 
@@ -49,23 +53,6 @@ class McpConfig:
             "DROPLOGIC_LOG_DIR": "%LOCALAPPDATA%/DropLogic/logs",
         }
     )
-    # Optional non-hardware MCP servers.  These are kept separate from the
-    # BoxMini transport so a report/filesystem process can never inherit the
-    # hardware session or its lifecycle.  Paths in args/env may contain the
-    # runtime placeholders ``{run_id}``, ``{run_dir}`` and ``{report_dir}``.
-    auxiliary_servers: list["AuxiliaryMcpConfig"] = field(default_factory=list)
-
-
-@dataclass
-class AuxiliaryMcpConfig:
-    id: str
-    command: str
-    args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
-    cwd: str | None = None
-    enabled: bool = True
-    tool_prefix: str = "report_"
-    allowed_tools: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -187,6 +174,9 @@ class CockpitConfig:
     host: str = "127.0.0.1"
     port: int = 8787
     runs_dir: str = "runs"
+    logs_dir: str | None = None
+    runtime_dir: str = "runtime"
+    captures_dir: str = field(default_factory=lambda: str(Path.home() / "Documents" / "DropLogic" / "captures"))
     live_frame_interval_seconds: float = 0.33
     live_scene_interval_seconds: float = 0.1
     live_streamer_interval_seconds: float = 0.12
@@ -203,8 +193,9 @@ def load_config(path: str | None = None) -> CockpitConfig:
     else:
         # A private full configuration is preferred when present.  Keep the
         # versioned example as a zero-setup fallback for existing installs.
-        local_path = COCKPIT_ROOT / "config.local.json"
-        config_path = local_path if local_path.exists() else COCKPIT_ROOT / "config.example.json"
+        config_path = next((COCKPIT_ROOT / name for name in
+                            ("config.toml", "config.local.json", "config.example.toml")
+                            if (COCKPIT_ROOT / name).exists()), COCKPIT_ROOT / "config.example.toml")
     if not config_path.is_absolute():
         config_path = COCKPIT_ROOT / config_path
     raw = load_json(config_path)
@@ -212,30 +203,6 @@ def load_config(path: str | None = None) -> CockpitConfig:
     mcp_raw = raw.get("mcp", {}) if isinstance(raw, dict) else {}
     ai_raw = raw.get("ai", {}) if isinstance(raw, dict) else {}
     speech_raw = raw.get("speech", {}) if isinstance(raw, dict) else {}
-    auxiliary_servers: list[AuxiliaryMcpConfig] = []
-    raw_auxiliary = mcp_raw.get("auxiliary_servers", [])
-    if isinstance(raw_auxiliary, list):
-        for item in raw_auxiliary:
-            if not isinstance(item, dict):
-                continue
-            server_id = str(item.get("id") or "").strip()
-            command = str(item.get("command") or "").strip()
-            if not server_id or not command:
-                continue
-            auxiliary_servers.append(
-                AuxiliaryMcpConfig(
-                    id=server_id,
-                    command=command,
-                    args=[str(value) for value in item.get("args", [])],
-                    env={str(key): str(value) for key, value in item.get("env", {}).items()}
-                    if isinstance(item.get("env", {}), dict)
-                    else {},
-                    cwd=str(item["cwd"]) if item.get("cwd") else None,
-                    enabled=bool(item.get("enabled", True)),
-                    tool_prefix=str(item.get("tool_prefix") or "report_"),
-                    allowed_tools=[str(value) for value in item.get("allowed_tools", [])],
-                )
-            )
     cfg = CockpitConfig(
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8787)),
@@ -248,7 +215,6 @@ def load_config(path: str | None = None) -> CockpitConfig:
             command=str(mcp_raw.get("command", "py")),
             args=[str(item) for item in mcp_raw.get("args", McpConfig().args)],
             env={str(k): str(v) for k, v in mcp_raw.get("env", McpConfig().env).items()},
-            auxiliary_servers=auxiliary_servers,
         ),
         ai=AiConfig(
             enabled=bool(ai_raw.get("enabled", True)),
@@ -336,8 +302,49 @@ def load_config(path: str | None = None) -> CockpitConfig:
         apply_ai_auth(cfg.ai, {"api_keys": inline_keys})
     apply_dashboard_ai_files(cfg.ai)
     apply_env_overrides(cfg)
+    apply_output_paths(cfg, raw.get("paths", {}), config_path.parent)
     finalize_ai_profiles(cfg.ai)
     return cfg
+
+
+def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) -> None:
+    """Resolve operator output destinations once, before starting any process.
+
+    TOML/JSON path-table values override legacy output environment settings.
+    This does not load DropLogic or give agents access to these directories.
+    """
+    def absolute(value):
+        path = Path(expand_path(str(value)) or str(value))
+        return str((path if path.is_absolute() else base / path).resolve())
+
+    dashboard = paths.get("dashboard", {})
+    droplogic = paths.get("droplogic", {})
+    for name, values, allowed in (
+        ("dashboard", dashboard, {"root", "runs", "logs", "runtime"}),
+        ("droplogic", droplogic, {"root", "captures", "logs", "runtime"}),
+    ):
+        if not isinstance(values, dict) or set(values) - allowed:
+            raise ValueError(f"Invalid paths.{name}; allowed keys: {sorted(allowed)}")
+    dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
+    for key in ("runs", "logs", "runtime"):
+        value = dashboard.get(key)
+        if value is not None or dash_root:
+            setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
+    # Scene producer and consumer must share the very same path.
+    if dashboard.get("runtime") is not None or dash_root:
+        cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
+    env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
+                 "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
+    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else None
+    for key, env_name in env_names.items():
+        if key in droplogic:
+            cfg.mcp.env[env_name] = absolute(droplogic[key])
+        elif drop_root and key != "root":
+            cfg.mcp.env[env_name] = str(Path(drop_root) / key)
+    # An explicit logs directory supersedes an inherited per-file override.
+    if drop_root or "logs" in droplogic:
+        cfg.mcp.env["DROPLOGIC_LOG_FILE"] = str(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]) / "droplogic_debug.log")
+    cfg.captures_dir = cfg.mcp.env.get("DROPLOGIC_CAPTURE_ROOT") or os.environ.get("DROPLOGIC_CAPTURE_ROOT") or cfg.captures_dir
 
 
 def parse_ai_profile(raw: dict[str, Any]) -> AiProfile:
@@ -696,7 +703,9 @@ def select_ai_profile(
         if raise_on_missing:
             raise ValueError(f"AI profile not found: {profile_id}")
         return active_ai_profile_public(ai)
-    resolve_ai_profile(profile, ai)
+    # finalize_ai_profiles resolves shared defaults once, before active runtime
+    # fields change. Resolving again here leaks the previous model's settings
+    # (notably chat_template_kwargs) into a newly selected profile.
     ai.active_profile = profile.id
     ai.base_url = profile.base_url
     ai.model = profile.model

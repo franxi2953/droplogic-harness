@@ -1710,6 +1710,10 @@ function renderConversation() {
     const li = document.createElement("li");
     if (event.level) li.classList.add(event.level);
     li.classList.add(...conversationClass(event).split(/\s+/).filter(Boolean));
+    if (event.type === "mcp_tool_call" || event.type === "mcp_tool_result" || event.type === "dashboard_tool_call" || event.type === "dashboard_tool_result") {
+      li.dataset.toolCategory = toolConversationCategory(event);
+      li.appendChild(toolCategoryBadge(event));
+    }
     if (event._newThinkingSegment) li.classList.add("new-thinking-segment");
     const contextBadge = contextBadgeForEvent(event);
     if (contextBadge) li.appendChild(contextBadge);
@@ -1850,6 +1854,7 @@ function isConversationEvent(item) {
     "mcp_tool_result",
     "mcp_started",
     "mcp_stopped",
+    "mcp_connection_stale",
     "live_poll_error",
     "ui_error",
   ].includes(item.type);
@@ -2020,6 +2025,7 @@ function summarize(event) {
   if (event.type === "agent_provider_retry") return providerRetrySummary(event);
   if (event.type === "mcp_tool_call") return `${event.tool} ${JSON.stringify(event.arguments || {})}`;
   if (event.type === "mcp_tool_result") return `${event.tool}: ${event.ok ? "ok" : "error"}`;
+  if (event.type === "mcp_connection_stale") return `MCP connection stale (${event.reason || "closed transport"})`;
   if (event.type === "mcp_started") return event.command || "";
   if (event.message) return event.message;
   const copy = { ...event };
@@ -2057,12 +2063,13 @@ function conversationTitle(event) {
   if (event.type === "agent_provider_retry") return "provider retry";
   if (event.type === "agent_finished") return "agent";
   if (event.type === "agent_message") return "agent";
-  if (event.type === "mcp_tool_call") return `tool call: ${event.tool}`;
-  if (event.type === "mcp_tool_result") return `tool result: ${event.tool}`;
-  if (event.type === "dashboard_tool_call") return `dashboard tool call: ${event.tool}`;
-  if (event.type === "dashboard_tool_result") return `dashboard tool result: ${event.tool}`;
+  if (event.type === "mcp_tool_call") return `${toolConversationCategory(event)} call: ${event.tool}`;
+  if (event.type === "mcp_tool_result") return `${toolConversationCategory(event)} result: ${event.tool}`;
+  if (event.type === "dashboard_tool_call") return `${toolConversationCategory(event)} call: ${event.tool}`;
+  if (event.type === "dashboard_tool_result") return `${toolConversationCategory(event)} result: ${event.tool}`;
   if (event.type === "mcp_started") return "mcp started";
   if (event.type === "mcp_stopped") return "mcp stopped";
+  if (event.type === "mcp_connection_stale") return "mcp stale";
   return event.type || "event";
 }
 
@@ -2153,6 +2160,24 @@ function toggleGoalPaused() {
     type: goal.status === "paused" ? "goal_resume" : "goal_pause",
     run_id: state.selectedRunId || state.status?.run_id || "",
   });
+}
+
+function toolConversationCategory(event) {
+  const via = String(event?.via || event?.tool_invocation_origin || "").toLowerCase();
+  if (event?.type === "dashboard_tool_call" || event?.type === "dashboard_tool_result" || via.includes("dashboard")) {
+    return via.includes("user") ? "User tool" : "Dashboard tool";
+  }
+  if (via === "agent" || via.includes("model") || via.includes("qwen") || via.includes("claude")) return "Agent tool";
+  if (via.includes("proxy")) return "MCP proxy tool";
+  return "Tool";
+}
+
+function toolCategoryBadge(event) {
+  const badge = document.createElement("span");
+  badge.className = "tool-category-badge";
+  badge.textContent = toolConversationCategory(event);
+  badge.setAttribute("aria-label", `Category: ${badge.textContent}`);
+  return badge;
 }
 
 function clearGoal() {

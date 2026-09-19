@@ -86,7 +86,6 @@ async def run_proxy(config_path: str | None = None) -> None:
         result = await app.mcp.list_tools()
         await app.record_mcp_connection_event(via="cockpit_proxy", tool="list_tools")
         tools = [types.Tool.model_validate(item) for item in result.get("tools", [])]
-        tools.extend(types.Tool.model_validate(item) for item in await app.auxiliary_agent_tools(app.recorder.run_id))
         tools.extend(types.Tool.model_validate(item) for item in report_tools())
         return tools
 
@@ -117,8 +116,6 @@ async def run_proxy(config_path: str | None = None) -> None:
         try:
             if name == REPORT_GENERATE_TOOL:
                 result = generate_run_report(app.recorder.run_dir, app.recorder.run_id)
-            elif name in getattr(app, "_auxiliary_tool_routes", {}):
-                result = await app.call_auxiliary_mcp_tool(name, arguments)
             elif mcp_auto_started and actual_name in MCP_STATEFUL_EXECUTION_TOOLS:
                 result = app.mcp_runtime_restarted_result(actual_name, via="cockpit_proxy")
             else:
@@ -194,7 +191,7 @@ async def run_proxy(config_path: str | None = None) -> None:
     ws_server = None
     live_ws_server = None
     try:
-        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir)
+        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir, captures_dir=getattr(config, "captures_dir", None))
         ws_port = config.port + 1
         live_ws_port = config.port + 2
         ws_server = await websockets.serve(
@@ -218,9 +215,6 @@ async def run_proxy(config_path: str | None = None) -> None:
             )
     finally:
         await app.stop_live_polling()
-        stop_auxiliary = getattr(app, "stop_auxiliary_mcps", None)
-        if stop_auxiliary is not None:
-            await stop_auxiliary()
         await app.mcp.stop()
         for active_server in (ws_server, live_ws_server):
             if active_server is not None:
@@ -235,7 +229,7 @@ async def run_proxy(config_path: str | None = None) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the DropLogic Dashboard MCP proxy.")
-    parser.add_argument("--config", help="Path to cockpit config JSON.")
+    parser.add_argument("--config", help="Path to dashboard configuration (TOML or JSON).")
     return parser.parse_args()
 
 

@@ -32,10 +32,75 @@ class McpStdioClient:
         self._lock = asyncio.Lock()
         self._exclusive_call_lock = asyncio.Lock()
         self._call_semaphore = asyncio.Semaphore(8)
+        # A stdio ClientSession can remain non-None after its transport has
+        # been closed.  Keep a small amount of connection telemetry so the
+        # dashboard can distinguish a real start from stale-channel recovery.
+        self._connection_generation = 0
+        self._stale_transport_count = 0
+        self._last_connection_event: dict[str, Any] | None = None
 
     @property
     def running(self) -> bool:
         return self._session is not None
+
+    @property
+    def connection_generation(self) -> int:
+        return self._connection_generation
+
+    @property
+    def stale_transport_count(self) -> int:
+        return self._stale_transport_count
+
+    def consume_connection_event(self) -> dict[str, Any] | None:
+        event = self._last_connection_event
+        self._last_connection_event = None
+        return event
+
+    @staticmethod
+    def _is_closed_resource_error(error: BaseException) -> bool:
+        """Recognise anyio/MCP closed transports without importing anyio.
+
+        The dashboard is also shipped in environments where the MCP optional
+        dependencies are installed only at runtime.  Checking the stable
+        exception name/module keeps this client importable there while still
+        catching wrapped ``ClosedResourceError`` instances.
+        """
+        current: BaseException | None = error
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            name = type(current).__name__
+            module = type(current).__module__
+            if name == "ClosedResourceError" or module.endswith(".streams.memory") and name == "ClosedResourceError":
+                return True
+            current = current.__cause__ or current.__context__
+        return False
+
+    async def _mark_stale_connection(self, error: BaseException, *, during: str) -> None:
+        """Detach a dead transport without starting a replacement process.
+
+        Starting a fresh DropLogic MCP process is not a transparent transport
+        retry for BoxMini: its in-memory runtime has no knowledge of the
+        loaded system, plan, or physical stage position.  Recovery therefore
+        stops at recording the stale channel; the caller must explicitly
+        decide how to restore/reinitialize hardware.
+        """
+        close_error: BaseException | None = None
+        try:
+            await self.stop()
+        except Exception as cleanup_error:
+            close_error = cleanup_error
+        self._stale_transport_count += 1
+        self._last_connection_event = {
+            "reason": "closed_resource",
+            "during": during,
+            "error_type": type(error).__name__,
+            "error": str(error),
+            "close_error": str(close_error) if close_error else None,
+            "connection_generation": self._connection_generation,
+            "stale_transport_count": self._stale_transport_count,
+            "replacement_started": False,
+        }
 
     def command_line(self) -> str:
         return " ".join([self.command, *self.args])
@@ -68,6 +133,7 @@ class McpStdioClient:
                 raise
             self._stack = stack
             self._session = session
+            self._connection_generation += 1
 
     async def stop(self) -> None:
         async with self._lock:
@@ -116,11 +182,19 @@ class McpStdioClient:
                 if read_timeout_seconds is not None
                 else None
             )
-            result = await self._session.call_tool(
-                name,
-                arguments or {},
-                read_timeout_seconds=timeout,
-            )
+            try:
+                result = await self._session.call_tool(
+                    name,
+                    arguments or {},
+                    read_timeout_seconds=timeout,
+                )
+            except Exception as error:
+                if self._is_closed_resource_error(error):
+                    # Never replay a stateful tool after an uncertain transport
+                    # failure: it may already have reached the hardware. Detach
+                    # the dead session and require an explicit recovery decision.
+                    await self._mark_stale_connection(error, during=f"tool:{name}")
+                raise
             finished = time.perf_counter()
         timing = {
             "mcp_lock_wait_seconds": round(max(0.0, acquired - started), 4),
@@ -136,18 +210,27 @@ class McpStdioClient:
             try:
                 result = await self._session.list_tools()
             except Exception as first_error:
-                # A just-reconnected stdio channel can reject one catalog request while
-                # remaining usable. Retry once on the same session; never restart MCP
-                # here because it may own live hardware state.
-                await asyncio.sleep(0.1)
-                try:
-                    result = await self._session.list_tools()
-                except Exception as retry_error:
+                if self._is_closed_resource_error(first_error):
+                    await self._mark_stale_connection(first_error, during="list_tools")
                     raise RuntimeError(
-                        "MCP tool catalog request failed twice; the MCP connection may be stale. "
-                        f"first={type(first_error).__name__}({first_error!r}), "
-                        f"retry={type(retry_error).__name__}({retry_error!r})"
-                    ) from retry_error
+                        "MCP tool catalog transport closed before the catalog was read. "
+                        "No replacement MCP process was started because that would lose the "
+                        "in-memory DropLogic/BoxMini state; inspect mcp.stderr.log and recover "
+                        "the runtime explicitly before issuing hardware tools. "
+                        f"error={type(first_error).__name__}({first_error!r})"
+                    ) from first_error
+                else:
+                    # A transient catalog failure on an otherwise healthy
+                    # session can still be retried without disturbing hardware.
+                    await asyncio.sleep(0.1)
+                    try:
+                        result = await self._session.list_tools()
+                    except Exception as retry_error:
+                        raise RuntimeError(
+                            "MCP tool catalog request failed twice; the MCP connection may be stale. "
+                            f"first={type(first_error).__name__}({first_error!r}), "
+                            f"retry={type(retry_error).__name__}({retry_error!r})"
+                        ) from retry_error
         return mcp_result_to_json(result)
 
 

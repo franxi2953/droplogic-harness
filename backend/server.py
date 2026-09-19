@@ -334,11 +334,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             args=config.mcp.args,
             env=config.mcp.env,
             cwd=str(DROPLOGIC_ROOT),
-            errlog_path=str(runs_dir / "mcp.stderr.log"),
+            errlog_path=str(Path(config.logs_dir or runs_dir) / "mcp.stderr.log"),
         )
-        self._auxiliary_mcps: dict[str, McpStdioClient] = {}
-        self._auxiliary_run_ids: dict[str, str] = {}
-        self._auxiliary_tool_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[Any] = set()
         self.live_clients: set[Any] = set()
         self._client_send_locks: dict[Any, asyncio.Lock] = {}
@@ -4517,8 +4514,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     message="Hardware MCP catalog unavailable; continuing with non-hardware tools.",
                     via="agent",
                 )
-            auxiliary_tools = await self.auxiliary_agent_tools(target_run_id)
-            tools.extend(auxiliary_tools)
             tools.extend(report_tools())
             # These are dashboard orchestration tools, deliberately kept
             # separate from the hardware/MCP catalog.  They let the model
@@ -5025,126 +5020,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.start_next_queued_agent_prompt()
                 await self.broadcast_json({"type": "status", "status": self.status()})
 
-    def _auxiliary_values(self, run_id: str) -> dict[str, str]:
-        run_dir = self._selected_recorder.open_run(run_id).run_dir
-        report_dir = run_dir / "artifacts" / "report"
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return {
-            "run_id": run_id,
-            "run_dir": str(run_dir),
-            "report_dir": str(report_dir),
-            "captures_dir": str(Path.home() / "Documents" / "DropLogic" / "captures"),
-        }
-
-    @staticmethod
-    def _format_auxiliary(value: str, values: dict[str, str]) -> str:
-        try:
-            return value.format(**values)
-        except (KeyError, ValueError):
-            # Configuration errors are reported at startup/turn time rather
-            # than silently passing an unresolved path to a child process.
-            return value
-
-    async def auxiliary_agent_tools(self, run_id: str) -> list[dict[str, Any]]:
-        """Start configured non-hardware MCPs and expose prefixed tools."""
-        tools: list[dict[str, Any]] = []
-        self._auxiliary_tool_routes = {}
-        values = self._auxiliary_values(run_id)
-        for spec in self.config.mcp.auxiliary_servers:
-            if not spec.enabled:
-                continue
-            try:
-                client = self._auxiliary_mcps.get(spec.id)
-                if client is not None and self._auxiliary_run_ids.get(spec.id) != run_id:
-                    await client.stop()
-                    client = None
-                if client is None:
-                    args = [self._format_auxiliary(item, values) for item in spec.args]
-                    env = {
-                        key: self._format_auxiliary(value, values)
-                        for key, value in spec.env.items()
-                    }
-                    cwd = self._format_auxiliary(spec.cwd, values) if spec.cwd else None
-                    if cwd and not Path(cwd).is_absolute():
-                        cwd = str(COCKPIT_ROOT / cwd)
-                    client = McpStdioClient(
-                        command=spec.command,
-                        args=args,
-                        env=env,
-                        cwd=cwd,
-                        errlog_path=str(Path(values["run_dir"]) / f"{spec.id}.stderr.log"),
-                    )
-                    self._auxiliary_mcps[spec.id] = client
-                    self._auxiliary_run_ids[spec.id] = run_id
-                if not client.running:
-                    await client.start()
-                    await self.record(
-                        "auxiliary_mcp_started",
-                        server_id=spec.id,
-                        run_id=run_id,
-                        command=" ".join([spec.command, *[self._format_auxiliary(item, values) for item in spec.args]]),
-                        via="agent",
-                    )
-                result = await client.list_tools()
-                prefix = spec.tool_prefix or f"{spec.id}_"
-                if not prefix.endswith("_"):
-                    prefix += "_"
-                for item in result.get("tools", []) if isinstance(result, dict) else []:
-                    if not isinstance(item, dict) or not str(item.get("name") or "").strip():
-                        continue
-                    original_name = str(item["name"])
-                    if spec.allowed_tools and original_name not in spec.allowed_tools:
-                        continue
-                    exposed = dict(item)
-                    exposed["name"] = f"{prefix}{original_name}"
-                    exposed["description"] = (
-                        f"Report sandbox MCP ({spec.id}). "
-                        + str(item.get("description") or "")
-                    ).strip()
-                    tools.append(exposed)
-                    self._auxiliary_tool_routes[exposed["name"]] = (spec.id, original_name)
-            except Exception as exc:
-                await self.record(
-                    "auxiliary_mcp_error",
-                    level="warning",
-                    server_id=spec.id,
-                    run_id=run_id,
-                    error=exception_diagnostic(exc),
-                    message="Optional report MCP unavailable; hardware MCP remains isolated.",
-                    via="agent",
-                )
-        return tools
-
-    async def call_auxiliary_mcp_tool(self, exposed_tool: str, arguments: dict[str, Any]) -> Any:
-        route = self._auxiliary_tool_routes.get(exposed_tool)
-        if route is None:
-            return {"ok": False, "isError": True, "error": f"Unknown auxiliary tool: {exposed_tool}"}
-        server_id, original_tool = route
-        client = self._auxiliary_mcps.get(server_id)
-        if client is None or not client.running:
-            return {
-                "ok": False,
-                "isError": True,
-                "error": f"Auxiliary MCP {server_id} is not running.",
-            }
-        try:
-            result = await client.call_tool(original_tool, arguments, read_timeout_seconds=120)
-            return result
-        except Exception as exc:
-            return {"ok": False, "isError": True, "error": exception_diagnostic(exc)}
-
-    async def stop_auxiliary_mcps(self) -> None:
-        for server_id, client in list(self._auxiliary_mcps.items()):
-            try:
-                await client.stop()
-            finally:
-                self._auxiliary_mcps.pop(server_id, None)
-                self._auxiliary_run_ids.pop(server_id, None)
-        self._auxiliary_tool_routes = {}
-
     async def call_agent_mcp_tool(self, tool: str, call_arguments: dict[str, Any]) -> Any:
-        if tool in getattr(self, "_auxiliary_tool_routes", {}):
-            return await self.call_auxiliary_mcp_tool(tool, call_arguments)
         mcp_auto_started = await self.ensure_mcp_started_for_tool(via="agent", tool=tool)
         if mcp_auto_started and tool in MCP_STATEFUL_EXECUTION_TOOLS:
             return self.mcp_runtime_restarted_result(tool, via="agent")
@@ -5651,6 +5527,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 run_id or self.recorder.run_id,
                 path_value,
                 absolute_path_value,
+                captures_dir=getattr(self.config, "captures_dir", None),
             )
             reveal_path_in_file_manager(path)
             return {"ok": True, "path": str(path)}
@@ -5863,7 +5740,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self._audio_preload_task = asyncio.create_task(self.preload_audio_transcriber_background())
         httpd = None
         try:
-            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir)
+            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir)
             ws_port = self.config.port + 1
             live_ws_port = self.config.port + 2
             async with (
@@ -5903,8 +5780,10 @@ def path_is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
-def allowed_artifact_roots(runs_dir: Path, run_dir: Path) -> list[Path]:
+def allowed_artifact_roots(runs_dir: Path, run_dir: Path, captures_dir: str | None = None) -> list[Path]:
     roots = [run_dir]
+    if captures_dir:
+        roots.append(Path(captures_dir))
     capture_root = str(os.environ.get("DROPLOGIC_CAPTURE_ROOT") or "").strip()
     if capture_root:
         roots.append(Path(capture_root).expanduser())
@@ -6052,6 +5931,7 @@ def resolve_run_artifact_path(
     run_id: str,
     path_value: str,
     absolute_path_value: str = "",
+    *, captures_dir: str | None = None,
 ) -> Path:
     clean_run_id = safe_filename(str(run_id or "").strip())
     if not clean_run_id:
@@ -6069,7 +5949,7 @@ def resolve_run_artifact_path(
         candidate = Path(value)
         candidates.append(candidate if candidate.is_absolute() else run_dir / value)
 
-    allowed_roots = allowed_artifact_roots(runs_root, run_dir)
+    allowed_roots = allowed_artifact_roots(runs_root, run_dir, captures_dir)
     recorded_external_keys: set[str] | None = None
     for candidate in candidates:
         resolved = candidate.resolve()
@@ -6095,7 +5975,7 @@ def reveal_path_in_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(resolved.parent)])
 
 
-def start_http_server(host: str, port: int, runs_dir: Path) -> http.server.ThreadingHTTPServer:
+def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None) -> http.server.ThreadingHTTPServer:
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -6116,7 +5996,7 @@ def start_http_server(host: str, port: int, runs_dir: Path) -> http.server.Threa
             path_value = (params.get("path") or [""])[0]
             absolute_path_value = (params.get("absolute_path") or [""])[0]
             try:
-                artifact_path = resolve_run_artifact_path(runs_dir, run_id, path_value, absolute_path_value)
+                artifact_path = resolve_run_artifact_path(runs_dir, run_id, path_value, absolute_path_value, captures_dir=captures_dir)
                 content_type = mimetypes.guess_type(str(artifact_path))[0] or "application/octet-stream"
                 data = artifact_path.read_bytes()
             except Exception as exc:
@@ -6145,7 +6025,7 @@ def start_http_server(host: str, port: int, runs_dir: Path) -> http.server.Threa
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the DropLogic Dashboard.")
-    parser.add_argument("--config", help="Path to cockpit config JSON.")
+    parser.add_argument("--config", help="Path to dashboard configuration (TOML or JSON).")
     return parser.parse_args()
 
 
@@ -6163,7 +6043,6 @@ def main() -> None:
                 app._poll_task.cancel()
             if app._stream_task is not None:
                 app._stream_task.cancel()
-            asyncio.run(app.stop_auxiliary_mcps())
             asyncio.run(app.mcp.stop())
         except Exception:
             pass

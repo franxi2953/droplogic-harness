@@ -2,8 +2,8 @@
 
 This is deliberately not a shell or Python execution tool.  It consumes the
 dashboard event log for one run and writes a small, deterministic report into
-that run's artifact sandbox.  The agent can then use the official filesystem
-MCP to inspect or download those files.
+that run's artifact sandbox. The Dashboard serves those artifacts through its
+run-scoped download endpoint.
 """
 
 from __future__ import annotations

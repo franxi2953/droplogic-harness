@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,107 +11,115 @@ from backend.config import AiConfig, active_ai_profile_public, load_config, sele
 
 
 class CockpitConfigTests(unittest.TestCase):
+    def test_private_toml_migration_preserves_profiles_and_keys(self):
+        from scripts.migrate_config_to_toml import migrate
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            root = Path(temp).resolve()
+            source, target = root / "source.json", root / "config.toml"
+            source.write_text(json.dumps({"runs_dir": str(root / "runs"), "ai": {
+                "external_files_enabled": False, "active_profile": "model", "api_keys": {"test": "private-key"},
+                "max_tool_rounds": 37,
+                "profiles": [
+                    {"id": "model", "label": "Model", "model": "test", "api_key_id": "test", "base_url": "https://test.invalid/v1", "chat_template_kwargs": {"enable_thinking": True}},
+                    {"id": "second", "label": "Second", "model": "second-model", "api_key_id": "test", "base_url": "https://second.invalid/v1", "chat_template_kwargs": {"enable_thinking": False}},
+                    {"id": "cloud", "label": "Cloud", "model": "cloud-model", "api_key_id": "test", "base_url": "https://cloud.invalid/v1"},
+                ]
+            }}))
+            migrate(str(source), str(target))
+            cfg = load_config(str(target))
+            self.assertEqual(cfg.ai.api_key, "private-key")
+            self.assertEqual(cfg.ai.model, "test")
+            self.assertTrue(cfg.ai.chat_template_kwargs["enable_thinking"])
+            self.assertEqual(Path(cfg.runs_dir), root / "runs")
+            self.assertEqual(cfg.ai.max_tool_rounds, 37)
+            text = target.read_text()
+            saved = tomllib.loads(text)
+            self.assertNotIn("base_url", saved["ai"])
+            self.assertNotIn("model", saved["ai"])
+            self.assertNotIn("chat_template_kwargs", saved["ai"])
+            self.assertNotIn("api_key", saved["ai"])
+            self.assertNotIn("auxiliary_servers", saved["mcp"])
+            self.assertLess(text.index("[paths.dashboard]"), text.index("\n[ai]"))
+            self.assertIn("chat_template_kwargs = { enable_thinking = true }", text)
+            self.assertNotIn('["ai"', text)
+            select_ai_profile(cfg.ai, "second")
+            self.assertEqual(cfg.ai.chat_template_kwargs, {"enable_thinking": False})
+            self.assertEqual(cfg.ai.base_url, "https://second.invalid/v1")
+            select_ai_profile(cfg.ai, "cloud")
+            self.assertEqual(cfg.ai.chat_template_kwargs, {})
+            self.assertEqual(cfg.ai.api_key, "private-key")
+            select_ai_profile(cfg.ai, "model")
+            self.assertEqual(cfg.ai.chat_template_kwargs, {"enable_thinking": True})
+            with self.assertRaises(FileExistsError):
+                migrate(str(source), str(target))
+
+    def test_toml_nested_kwargs_belong_to_preceding_profile(self):
+        from scripts.migrate_config_to_toml import to_toml
+        data = tomllib.loads('''
+[[ai.profiles]]
+id = "first"
+[ai.profiles.chat_template_kwargs]
+enable_thinking = true
+[[ai.profiles]]
+id = "second"
+[ai.profiles.chat_template_kwargs]
+enable_thinking = false
+"special.key" = "line one\\nline two"
+''')
+        self.assertTrue(data["ai"]["profiles"][0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertFalse(data["ai"]["profiles"][1]["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(tomllib.loads(to_toml(data)), data)
+
+    def test_toml_routes_dashboard_and_hardware_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            path = root / "config.toml"
+            path.write_text('''
+[paths.dashboard]
+root = "data/dashboard"
+[paths.droplogic]
+root = "data/droplogic"
+captures = "images"
+[ai]
+external_files_enabled = false
+''')
+            with patch.dict("os.environ", {}, clear=True), patch("backend.config.COCKPIT_ROOT", root):
+                cfg = load_config()
+            self.assertEqual(Path(cfg.runs_dir), root / "data/dashboard/runs")
+            self.assertEqual(Path(cfg.logs_dir), root / "data/dashboard/logs")
+            self.assertEqual(Path(cfg.captures_dir), root / "images")
+            self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"]), root / "data/dashboard/runtime/dashboard_scene.json")
+            self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]), root / "data/droplogic/logs")
+            self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "data/droplogic/runtime")
+
+    def test_example_is_self_contained_and_has_no_filesystem_servers(self):
+        with patch.dict("os.environ", {}, clear=True):
+            cfg = load_config("config.example.toml")
+        self.assertFalse(cfg.ai.external_files_enabled)
+        self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
+        self.assertEqual(cfg.ai.active_profile, "dgx-gateway")
+
+    def test_legacy_filesystem_settings_cannot_enable_servers(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            path = Path(temp) / "old.json"
+            path.write_text(json.dumps({
+                "mcp": {"auxiliary_servers": [
+                    {"id": "report-filesystem", "enabled": True, "command": "npx"}
+                ]},
+                "ai": {"external_files_enabled": False},
+            }))
+            cfg = load_config(str(path))
+        self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
+
     def test_static_prefix_is_default(self):
-        self.assertEqual(AiConfig().anthropic_cache_mode, 'static_prefix')
+        self.assertEqual(AiConfig().anthropic_cache_mode, "static_prefix")
 
-    def test_auxiliary_mcp_server_config_is_loaded(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "config.json"
-            path.write_text(
-                json.dumps(
-                    {
-                        "mcp": {
-                            "auxiliary_servers": [
-                                {
-                                    "id": "report-filesystem",
-                                    "command": "npx",
-                                    "args": ["--yes", "server", "{report_dir}"],
-                                    "tool_prefix": "report_",
-                                    "allowed_tools": ["read_text_file"],
-                                }
-                            ]
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with patch.dict(
-                "os.environ",
-                {
-                    "DASHBOARD_AI_CONFIG": str(Path(temp_dir) / "missing-ai.json"),
-                    "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "missing-auth.json"),
-                },
-                clear=True,
-            ):
-                config = load_config(str(path))
-        self.assertEqual(len(config.mcp.auxiliary_servers), 1)
-        self.assertEqual(config.mcp.auxiliary_servers[0].tool_prefix, "report_")
-        self.assertIn("{report_dir}", config.mcp.auxiliary_servers[0].args)
-        self.assertEqual(config.mcp.auxiliary_servers[0].allowed_tools, ["read_text_file"])
-
-    def test_primary_config_can_contain_auxiliary_servers_and_model_keys(self) -> None:
-        """A private config can be the only configuration file we need."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "config.local.json"
-            path.write_text(
-                json.dumps(
-                    {
-                        "runs_dir": "private-runs",
-                        "mcp": {
-                            "auxiliary_servers": [
-                                {
-                                    "id": "report-filesystem",
-                                    "command": "npx",
-                                    "args": ["--yes", "server", "{report_dir}"],
-                                    "tool_prefix": "report_",
-                                },
-                                {
-                                    "id": "capture-filesystem",
-                                    "command": "npx",
-                                    "args": ["--yes", "server", "{captures_dir}"],
-                                    "tool_prefix": "capture_",
-                                    "allowed_tools": ["read_text_file", "list_directory"],
-                                },
-                            ]
-                        },
-                        "ai": {
-                            "external_files_enabled": False,
-                            "active_profile": "dgx",
-                            "api_keys": {"dgx": "inline-secret"},
-                            "profiles": [
-                                {
-                                    "id": "dgx",
-                                    "label": "DGX",
-                                    "base_url": "http://dgx.example/v1",
-                                    "model": "dgx-auto",
-                                    "wire_api": "chat_completions",
-                                    "api_key_id": "dgx",
-                                }
-                            ],
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with patch.dict(
-                "os.environ",
-                {
-                    "DASHBOARD_APIS_FILE": str(Path(temp_dir) / "must-not-load.json"),
-                    "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "must-not-load-auth.json"),
-                },
-                clear=True,
-            ):
-                config = load_config(str(path))
-
-        self.assertEqual(config.runs_dir, "private-runs")
-        self.assertEqual(
-            [server.id for server in config.mcp.auxiliary_servers],
-            ["report-filesystem", "capture-filesystem"],
-        )
-        self.assertEqual(config.ai.active_profile, "dgx")
-        self.assertEqual(config.ai.api_key, "inline-secret")
-        self.assertEqual(config.ai.profiles[0].api_key, "inline-secret")
-        self.assertFalse(config.ai.external_files_enabled)
+    def test_example_is_discovery_fallback(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            root = Path(temp)
+            (root / "config.example.toml").write_text('port = 9124\n[ai]\nexternal_files_enabled = false\n')
+            with patch("backend.config.COCKPIT_ROOT", root):
+                self.assertEqual(load_config().port, 9124)
 
     def test_config_local_is_preferred_when_no_config_path_is_given(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -250,15 +259,16 @@ class CockpitConfigTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                config = load_config("config.example.json")
+                config = load_config("config.example.toml")
+        cloud_profiles = [p for p in config.ai.profiles if p.id != "dgx-gateway"]
 
         self.assertEqual(
-            [profile.model for profile in config.ai.profiles],
+            [profile.model for profile in cloud_profiles],
             ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol"],
         )
-        self.assertTrue(all(profile.reasoning_effort == "xhigh" for profile in config.ai.profiles))
+        self.assertTrue(all(profile.reasoning_effort == "xhigh" for profile in cloud_profiles))
         self.assertEqual(
-            [profile.wire_api for profile in config.ai.profiles],
+            [profile.wire_api for profile in cloud_profiles],
             ["anthropic_messages", "anthropic_messages", "responses", "responses"],
         )
 

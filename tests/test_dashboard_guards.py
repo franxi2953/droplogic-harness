@@ -266,6 +266,34 @@ class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"tools": []})
         self.assertEqual(session.calls, 2)
 
+    async def test_list_tools_does_not_replace_closed_stdio_session(self) -> None:
+        class ClosedResourceError(Exception):
+            pass
+
+        class DeadSession:
+            async def list_tools(self) -> dict[str, object]:
+                raise ClosedResourceError("send stream is closed")
+
+        client = McpStdioClient("py", [])
+        client._session = DeadSession()
+        started = []
+
+        async def fake_stop() -> None:
+            client._session = None
+
+        async def fake_start() -> None:
+            started.append(True)
+
+        with patch.object(client, "stop", new=fake_stop), patch.object(client, "start", new=fake_start):
+            with self.assertRaisesRegex(RuntimeError, "No replacement MCP process was started"):
+                await client.list_tools()
+
+        self.assertEqual(started, [])
+        self.assertEqual(client.stale_transport_count, 1)
+        event = client.consume_connection_event()
+        self.assertEqual(event["reason"], "closed_resource")
+        self.assertFalse(event["replacement_started"])
+
 
 class AgentExecutionWaitRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_dashboard_planning_message_is_dispatched_in_background(self) -> None:

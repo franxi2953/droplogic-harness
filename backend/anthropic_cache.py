@@ -64,9 +64,11 @@ def cached_messages_payload(
     ttl: str = "1h",
     previous_boundary: int | None = None,
     automatic: bool = False,
+    static_prefix: bool = False,
 ) -> dict[str, Any]:
     """Cache conversation evidence, never accumulate state/guide snapshots.
 
+    Static-prefix mode: tools / static rules only; transcript remains untouched.
     Explicit mode: tools / static rules / previous transcript / transcript.
     Selected guides are replaceable suffix data, not part of the cached prefix.
     Automatic compatibility mode uses tools / static rules / transcript / tail;
@@ -75,14 +77,24 @@ def cached_messages_payload(
     """
     if ttl not in {"5m", "1h"}:
         raise ValueError("anthropic_cache_ttl must be '5m' or '1h'")
+    if static_prefix and automatic:
+        raise ValueError("Static-prefix and automatic caching are mutually exclusive")
     if not transcript:
         raise ValueError("Claude transcript must contain a user message")
     control = {"type": "ephemeral", "ttl": ttl}
     copied_tools = deepcopy(tools)
+    # Only strip protocol markers, never a schema property named cache_control.
+    for tool in copied_tools:
+        tool.pop("cache_control", None)
     if copied_tools:
         copied_tools[-1]["cache_control"] = dict(control)
     messages = deepcopy(transcript)
-    boundaries = [len(messages) - 1] if automatic else sorted({len(messages) - 1, previous_boundary} - {None})
+    for message in messages:
+        if isinstance(message.get("content"), list):
+            for block in message["content"]:
+                block.pop("cache_control", None)
+    boundaries = ([] if static_prefix else [len(messages) - 1] if automatic
+                  else sorted({len(messages) - 1, previous_boundary} - {None}))
     for index in boundaries:
         if not 0 <= index < len(messages):
             continue

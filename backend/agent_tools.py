@@ -287,8 +287,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
 def report_tools() -> list[dict[str, Any]]:
     """Dashboard-local, non-hardware report operation.
 
-    Filesystem read/write tools come from the official filesystem MCP.  This
-    one deterministic operation creates report artifacts without exposing a
+    This deterministic operation creates report artifacts without exposing a
     general-purpose shell to the hardware agent.
     """
     return [

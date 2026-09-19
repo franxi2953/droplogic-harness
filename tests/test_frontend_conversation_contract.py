@@ -27,3 +27,20 @@ class FrontendConversationContractTests(unittest.TestCase):
 
         self.assertNotIn("|| currentGoal.trim()", source)
         self.assertIn('run_id: state.selectedRunId || state.status?.run_id || ""', source)
+
+    def test_tool_events_have_explicit_origin_category(self) -> None:
+        source = APP_JS.read_text(encoding="utf-8")
+
+        self.assertIn("toolConversationCategory(event)", source)
+        self.assertIn("tool-category-badge", source)
+        self.assertIn('li.dataset.toolCategory = toolConversationCategory(event)', source)
+
+    def test_conversation_filters_are_a_floating_upward_popup(self) -> None:
+        styles = (Path(__file__).resolve().parents[1] / "frontend" / "styles.css").read_text(encoding="utf-8")
+
+        start = styles.index(".conversation-filters {")
+        end = styles.index(".filters-bar {", start)
+        block = styles[start:end]
+        self.assertIn("position: absolute", block)
+        self.assertIn("bottom: 8px", block)
+        self.assertIn("z-index: 20", block)

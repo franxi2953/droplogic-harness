@@ -7,8 +7,30 @@ response recovery. Summary-call accounting applies to all transports.
 
 ## Request layout and authority
 
+The default marker policy is `static_prefix`: exactly two protocol markers when
+tools are present (last tool and final static system block), both `ttl: 1h`.
+No message/history marker or automatic top-level marker is sent. Requests still
+include the complete retained transcript, signed thinking, tool results, current
+state and guides. This does not disable reasoning or change response parsing.
+With no tools, there is just the system marker. The implementation is native;
+AutoCache is not a runtime dependency.
+
+In legacy `explicit` mode, on event wakeup restore the preceding turn's user-message
+cache boundary before appending the continuation. This works in memory and
+after disk restoration, without persisting cache markers in the transcript.
+Do not infer a boundary from an unfinished turn or a migrated/changed prefix.
+Compaction clears the boundary because its old index no longer identifies the
+same prefix. Explicit mode uses at most four slots; automatic mode keeps its
+existing slot allocation. Metrics expose `restored_cache_boundary` and
+`previous_boundary_message_index` for diagnosis. TTL remains `1h`.
+
+This avoids relying solely on a compatible gateway's backward cache lookup.
+It does not prove RKAPI honors the TTL or guarantee a cache hit: assess actual
+usage on subsequent runs. Misses observed after 35–125 seconds with `1h` in
+every request cannot be explained simply by a five-minute expiry.
+
 Policy `stable_transcript_suffix_v3` replaces `bounded_state_suffix_v2`.
-The default is now `explicit` (TTL stays 1 hour):
+The transcript layout is unchanged by marker policy (TTL stays 1 hour):
 
 1. Stable, deterministically ordered tools and static operating instructions.
 2. Initial historical memory, user requests and append-only assistant/tool
@@ -21,20 +43,20 @@ and guide copies are not part of the persisted transcript. Fresh state always
 contains the active objective, pending event waits and the compact confirmed-step
 ledger. This is a complete current snapshot, not a patch the model must reconstruct.
 
-Detailed guides follow the cached conversation boundary. Changing guide selection
-does not invalidate the static or conversation prefix. Guides and declaration
-alerts are uncached suffix input in explicit mode. This trades per-request guide
-input for stable reuse of the larger history. Tool output is compacted
+Detailed guides follow the retained conversation. Changing guide selection
+does not invalidate the static prefix. Static-prefix mode does not explicitly
+cache the conversation or the current state/guide suffix. Legacy explicit mode
+also marks conversation boundaries for possible larger history reuse. Tool output is compacted
 once before first submission. Thinking, signatures and tool-call IDs are preserved.
 
-Four explicit breakpoints cache tools, base instructions, the previous conversation
+Legacy `explicit` mode uses up to four breakpoints: tools, base instructions, the previous conversation
 boundary and the current boundary, before the volatile suffix. Anthropic's lookback limit still
 applies; very large batches can miss conversation reuse without losing static reuse.
 
 The optional `automatic` mode also no longer stores snapshots. It uses breakpoints
 on tools, base instructions, conversation and the automatic tail (four slots).
 Guides have no separate breakpoint in this mode. The volatile tail can incur a
-cache write on each request; this mode does not promise that saving. Both modes
+cache write on each request; this mode does not promise that saving. All modes
 bound state to one copy and apply the same full-request context ceiling.
 
 ## Compaction and continuations
@@ -92,7 +114,7 @@ In the canonical private `backend/apis.local.json`, use top-level fields:
 ```json
 {
   "anthropic_prompt_cache_enabled": true,
-  "anthropic_cache_mode": "explicit",
+  "anthropic_cache_mode": "static_prefix",
   "anthropic_cache_ttl": "1h"
 }
 ```
@@ -100,7 +122,10 @@ In the canonical private `backend/apis.local.json`, use top-level fields:
 The same fields are accepted under `ai` in dashboard configuration. Environment
 overrides are `COCKPIT_AI_ANTHROPIC_PROMPT_CACHE_ENABLED`,
 `COCKPIT_AI_ANTHROPIC_CACHE_MODE`, and `COCKPIT_AI_ANTHROPIC_CACHE_TTL`.
-Modes are `automatic` or `explicit`; TTLs are `5m` or `1h`.
+Modes are `static_prefix` (default), `automatic` or `explicit`; TTLs are `5m` or `1h`.
+Existing explicit/automatic configuration overrides remain honored. The selected
+mode is visible in status and per-request metrics. Start a fresh run when changing
+mode: persisted sessions currently include marker mode in their identity.
 Setting enabled to false restores the previous Claude request layout.
 
 The default is now 1 hour to cover event-driven hardware holds. It refreshes on

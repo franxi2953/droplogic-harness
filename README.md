@@ -125,54 +125,26 @@ Saving injection holes writes `cartridge.default.json` in the first matching pin
 
 ## AI Provider
 
-The backend can read the complete Dashboard setup from one private configuration
-file.  JSON is used instead of TOML because the same document is already used
-for the browser-facing settings, MCP command templates, runtime paths and model
-profiles:
+Copy [`config.example.toml`](config.example.toml) to private `config.toml`.
+It contains output paths first, shared AI settings, credentials, model profiles,
+hardware MCP settings and optional voice input. See
+[configuration](docs/configuration.md) and [output folders](docs/output-paths.md).
 
-```text
-config.local.json
-```
+`[ai]` contains shared settings. `active_profile` selects a profile by its
+`id`; the model URL and model-specific options belong only to that profile.
+Each `[[ai.profiles]]` starts another profile. Inline
+`chat_template_kwargs = { enable_thinking = true }` belongs to the profile
+containing that line.
 
-Copy `config.example.json` to `config.local.json` and edit the endpoint, model,
-wire API, reasoning settings, API keys, paths, hardware MCP and auxiliary
-filesystem MCP definitions there. `config.local.json` is ignored by git. Set
-`ai.external_files_enabled` to `false` to make it fully self-contained; put
-credentials under `ai.api_keys` or use per-profile `api_key_env`. If it is left
-`true`, the legacy `backend/apis.local.json` and `backend/ai_auth.local.json`
-files may still fill missing values. Existing installations using those files
-remain supported.
+When no `COCKPIT_CONFIG` is supplied, Dashboard uses `config.toml`, then an
+existing legacy `config.local.json`, then `config.example.toml`.
+Legacy JSON and separate API/key files remain readable for migration.
+The example sets `ai.external_files_enabled = false` so it is self-contained;
+this switch refers to legacy configuration files, not agent file access.
 
-When no `COCKPIT_CONFIG` is supplied, Dashboard automatically uses
-`config.local.json` when it exists and otherwise falls back to the versioned
-`config.example.json`. `COCKPIT_CONFIG` can still point to any other file.
-
-The auxiliary filesystem MCPs belong in the same `mcp.auxiliary_servers` list:
-
-```json
-{
-  "mcp": {
-    "auxiliary_servers": [
-      {
-        "id": "report-filesystem",
-        "command": "npx",
-        "args": ["--yes", "@modelcontextprotocol/server-filesystem@2026.8.31", "{report_dir}"],
-        "tool_prefix": "report_"
-      },
-      {
-        "id": "capture-filesystem",
-        "command": "npx",
-        "args": ["--yes", "@modelcontextprotocol/server-filesystem@2026.8.31", "{captures_dir}"],
-        "tool_prefix": "capture_",
-        "allowed_tools": ["read_text_file", "read_media_file", "list_directory", "search_files"]
-      }
-    ]
-  }
-}
-```
-
-The capture server remains read-only even when configured in this unified
-file; its allow-list is enforced by Dashboard.
+The filesystem MCP integration has been removed. Output folders, artifact
+downloads and the constrained [run report generator](docs/reporting.md)
+remain available.
 
 Profiles may use different RKAPI wire formats. Codex-style profiles can use `wire_api: "responses"`; Claude profiles currently use `wire_api: "anthropic_messages"` so Dashboard can read returned `thinking`, `text`, and `tool_use` blocks.
 
@@ -250,7 +222,7 @@ parser names. Its default maximum context is 262K, but start with 32K or 64K
 and raise it only after measuring free unified memory.
 
 The DGX configuration intentionally starts with one resident model and one
-gateway alias. The versioned `config.example.json` and the provider code keep
+gateway alias. The versioned `config.example.toml` and the provider code keep
 the existing RKAPI Codex and Claude adapters available; this DGX-only
 `apis.local.json` does not activate those remote profiles. Add them to the
 private file later if you want them in the same profile selector.
@@ -316,33 +288,20 @@ Install a local recognizer:
 py -3.13 -m pip install faster-whisper
 ```
 
-Then tune `config.example.json` or a private config:
+Then edit the existing `[speech]` table in your private `config.toml`:
 
-```json
-{
-  "speech": {
-    "enabled": true,
-    "engine": "faster_whisper",
-    "model": "large-v3-turbo",
-    "device": "auto",
-    "compute_type": "int8",
-    "language": null,
-    "beam_size": 1,
-    "best_of": 1,
-    "temperature": 0,
-    "condition_on_previous_text": false,
-    "preload": false,
-    "wake_enabled": true,
-    "wake_auto_start": false,
-    "wake_word": "BoxMini",
-    "wake_language": null,
-    "wake_auto_submit": true,
-    "wake_command_max_seconds": 24,
-    "wake_silence_ms": 1200,
-    "wake_initial_silence_ms": 5000,
-    "hotwords": "BoxMini DropLogic droplet reservoir cartridge streamer visualizer Brightfield FAM stage temperature IVT TX TL MCP"
-  }
-}
+```toml
+[speech]
+enabled = true
+engine = "faster_whisper"
+model = "large-v3-turbo"
+device = "auto"
+compute_type = "int8"
+preload = false
+wake_enabled = true
+wake_auto_start = false
+wake_word = "BoxMini"
+# language = "es"  # Omit for automatic language detection.
 ```
 
 Recommended defaults are `model: "large-v3-turbo"`, `compute_type: "int8"`, `beam_size: 1`, and `best_of: 1` for responsive local use on a CPU laptop. Keep `preload: false` when running hardware protocols so Whisper does not compete with the dashboard until you click **Load**. Set `preload: true` only when you prefer paying the model-load cost at startup. For maximum accuracy, use `model: "large-v3"`. For a CUDA GPU, use `device: "cuda"` and `compute_type: "float16"`.
@@ -404,7 +363,7 @@ Dashboard performance benchmarks are documented in [benchmarks/README.md](benchm
 The default config lives in:
 
 ```text
-config.example.json
+config.example.toml
 ```
 
 Override the DropLogic repo location with:

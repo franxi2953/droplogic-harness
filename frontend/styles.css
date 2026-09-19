@@ -2986,6 +2986,11 @@ code {
 
 .conversation li {
   position: relative;
+  /* Conversation entries may contain expanded thinking/details blocks.  Do
+     not let the flex column shrink an entry below its content height: that
+     leaves the details box overflowing into the next event and produces the
+     text overlaps visible at the bottom of long runs. */
+  flex: 0 0 auto;
   max-width: 100%;
   min-width: 0;
   padding: 2px 0;
@@ -3366,16 +3371,23 @@ code {
 }
 
 .conversation-filters {
-  display: grid;
-  grid-template-rows: auto 44px;
-  gap: 7px;
-  margin-top: 7px;
-  border-top: 1px solid var(--line);
-  transition: grid-template-rows 160ms ease;
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 20;
+  width: min(360px, calc(100% - 20px));
+  display: block;
+  margin: 0;
+  padding: 5px;
+  border: 1px solid rgba(100, 210, 255, 0.24);
+  border-radius: 9px;
+  background: rgba(20, 22, 28, 0.96);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(255, 255, 255, 0.035) inset;
+  backdrop-filter: blur(14px);
 }
 
 .conversation-filters.collapsed {
-  grid-template-rows: auto 0;
+  padding-bottom: 4px;
 }
 
 .filters-bar {
@@ -3478,7 +3490,20 @@ code {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
+  max-height: 100px;
+  margin-top: 5px;
   overflow: hidden;
+  opacity: 1;
+  transform: translateY(0);
+  transition: max-height 160ms ease, margin-top 160ms ease, opacity 120ms ease, transform 160ms ease;
+}
+
+.conversation-filters.collapsed .filter-options {
+  max-height: 0;
+  margin-top: 0;
+  opacity: 0;
+  transform: translateY(5px);
+  pointer-events: none;
 }
 
 .filter-options label {
@@ -4737,6 +4762,42 @@ pre {
   gap: 6px;
   padding: 7px 10px;
   border: 1px solid rgba(255, 255, 255, .08);
+}
+
+.tool-category-badge {
+  display: inline-flex;
+  align-items: center;
+  width: max-content;
+  max-width: 100%;
+  margin: -1px 0 5px;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 159, 10, 0.42);
+  border-radius: 999px;
+  background: rgba(255, 159, 10, 0.1);
+  color: #ffd18a;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.1;
+  text-transform: uppercase;
+}
+
+.conversation li.tool[data-tool-category="Agent tool"] .tool-category-badge {
+  border-color: rgba(191, 90, 242, 0.46);
+  background: rgba(191, 90, 242, 0.11);
+  color: #e5b9ff;
+}
+
+.conversation li.tool[data-tool-category="User tool"] .tool-category-badge {
+  border-color: rgba(48, 209, 88, 0.42);
+  background: rgba(48, 209, 88, 0.1);
+  color: #b5f5c5;
+}
+
+.conversation li.tool[data-tool-category="Dashboard tool"] .tool-category-badge {
+  border-color: rgba(10, 132, 255, 0.44);
+  background: rgba(10, 132, 255, 0.11);
+  color: #b9dcff;
 }
 
 .context-label-size {

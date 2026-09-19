@@ -8,6 +8,7 @@ backend/ai_auth.local.json
 backend/apis.local.json
 backend/*.local.json
 config.local.json
+config.toml
 node_modules/
 .pytest_cache/
 artifacts/

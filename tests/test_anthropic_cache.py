@@ -49,7 +49,7 @@ def tool_response(index, *, thinking_size=10, batch=1):
 
 class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_thirty_rounds_do_not_accumulate_large_states_or_repeated_guides(self):
-        for mode in ("explicit", "automatic"):
+        for mode in ("static_prefix", "explicit", "automatic"):
             with self.subTest(mode=mode):
                 provider = self.provider(anthropic_cache_mode=mode, max_context_tokens=122_000)
                 requests, compacted = [], []
@@ -133,14 +133,14 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True, "subscription_id": "wake-1"}
             options = {"response_session_key": "run-one:opus", "response_session_path": path,
                        "response_session_profile_id": "opus"}
-            first = self.provider()
+            first = self.provider(anthropic_cache_mode="explicit")
             first._post_anthropic_message = post
             await first.ask_with_tools("Start protocol", [], [], tool,
                                        current_state_provider=lambda: {"generation": 1}, **options)
             stored = json.loads(path.with_suffix(".anthropic.json").read_text())
             self.assertTrue(stored["complete"])
             self.assertEqual(stored["messages"][:-1], stable_transcript(requests[-1]))
-            second = self.provider()  # restart/new provider instance
+            second = self.provider(anthropic_cache_mode="explicit")  # restart/new provider instance
             second._post_anthropic_message = post
             result = await second.ask_with_tools("Wake: execution_finished for operation-1", [], [], tool,
                                                  current_state_provider=lambda: {"generation": 2}, **options)
@@ -156,6 +156,40 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(wake["system"][0]["cache_control"]["ttl"], "1h")
             self.assertNotIn("CURRENT_STATE (", json.dumps(stored["messages"]))
             self.assertLessEqual(cache_count(wake), 4)
+            boundary = len(prior) - 2
+            self.assertEqual(result["anthropic_context"]["restored_cache_boundary"], boundary)
+            self.assertEqual(wake["messages"][boundary]["content"][-1]["cache_control"],
+                             {"type": "ephemeral", "ttl": "1h"})
+
+    async def test_repeated_in_memory_wakes_keep_previous_boundary_and_four_slots(self):
+        for mode in ("static_prefix", "explicit", "automatic"):
+            with self.subTest(mode=mode):
+                provider = self.provider(anthropic_cache_mode=mode)
+                requests, metrics = [], []
+                async def post(payload, **kwargs):
+                    requests.append(deepcopy(payload))
+                    return {"content": [{"type": "text", "text": "Waiting for the armed event."}]}
+                async def record(value): metrics.append(value)
+                async def tool(*args): self.fail("No tools expected")
+                provider._post_anthropic_message = post
+                for index in range(8):
+                    await provider.ask_with_tools(f"Wake {index}", [], [{"name": "status"}], tool,
+                        response_session_key="same-run", on_model_response=record,
+                        current_state_provider=lambda: {"generation": index})
+                    payload = requests[-1]
+                    self.assertLessEqual(cache_count(payload), 4)
+                    self.assertNotIn("cache_control", payload["messages"][-1]["content"][-1])
+                    if mode == "static_prefix":
+                        self.assertEqual(cache_count(payload), 2)
+                        self.assertEqual(cache_count(payload['messages']), 0)
+                        self.assertIsNone(metrics[-1]['cache_prefix']['previous_boundary_message_index'])
+                    if index and mode == "explicit":
+                        previous = len(requests[-2]["messages"]) - 1
+                        self.assertEqual(metrics[-1]["cache_prefix"]["previous_boundary_message_index"], previous)
+                        self.assertEqual(payload["messages"][previous]["content"][-1]["cache_control"]["ttl"], "1h")
+                        self.assertEqual(cache_count(payload), 4)
+                        self.assertEqual(stable_transcript(requests[-2]),
+                                         without_cache(payload["messages"][:previous + 1]))
 
     async def test_session_isolated_by_run_profile_model_and_endpoint(self):
         for changed in ("run", "profile", "model", "endpoint", "mode"):
@@ -441,6 +475,47 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             cached_messages_payload(model="test", system="Rules", tools=[], transcript=transcript,
                                      volatile_text="State", ttl="1d")
+
+    def test_static_prefix_changes_only_cache_markers(self):
+        transcript = [
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'Goal'}]},
+            {'role': 'assistant', 'content': tool_response(1)['content']},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call-1-0',
+                                       'content': 'ok', 'cache_control': {'type': 'ephemeral', 'ttl': '5m'}}]},
+        ]
+        tools = [{'name': 'status', 'input_schema': {'properties': {'cache_control': {'type': 'string'}}}}]
+        original = deepcopy(transcript)
+        args = dict(model='test', system='Rules', tools=tools, transcript=transcript,
+                    volatile_text='State', guide_text='Guides', ttl='1h', previous_boundary=0)
+        old = cached_messages_payload(**args)
+        new = cached_messages_payload(**args, static_prefix=True)
+        self.assertEqual(without_cache(old), without_cache(new))
+        self.assertEqual(new['messages'][1], original[1])
+        self.assertEqual(cache_count(new['messages']), 0)
+        self.assertNotIn('cache_control', new)
+        self.assertIn('cache_control', new['tools'][0]['input_schema']['properties'])
+        self.assertEqual(transcript, original)
+        self.assertEqual(new['system'][0]['cache_control'], {'type': 'ephemeral', 'ttl': '1h'})
+        self.assertEqual(new['tools'][-1]['cache_control'], new['system'][0]['cache_control'])
+
+    async def test_default_static_prefix_preserves_thinking_options_and_response(self):
+        provider = self.provider(reasoning_effort='high')
+        self.assertEqual(provider.config.anthropic_cache_mode, 'static_prefix')
+        requests, reasoning = [], []
+        async def post(payload, **kwargs):
+            requests.append(deepcopy(payload))
+            return tool_response(1) if len(requests) == 1 else {'content': [{'type': 'text', 'text': 'Finished'}]}
+        async def tool(*args): return {'ok': True}
+        async def thinking(text, index): reasoning.append(text)
+        provider._post_anthropic_message = post
+        await provider.ask_with_tools('Continue', [], [{'name': 'status'}], tool,
+                                      on_reasoning=thinking, response_session_key='static-run')
+        self.assertTrue(reasoning)
+        self.assertEqual(requests[1]['messages'][1]['content'][0]['signature'], 'signed-1')
+        for payload in requests:
+            self.assertIn('thinking', payload)
+            self.assertEqual(cache_count(payload), 2)
+            self.assertEqual(cache_count(payload['messages']), 0)
 
 
 if __name__ == "__main__":
