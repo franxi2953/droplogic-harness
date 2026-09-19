@@ -27,10 +27,10 @@
   function saved(name) { try { return localStorage.getItem('analysis.' + name); } catch { return null; } }
   function clearPreview() {
     previewGeneration++;
-    $('analysisPreviewName').textContent = 'Your research, in view';
+    $('analysisPreviewName').textContent = 'No file selected';
     $('analysisDownload').hidden = true;
     const empty = element('div', 'analysis-empty');
-    empty.append(element('span', 'analysis-empty-mark', '◈'), element('h3', '', 'From experiment to insight'),
+    empty.append(element('span', 'analysis-empty-mark', '◈'), element('h3', '', 'Results analysis'),
       element('p', '', 'Select a file to view its contents. Figures, tables and PDF reports from your research agent appear here.'));
     $('analysisPreview').replaceChildren(empty);
   }
