@@ -322,6 +322,31 @@ def build_authoritative_current_state(
         }
 
     completed_steps = build_completed_steps(events)
+    # A newly created dashboard run may intentionally reuse the same physical
+    # MCP process.  In that case the live plan/droplets are real, but they may
+    # have been produced by a previous run (and often by a different model).
+    # Make that boundary explicit so a repeated action objective is not
+    # mistaken for a verification-only request.
+    run_created = next(
+        (event for event in events if event.get("type") == "cockpit_run_created"),
+        None,
+    )
+    model_turn_count = sum(1 for event in events if event.get("type") == "agent_model_response")
+    new_dashboard_run = run_created is not None
+    initial_turn = bool(new_dashboard_run and model_turn_count == 0)
+    run_start_event = next(
+        (event for event in events if event.get("type") == "timeline_default_off"),
+        None,
+    )
+    inherited_state = bool(
+        new_dashboard_run
+        and isinstance(run_start_event, dict)
+        and (
+            run_start_event.get("system_loaded") is True
+            or isinstance(run_start_event.get("status"), dict)
+            or isinstance(run_start_event.get("result"), dict)
+        )
+    )
     pending_objective = {
         "status": "active" if objective else "not_provided",
         "source": objective_source if objective else None,
@@ -331,6 +356,15 @@ def build_authoritative_current_state(
             "COMPLETED_STEPS; do not repeat confirmed work unless current state proves it was lost or invalidated."
         ),
     }
+    if new_dashboard_run:
+        pending_objective["run_execution_rule"] = (
+            "This objective belongs to a NEW dashboard run. The physical state and plan may be "
+            "inherited from an earlier run or model. They are a baseline, not evidence that this run executed "
+            "the requested actions. For an action objective (create, clear, move, route, execute, measure, or "
+            "set), perform the requested work in this run; do not mark it complete solely because the inherited "
+            "state already resembles the requested final state. Only a verification-only user request may finish "
+            "from that baseline."
+        )
     generated_at = datetime.now(timezone.utc).isoformat()
     active_event_waits = build_active_event_waits(events)
     return {
@@ -358,6 +392,20 @@ def build_authoritative_current_state(
             "steps": completed_steps,
         },
         "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
+        "RUN_CONTEXT": {
+            "run_started_at": run_created.get("ts") if isinstance(run_created, dict) else None,
+            "execution_mode": (
+                "new_run_initial_turn" if initial_turn
+                else "new_run_continuation" if new_dashboard_run
+                else "continuation"
+            ),
+            "model_turn_count": model_turn_count,
+            "physical_state_may_be_inherited": inherited_state,
+            "state_scope_rule": (
+                "Tool calls and completed steps are scoped to this run. Current physical state can persist across "
+                "runs because MCP is shared; do not attribute it to this run without a current-run tool result."
+            ),
+        },
         "ACTIVE_EVENT_WAITS": active_event_waits,
         "OBSERVED_OPERATIONS": list(observed_operations.values())[-12:],
         "LATEST_TOOL_RESULT": latest_tool,
@@ -367,6 +415,7 @@ def build_authoritative_current_state(
             "COMPLETED_STEPS records confirmed calls, while CURRENT_STATE_ESSENTIAL says what is true now.",
             "ACTIVE_EVENT_WAITS lists every pending dashboard continuation for this run; do not arm a duplicate wait.",
             "If a required lifecycle fact is unknown or too old for the action, call the appropriate status tool before acting.",
+            "Throughout a new run, inherited physical state is a baseline, not completion evidence for its action objective.",
         ],
     }
 

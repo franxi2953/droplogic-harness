@@ -22,6 +22,72 @@ from backend.pinned_context import (
 
 
 class ContextCompactionPolicyTests(unittest.TestCase):
+    def test_new_run_marks_existing_physical_plan_as_inherited_baseline(self) -> None:
+        events = [
+            {
+                "type": "cockpit_run_created",
+                "t": 1.0,
+                "ts": "2026-09-19T05:54:05+00:00",
+            },
+            {
+                "type": "timeline_default_off",
+                "t": 2.0,
+                "ts": "2026-09-19T05:54:06+00:00",
+                "reason": "new_run_started",
+                "system_loaded": True,
+                "status": {
+                    "paused": True,
+                    "paused_reason": "Previous run completed",
+                    "paused_after_frame_index": 197,
+                },
+            },
+            {
+                "type": "goal_set",
+                "t": 3.0,
+                "ts": "2026-09-19T05:54:22+00:00",
+                "objective": "Clear, recreate, and rerun the six-droplet protocol.",
+            },
+            {
+                "type": "agent_prompt",
+                "t": 4.0,
+                "ts": "2026-09-19T05:54:23+00:00",
+                "prompt": "Clear, recreate, and rerun the six-droplet protocol.",
+            },
+        ]
+        live = {
+            "updated_at": "2026-09-19T05:54:24+00:00",
+            "runtime": {
+                "system": {"loaded": True, "system": "boxmini"},
+                "plan": {"available": True, "frame_count": 198, "planning_success": True},
+                "droplets": {"total_droplets": 6, "active_droplet_ids": [1, 2, 3, 4, 5, 6]},
+            },
+        }
+
+        current = build_authoritative_current_state(
+            events,
+            live,
+            objective="Clear, recreate, and rerun the six-droplet protocol.",
+            objective_source="active_goal",
+        )
+
+        self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_initial_turn")
+        self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
+        self.assertEqual(current["COMPLETED_STEPS"]["steps"], [])
+        self.assertIn("not evidence that this run executed", current["PENDING_OBJECTIVE"]["run_execution_rule"])
+
+    def test_new_run_boundary_becomes_continuation_after_first_model_turn(self) -> None:
+        events = [
+            {"type": "cockpit_run_created", "t": 1.0, "ts": "2026-09-19T05:54:05+00:00"},
+            {"type": "timeline_default_off", "t": 2.0, "system_loaded": True},
+            {"type": "agent_model_response", "t": 3.0, "status": "completed"},
+        ]
+
+        current = build_authoritative_current_state(events, objective="Continue the run.")
+
+        self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_continuation")
+        self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
+        self.assertIn("run_execution_rule", current["PENDING_OBJECTIVE"])
+
     def test_current_state_supersedes_run_start_false_after_successful_load(self) -> None:
         events = [
             {
