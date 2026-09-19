@@ -18,11 +18,13 @@ and serves files. There is no host shell tool for this agent.
 
 The model selector uses the existing `[[ai.profiles]]`, including custom URLs,
 inline keys, `[ai.api_keys]`, and `api_key_env` resolved on the host. Supported
-`wire_api` values are `responses`, `anthropic_messages`, and `chat_completions`.
-Models must support tool calls. The selected API format must match the custom
-provider's endpoint. Optional reasoning settings follow the Dashboard's adapters;
-omit settings a gateway does not accept. Responses and Anthropic use their native
-tool/result blocks, including reasoning/signature blocks within each turn.
+`wire_api` values are `responses` (official Codex CLI) and `anthropic_messages`
+(official Claude Code CLI). Other profiles, including DGX/chat-completions, remain
+available to the hardware agent but are excluded from Results Analysis.
+The API endpoint must support the corresponding CLI's native protocol, including
+streaming and tool calls. API keys and reasoning effort come from the selected
+profile; arbitrary Dashboard adapter kwargs are not forwarded to the CLIs.
+Custom gateway compatibility must be tested with that gateway.
 
 The launcher writes a private, AI-only TOML under `researcher.private_dir` and
 mounts that file at `/config/config.toml`. It contains resolved profiles/keys and
@@ -50,9 +52,11 @@ originating Dashboard run. The agent may inspect and modify other analysis
 sessions as requested; session directories are organizational, not isolation
 boundaries. Original source mounts are read-only even in full mode.
 
-**Read files only** exposes and enforces listing/text-reading tools. It does not
-permit shell execution or file writing. **Full container** exposes shell, Python,
-file writing and process management throughout the container and shared `/runs`.
+**Read files only** uses Claude's Read/Glob/Grep allow-list with `dontAsk`, or
+Codex's native read-only sandbox with approvals disabled. Codex can run read-only
+shell commands; Claude has no shell in this mode. **Full container** enables each
+CLI's bypass-permissions/YOLO mode, including shell, Python and file editing within
+the container. The Docker mounts remain the boundary for host data.
 Permissions are captured per submitted message. Changing a selector affects the
 next message, never a running or queued one. `researcher.permissions` restricts
 which choices the server accepts; the UI cannot override that allow-list.
@@ -64,12 +68,14 @@ to its filesystem outside `/runs` disappear when the container is replaced.
 Network access is enabled for model APIs/package installation. This is filesystem
 isolation, not isolation from the laboratory network.
 
-`exec` returns a process ID for long commands; `process` reads incremental combined
-stdout/stderr, sends bounded stdin and stops process groups. Output is bounded.
-Commands have timeouts and all tool-started process groups are stopped at the end
-of a request or on cancellation. Cancellation during a provider request waits for
-that bounded HTTP call to finish. A model ending with commands still running is
-reported as failed rather than as successful completion.
+Tools, retries and context management belong to the official harness, not a
+second Dashboard agent loop. The bridge records native JSON events and renders
+messages, exposed reasoning, tools and usage. It never requests hidden reasoning
+or invents usage from displayed text. Claude partial text/thinking streams into
+the conversation; Codex is rendered at the granularity exposed by `exec --json`.
+Cancellation terminates the CLI, allows five seconds for graceful cleanup and
+then kills its process group. Deliberately detached processes are not a security
+boundary; stop the container to terminate everything inside it.
 
 ## Configuration
 
@@ -81,11 +87,10 @@ runs_dir = 'D:\Experiments\researcher-runs'
 private_dir = 'D:\DropLogicPrivate\researcher'
 permissions = ["read", "full"]
 default_permission = "full"
-# active_profile = "your-profile-id" # Otherwise ai.active_profile.
+# active_profile = "your-profile-id" # ai.active_profile if supported, else first supported.
 memory = "4g"
 cpus = 2
-exec_timeout = 600
-max_rounds = 80
+request_timeout_seconds = 7200 # Whole CLI request; 0 disables this watchdog.
 
 [[researcher.sources]]
 id = "assay_exports"
@@ -120,11 +125,19 @@ this preview does not snapshot data or promise scientific reproducibility.
 One worker processes a persistent FIFO. Sending while it is busy queues another
 message. HTTP retries use a task ID to prevent duplicate acceptance. The public
 model configuration and permissions are captured at submission; keys are resolved
-at execution. Completed turns carry portable user/final-assistant messages into
-the next turn, allowing provider changes. Detailed tool events stay available in
-the conversation viewer, and workspace files persist. The initial harness has a
-bounded context and round limit; it fails explicitly when those are reached.
-Start another conversation and refer to previous files for longer investigations.
+at execution. Each analysis conversation retains its native Claude session or
+Codex thread under `/runs/<session_id>/.harness/`, including native tool history.
+SQLite records that ID immediately so subsequent messages and service restarts
+resume the same session. Native context management/compaction applies; there is
+no additional homemade character-based compactor or tool-round limit.
+
+Changing model, endpoint, profile settings or permissions starts a new native
+session. Previous prompts/final responses/statuses are written to a portable
+`previous-conversation.json` file and the agent is instructed to read it. This is
+not a conversion of hidden reasoning or native tool transcripts between vendors.
+Switching back also starts fresh with that portable history. Files remain shared.
+Completion requires a successful native terminal event, nonempty final response
+and successful process exit; text alone never marks a failed request complete.
 
 The Dashboard control agent can call `researcher_submit(prompt, session_id?)`.
 It returns `dashboard_operation` with a `researcher_task_finished` event filter.
@@ -147,9 +160,35 @@ container and shared session files.
 ## Verification
 
 `python -m unittest discover -s tests -v` covers acceptance/recovery, permissions,
-provider payloads, mount configuration, file traversal, and existing Dashboard
+CLI configuration, session continuity, mount configuration, file traversal, and existing Dashboard
 behavior. `python scripts/test_results_analysis_ui.py` exercises the browser
 against a local synthetic service without credentials or hardware. It requires
 Playwright and Chromium. `python -m unittest researcher.test_container -v` is an
-additional smoke test to run **inside the built Docker image**. Actual custom
+additional integration test to run **inside the built Docker image**, using the
+real pinned CLIs against a local simulated streaming API. It exercises native tool
+execution, session resume, cancellation and scientific packages without paid
+inference or hardware access. It does not evaluate model reasoning. Actual custom
 provider compatibility and Docker Desktop mounts must be checked on the lab PC.
+
+Reproduce the offline container checks from the repository root:
+
+```sh
+docker build -t droplogic-researcher:harness-validation researcher
+docker run --rm --network none --init --security-opt no-new-privileges:true \
+  --memory 4g --cpus 2 --pids-limit 256 --tmpfs /runs \
+  --mount type=bind,source="$PWD/tests/fixtures/researcher/offline-config.toml",target=/config/config.toml,readonly \
+  --mount type=bind,source="$PWD/tests/fixtures/researcher",target=/sources/test,readonly \
+  droplogic-researcher:harness-validation python -m unittest researcher.test_container -v
+```
+
+The image pins Codex 0.155.1 and Claude Code 2.1.277. Its bootstrap initializes
+volume ownership and a private config copy, then drops permanently to uid 1000
+before running the service and agents. Claude bypass mode cannot run as root.
+The service remains a thin subprocess supervisor plus the existing SQLite FIFO,
+HTTP bridge and artifact browser. Official references:
+
+- https://developers.openai.com/codex/noninteractive
+- https://developers.openai.com/codex/config-reference
+- https://code.claude.com/docs/en/headless
+- https://code.claude.com/docs/en/cli-reference
+- https://code.claude.com/docs/en/llm-gateway-connect

@@ -3,6 +3,7 @@
 This module is launched by Docker only. Dashboard never imports it to execute tools.
 """
 import hmac
+import hashlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,8 +17,8 @@ import tomllib
 from urllib.parse import parse_qs, urlparse
 import uuid
 
-from .execution import Execution, TOOLS
-from .providers import Provider
+from .harness import Harness
+from .profiles import supported_profiles
 
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
 
@@ -40,6 +41,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, status TEXT, body TEXT, created REAL, finished REAL, result TEXT);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, task_id TEXT, kind TEXT, data TEXT, created REAL);
             CREATE INDEX IF NOT EXISTS session_events ON events(session_id, seq);
+            CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT PRIMARY KEY, fingerprint TEXT, native_id TEXT);
             """)
 
     @contextmanager
@@ -73,7 +75,7 @@ class Store:
 class Runtime:
     def __init__(self, config, root="/runs"):
         self.config, self.store = config, Store(root)
-        self.profiles = {p["id"]: p for p in config.get("profiles", [])}
+        self.profiles = {p["id"]: p for p in supported_profiles(config.get("profiles", []))}
         self.active_cancel = None
         self.lock = threading.Lock()
         self.stopping = threading.Event()
@@ -82,7 +84,7 @@ class Runtime:
 
     def public(self):
         return {"online": True, "profiles": [{"id": p["id"], "label": p.get("label", p["id"]), "model": p.get("model"),
-                 "wire_api": p.get("wire_api"), "configured": bool(p.get("api_key") and p.get("base_url") and p.get("model"))} for p in self.profiles.values()],
+                 "wire_api": p.get("wire_api"), "harness": p["harness"], "configured": bool(p.get("api_key") and p.get("base_url") and p.get("model"))} for p in self.profiles.values()],
                 "permissions": self.config.get("permissions", ["read", "full"]), "default_profile": self.config.get("active_profile"),
                 "default_permission": self.config.get("default_permission", "full")}
 
@@ -104,7 +106,7 @@ class Runtime:
             raise ValueError("Session does not belong to this dashboard run")
         profile = self.profiles.get(body.get("profile_id"))
         if not profile or not all(profile.get(k) for k in ("api_key", "base_url", "model")):
-            raise ValueError("Configure this model's endpoint and API key in config.toml, then restart Docker")
+            raise ValueError("Select a configured Claude/Anthropic or Codex/Responses profile, then restart Docker")
         if body.get("permission") not in self.config.get("permissions", ["read", "full"]):
             raise ValueError("Permission is not allowed by config.toml")
         prompt = str(body.get("prompt", "")).strip()
@@ -159,78 +161,71 @@ class Runtime:
         body = json.loads(task["body"])
         sid, tid = task["session_id"], task["id"]
         folder = self.store.root / sid
+        secrets = [p.get("api_key") for p in self.profiles.values()] + [self.config.get("token")]
+        def scrub(value):
+            if isinstance(value, str):
+                for secret in secrets:
+                    if secret and len(secret) > 4:
+                        value = value.replace(secret, "[redacted]")
+                return value
+            if isinstance(value, dict):
+                return {k: scrub(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            return value
         def emit(kind, data):
-            # Scrub configured credentials before persistence or display.
-            encoded = json.dumps(data)
-            for profile in self.profiles.values():
-                secret = profile.get("api_key", "")
-                if len(secret) > 4:
-                    encoded = encoded.replace(secret, "[redacted]")
-            self.store.event(sid, tid, kind, json.loads(encoded))
-        execution = Execution(folder / "workspace", body["permission"], cancel, self.config.get("exec_timeout", 600))
+            self.store.event(sid, tid, kind, scrub(data))
         status, result = "failed", "Request failed"
         try:
+            if body["profile_id"] not in self.profiles:
+                raise ValueError("Queued profile is no longer supported. Select Claude or Codex and submit a new request.")
+            frozen = body.get("effective_profile", self.profiles[body["profile_id"]])
+            profile = {**frozen, "api_key": self.profiles[body["profile_id"]]["api_key"]}
+            identity = {k: v for k, v in profile.items() if k not in {"api_key", "api_key_env", "api_key_id"}}
+            fingerprint = hashlib.sha256(json.dumps([identity, body["permission"]], sort_keys=True).encode()).hexdigest()
+            binding = self.store.query("SELECT * FROM native_sessions WHERE session_id=?", (sid,))
+            native_id = binding[0]["native_id"] if binding and binding[0]["fingerprint"] == fingerprint else None
+            state_dir = folder / ".harness" / fingerprint
+            state_dir.mkdir(parents=True, exist_ok=True)
+            prompt = body["prompt"]
+            if not native_id:
+                # Legacy/cross-provider turns stay available without a custom
+                # compactor. The native agent can read this complete transcript.
+                history = [{"task_id": p["id"], "status": p["status"], "prompt": json.loads(p["body"])["prompt"],
+                            "response": p["result"] or ""} for p in self.store.query(
+                            "SELECT * FROM tasks WHERE session_id=? AND finished IS NOT NULL AND id!=? ORDER BY created,rowid", (sid, tid))]
+                if history:
+                    history_path = state_dir / "previous-conversation.json"
+                    history_path.write_text(json.dumps(scrub(history), ensure_ascii=False, indent=2), encoding="utf-8")
+                    prompt = f"Read the previous conversation at {history_path} before continuing this analysis.\n\n" + prompt
+            def save_session(native_id):
+                identifier(native_id)
+                with self.store.connect() as db:
+                    db.execute("INSERT INTO native_sessions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET fingerprint=excluded.fingerprint,native_id=excluded.native_id",
+                               (sid, fingerprint, native_id))
+            instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
+Dashboard experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
+Publish reports, figures, CSV and reproducible analysis code in {folder / 'artifacts'}.
+Original experiment data is read-only under /sources/dashboard/{task['run_id']} and /sources/captures, plus configured extra sources.
+Analysis sessions and outputs are under /runs. Label the originating experiment when consulting another session.
+Use the built-in tools of your harness for shell execution, file editing and analysis. Permissions for this request: {body['permission']}.
+Never invent measurements. Source folders are live: distinguish incomplete experiments and report limitations.
+Scientific Python packages and PDF utilities are installed. Finish analysis commands before reporting completion.
+Preserve useful methods and intermediate results in workspace files. Final response should explain findings, limitations and artifact paths.
+Never put credentials or secrets in outputs."""
             emit("started", {"profile_id": body["profile_id"], "permission": body["permission"]})
-            history = []
-            for previous in self.store.query("SELECT * FROM tasks WHERE session_id=? AND finished IS NOT NULL ORDER BY created,rowid", (sid,)):
-                history.extend([{"role": "user", "content": json.loads(previous["body"])["prompt"]},
-                                {"role": "assistant", "content": f"[{previous['status']}] {previous['result'] or ''}"}])
-            history.append({"role": "user", "content": body["prompt"]})
-            system = f"""You are the DropLogic scientific analysis agent. Work on the user's scientific question using the container tools.
-Dashboard run: {task['run_id']}. Current workspace: {folder / 'workspace'}. Publish reports, figures, CSV and code in {folder / 'artifacts'}.
-Experiment files are mounted read-only under /sources/dashboard/{task['run_id']} and /sources/captures (and any configured extra sources).
-All analysis sessions and their outputs are accessible under /runs. You may inspect previous runs when useful; label which experiment each result describes.
-You have {body['permission']} tool permissions. Full mode allows any shell/Python command INSIDE this container and writes to all /runs sessions.
-Never change original measurements. Mounted source folders are live, so distinguish incomplete experiments. Do not invent measurements or claim an analysis succeeded without evidence.
-Use numpy, scipy, pandas, matplotlib, Pillow, scikit-image, sklearn, reportlab and pypdf as needed. Produce readable plots and PDF reports when requested.
-For long commands, poll process until exit before declaring completion. Final response must summarize findings, limitations, and relative artifact paths.
-Persistent conversation records final responses between turns; retain methods/intermediate results in workspace files. Read these when resuming.
-Never put credentials or secrets in outputs. Report missing data or tool failures explicitly."""
-            tools = TOOLS if body["permission"] == "full" else TOOLS[:2]
-            profile = {**body.get("effective_profile", self.profiles[body["profile_id"]]), "api_key": self.profiles[body["profile_id"]]["api_key"]}
-            provider = Provider(profile, system, history, tools, emit)
-            for _ in range(int(self.config.get("max_rounds", 80))):
-                if cancel.is_set():
-                    raise InterruptedError("Cancelled by user")
-                text, calls = provider.step()
-                if cancel.is_set():
-                    raise InterruptedError("Cancelled by user")
-                if text:
-                    emit("message", {"text": text})
-                if not calls:
-                    if any(p["process"].poll() is None for p in execution.processes.values()):
-                        raise RuntimeError("Agent ended while a command was still running; stopped remaining processes")
-                    if not text.strip():
-                        raise RuntimeError("Model returned an empty final response")
-                    status, result = "completed", text
-                    break
-                results = []
-                for call in calls:
-                    emit("tool_started", {"name": call["name"], "arguments": call["arguments"]})
-                    try:
-                        args = json.loads(call["arguments"]) if isinstance(call["arguments"], str) else call["arguments"]
-                        output = execution.call(call["name"], args)
-                    except InterruptedError:
-                        raise
-                    except Exception as exc:
-                        output = {"error": str(exc)}
-                    encoded = json.dumps(output, ensure_ascii=False)[:35000]
-                    emit("tool_finished", {"name": call["name"], "text": encoded, "ok": not (isinstance(output, dict) and "error" in output)})
-                    results.append((call["id"], encoded))
-                provider.results(results)
-            else:
-                raise RuntimeError("Tool round limit reached; send a new message to continue")
+            harness = Harness(profile, folder / "workspace", state_dir, body["permission"], emit, save_session,
+                              session_id=native_id, timeout=self.config.get("request_timeout_seconds", 7200))
+            result = harness.run(prompt, instructions, cancel)
+            status = "cancelled" if cancel.is_set() else "completed"
+            if status == "cancelled":
+                result = "Cancelled by user"
         except InterruptedError:
             status, result = "cancelled", "Cancelled by user"
         except Exception as exc:
             status, result = ("cancelled", "Cancelled by user") if cancel.is_set() else ("failed", str(exc))
         finally:
-            execution.close()
-            for profile in self.profiles.values():
-                secret = profile.get("api_key", "")
-                if len(secret) > 4:
-                    result = result.replace(secret, "[redacted]")
-            self.store.finish(task, status, result)
+            self.store.finish(task, status, scrub(result))
 
     def get(self, path, query):
         if path == "/status":
@@ -298,7 +293,7 @@ def handler(runtime):
 def main():
     if os.environ.get("RESEARCHER_CONTAINER") != "1" or not Path("/.dockerenv").exists():
         raise SystemExit("Start this service with the Researcher Docker launcher")
-    with open("/config/config.toml", "rb") as f:
+    with open(os.environ.get("RESEARCHER_CONFIG", "/config/config.toml"), "rb") as f:
         config = tomllib.load(f)
     runtime = Runtime(config)
     threading.Thread(target=runtime.worker, daemon=True).start()

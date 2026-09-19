@@ -12,6 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.config import COCKPIT_ROOT, load_config
 from backend.researcher import ResearcherBridge
+from researcher.profiles import supported_profiles
 
 
 def toml_value(value):
@@ -28,13 +29,11 @@ def toml_value(value):
 
 def exported_config(config, token):
     settings = config.researcher
-    values = {k: settings[k] for k in ("permissions", "default_permission", "active_profile", "exec_timeout", "max_rounds")}
+    values = {k: settings[k] for k in ("permissions", "default_permission", "active_profile", "request_timeout_seconds")}
     values["token"] = token
     lines = [f"{key} = {toml_value(value)}" for key, value in values.items() if value is not None]
-    for profile in config.ai.profiles:
+    for fields in supported_profiles([asdict(p) for p in config.ai.profiles]):
         lines.append("\n[[profiles]]")
-        fields = asdict(profile)
-        fields["max_context_tokens"] = min(profile.max_context_tokens or 122000, config.ai.max_context_tokens or 122000)
         lines.extend(f"{key} = {toml_value(value)}" for key, value in fields.items() if value is not None)
     return "\n".join(lines) + "\n"
 

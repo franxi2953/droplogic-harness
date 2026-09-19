@@ -17,8 +17,7 @@ from urllib.error import HTTPError
 from backend.config import CockpitConfig, AiProfile, load_config
 from backend.researcher import ResearcherBridge, resolve_settings
 from researcher.service import Runtime, handler
-from researcher.execution import Execution, TOOLS
-from researcher.providers import Provider
+from researcher.harness import Harness, NativeEvents
 from scripts.start_researcher import exported_config, mount_args
 
 
@@ -27,7 +26,7 @@ class ResearcherTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.config = {"token": "test-token", "profiles": [{"id": "model", "model": "custom-model", "api_key": "private-api-secret", "base_url": "https://custom.invalid/v1", "wire_api": "chat_completions"}], "permissions": ["read", "full"]}
+        self.config = {"token": "test-token", "profiles": [{"id": "model", "model": "custom-model", "api_key": "private-api-secret", "base_url": "https://custom.invalid/v1", "wire_api": "responses"}], "permissions": ["read", "full"]}
         self.runtime = Runtime(self.config, self.root / "research")
         self.sid = self.runtime.session({"run_id": "run-a"})["session_id"]
 
@@ -60,18 +59,26 @@ class ResearcherTests(unittest.TestCase):
         events = self.runtime.store.query("SELECT * FROM events WHERE kind='cancelled'")
         self.assertEqual(len(events), 1)
 
-    def test_permissions_enforced_not_just_hidden(self):
-        execution = Execution(self.root, "read", threading.Event())
-        for name, args in [("write_file", {"path": "bad.txt", "content": "bad"}), ("exec", {"command": "true"}), ("process", {"process_id": "unknown"})]:
-            with self.assertRaises(PermissionError):
-                execution.call(name, args)
-        self.assertFalse((self.root / "bad.txt").exists())
+    def test_permissions_enforced_by_native_harness_and_container_gate(self):
         with self.assertRaises(ValueError):
             self.runtime.submit(self.body(permission="host"))
-        with patch.dict(os.environ, {"RESEARCHER_CONTAINER": "0"}):
-            full = Execution(self.root, "full", threading.Event())
-            with self.assertRaises(RuntimeError):
-                full.call("exec", {"command": "true"})
+        for wire in ("responses", "anthropic_messages"):
+            profile = {**self.config["profiles"][0], "wire_api": wire}
+            for permission in ("read", "full"):
+                h = Harness(profile, self.root, self.root / wire, permission, lambda *a: None, lambda sid: None)
+                args, env = h.command("Analyze")
+                self.assertNotIn("private-api-secret", " ".join(args))
+                if wire == "responses":
+                    self.assertEqual("--dangerously-bypass-approvals-and-sandbox" in args, permission == "full")
+                    self.assertEqual('sandbox_mode="read-only"' in args, permission == "read")
+                else:
+                    self.assertEqual("--dangerously-skip-permissions" in args, permission == "full")
+                    if permission == "read":
+                        self.assertIn("Read,Glob,Grep", args)
+                    self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://custom.invalid")
+                with patch.dict(os.environ, {"RESEARCHER_CONTAINER": "0"}):
+                    with self.assertRaises(RuntimeError):
+                        h.run("Hello", "Rules", threading.Event())
 
     def test_api_auth_and_public_profiles_never_contain_credentials(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.runtime))
@@ -88,22 +95,33 @@ class ResearcherTests(unittest.TestCase):
         self.assertNotIn("private-api-secret", data)
         self.assertNotIn("test-token", data)
 
-    def test_worker_executes_tools_and_persists_final_and_history(self):
-        output = self.root / "research" / self.sid / "artifacts" / "table.csv"
+    def run_fake(self, tid, native_id="native-session", answer="Report created"):
+        task = self.runtime.store.query("SELECT * FROM tasks WHERE id=?", (tid,))[0]
+        with patch("researcher.service.Harness") as mocked:
+            def run(prompt, instructions, cancel):
+                mocked.call_args.args[5](native_id)
+                return answer
+            mocked.return_value.run.side_effect = run
+            self.runtime.run_task(task, threading.Event())
+            return mocked
+
+    def test_native_session_resumes_after_restart_and_switch_bootstraps_history(self):
         self.runtime.submit(self.body(permission="full"))
-        task = self.runtime.store.query("SELECT * FROM tasks")[0]
-        with patch("researcher.service.Provider") as mocked:
-            mocked.return_value.step.side_effect = [("Creating a table", [{"id": "call-1", "name": "write_file", "arguments": {"path": str(output), "content": "value\n42\n"}}]), ("Table written: artifacts/table.csv", [])]
-            self.runtime.run_task(task, threading.Event())
-        self.assertEqual(output.read_text(), "value\n42\n")
+        first = self.run_fake("task-a")
+        self.assertIsNone(first.call_args.kwargs["session_id"])
         self.assertEqual(self.runtime.store.query("SELECT status FROM tasks")[0]["status"], "completed")
-        self.runtime.submit(self.body("task-b"))
-        task = self.runtime.store.query("SELECT * FROM tasks WHERE id='task-b'")[0]
-        with patch("researcher.service.Provider") as mocked:
-            mocked.return_value.step.return_value = ("Continued", [])
-            self.runtime.run_task(task, threading.Event())
-            history = mocked.call_args.args[2]
-            self.assertIn("Table written", history[1]["content"])
+        self.runtime = Runtime(self.config, self.root / "research")
+        self.runtime.submit(self.body("task-b", permission="full"))
+        second = self.run_fake("task-b")
+        self.assertEqual(second.call_args.kwargs["session_id"], "native-session")
+        self.assertEqual(second.return_value.run.call_args.args[0], "Inspect results")
+        # Changing model/endpoint/permissions cannot reuse an incompatible session.
+        self.runtime.submit(self.body("task-c", permission="read"))
+        third = self.run_fake("task-c", "different-native")
+        self.assertIsNone(third.call_args.kwargs["session_id"])
+        transcript = third.call_args.args[2] / "previous-conversation.json"
+        self.assertIn("Report created", transcript.read_text())
+        self.assertIn(str(transcript), third.return_value.run.call_args.args[0])
 
     def test_accepted_model_is_frozen_and_credentials_are_not_in_task(self):
         self.runtime.submit(self.body())
@@ -111,10 +129,18 @@ class ResearcherTests(unittest.TestCase):
         self.assertNotIn("private-api-secret", task["body"])
         self.runtime.profiles["model"]["model"] = "changed-model"
         self.runtime.submit(self.body())
-        with patch("researcher.service.Provider") as mocked:
-            mocked.return_value.step.return_value = ("Done", [])
+        mocked = self.run_fake("task-a")
+        self.assertEqual(mocked.call_args.args[0]["model"], "custom-model")
+
+    def test_failed_native_turn_is_not_completed_and_secret_is_redacted(self):
+        self.runtime.submit(self.body())
+        task = self.runtime.store.query("SELECT * FROM tasks")[0]
+        with patch("researcher.service.Harness") as mocked:
+            mocked.return_value.run.side_effect = RuntimeError("provider failure private-api-secret")
             self.runtime.run_task(task, threading.Event())
-            self.assertEqual(mocked.call_args.args[0]["model"], "custom-model")
+        row = self.runtime.store.query("SELECT * FROM tasks")[0]
+        self.assertEqual(row["status"], "failed")
+        self.assertNotIn("private-api-secret", row["result"])
 
     def test_terminal_observer_delivers_to_origin_and_deduplicates_after_restart(self):
         cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))
@@ -140,27 +166,46 @@ class ResearcherTests(unittest.TestCase):
         self.assertEqual(len(notifications), 1)
         self.assertEqual(notifications[0]["run_id"], "run-a")
 
-    def test_provider_protocols_replay_native_tool_blocks(self):
-        for wire in ("responses", "anthropic_messages", "chat_completions"):
-            with self.subTest(wire=wire):
-                profile = {**self.config["profiles"][0], "wire_api": wire}
-                agent = Provider(profile, "Analyze", [{"role": "user", "content": "go"}], TOOLS[:2], lambda *a: None)
-                if wire == "responses":
-                    response = {"output": [{"type": "reasoning", "id": "rs", "encrypted_content": "opaque", "summary": []}, {"type": "function_call", "call_id": "c", "name": "list_files", "arguments": '{"path":"/runs"}'}]}
-                elif wire == "anthropic_messages":
-                    response = {"content": [{"type": "thinking", "thinking": "summary", "signature": "signature"}, {"type": "tool_use", "id": "c", "name": "list_files", "input": {"path": "/runs"}}]}
-                else:
-                    response = {"choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "summary", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "list_files", "arguments": '{"path":"/runs"}'}}]}}]}
-                transport = SimpleNamespace(Client=MagicMock(), Timeout=MagicMock())
-                with patch("researcher.providers.httpx", transport):
-                    transport.Client.return_value.__enter__.return_value.post.return_value = SimpleNamespace(status_code=200, is_error=False, json=lambda: response)
-                    text, calls = agent.step()
-                self.assertEqual(calls[0]["id"], "c")
-                agent.results([("c", "[]")])
-                payload = agent.payload()
-                serialized = json.dumps(payload)
-                self.assertIn("function_call_output" if wire == "responses" else "tool_result" if wire == "anthropic_messages" else "tool_call_id", serialized)
-                self.assertIn("opaque" if wire == "responses" else "signature" if wire == "anthropic_messages" else "reasoning_content", serialized)
+    def test_native_events_require_terminal_success_and_preserve_raw_usage(self):
+        for kind in ("claude", "codex"):
+            events, sessions = [], []
+            stream = NativeEvents(kind, lambda k, d: events.append((k, d)), sessions.append)
+            if kind == "codex":
+                stream.accept({"type": "thread.started", "thread_id": "native"})
+                stream.accept({"type": "error", "message": "Temporary failure; native retry"})
+                stream.accept({"type": "item.completed", "item": {"type": "agent_message", "text": "Done"}})
+                terminal = {"type": "turn.completed", "usage": {"input_tokens": 17, "cached_input_tokens": 12, "output_tokens": 6}}
+            else:
+                stream.accept({"type": "system", "subtype": "init", "session_id": "native"})
+                terminal = {"type": "result", "subtype": "success", "is_error": False, "result": "Done", "usage": {"input_tokens": 17}}
+            with self.assertRaises(RuntimeError):
+                stream.result(0)
+            stream.accept(terminal)
+            self.assertEqual(stream.result(0), "Done")
+            self.assertEqual(sessions, ["native"])
+            self.assertEqual(next(d["usage"] for k, d in events if k == "usage"), terminal["usage"])
+            with self.assertRaises(RuntimeError):
+                stream.result(1)
+        stream = NativeEvents("claude", lambda *a: None, lambda *a: None)
+        stream.accept({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["API failed"]})
+        with self.assertRaisesRegex(RuntimeError, "API failed"):
+            stream.result(0)
+
+    def test_only_claude_and_codex_are_exposed_and_auto_default_skips_dgx(self):
+        cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))
+        cfg.ai.profiles = [
+            AiProfile(id="dgx", label="DGX", model="local", wire_api="chat_completions", api_key="local"),
+            AiProfile(id="claude", label="Claude", model="claude", wire_api="anthropic_messages", api_key="key"),
+            AiProfile(id="codex", label="Codex", model="gpt", wire_api="responses", api_key="key"),
+        ]
+        cfg.ai.active_profile = "dgx"
+        cfg.researcher = resolve_settings({}, self.root, cfg)
+        self.assertEqual(cfg.researcher["active_profile"], "claude")
+        exported = tomllib.loads(exported_config(cfg, "token"))
+        self.assertEqual([p["id"] for p in exported["profiles"]], ["claude", "codex"])
+        self.assertEqual([p["harness"] for p in exported["profiles"]], ["claude", "codex"])
+        with self.assertRaisesRegex(ValueError, "Claude"):
+            resolve_settings({"active_profile": "dgx"}, self.root, cfg)
 
     def test_export_toml_and_mount_boundaries(self):
         cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))

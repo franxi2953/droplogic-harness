@@ -120,7 +120,9 @@ preload = false
 # model = "large-v3-turbo"
 
 # --- Results Analysis: isolated scientific agent ------------------------------
-# Reuses the resolved [[ai.profiles]] and keys above, including custom API URLs.
+# Uses official Claude Code / Codex harnesses inside Docker.
+# Only anthropic_messages and responses profiles appear here; DGX remains
+# available to the hardware agent. URLs/keys still come from [[ai.profiles]].
 [researcher]
 enabled = true
 port = 8790
@@ -130,9 +132,11 @@ permissions = ["read", "full"]
 default_permission = "full"
 memory = "4g"
 cpus = 2
-exec_timeout = 600
-max_rounds = 80
-# active_profile = "dgx-gateway" # Defaults to ai.active_profile.
+request_timeout_seconds = 7200 # Whole request watchdog; 0 disables it.
+# No custom tool-round limit: the official harness manages its own context.
+# active_profile = "gpt-5-6-sol" # Defaults to the active supported AI profile,
+# or the first configured Claude/Codex profile if the hardware agent uses DGX.
+# full = native bypass/yolo mode INSIDE Docker; read = restricted native tools.
 # Dashboard runs and DropLogic captures are mounted read-only automatically.
 # Optional additional RESULTS directories (never a drive/home/repository):
 # [[researcher.sources]]

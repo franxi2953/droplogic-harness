@@ -6,6 +6,7 @@
   let fileGeneration = 0, previewGeneration = 0, pending = null;
   let models = [], lastFiles = '', lastJobs = '', lastModelSignature = '';
   const drafts = new Map();
+  const partials = new Map();
   const json = async (url, body) => {
     const response = await fetch(url, body === undefined ? {cache: 'no-store'} : {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
@@ -34,6 +35,7 @@
     $('analysisPreview').replaceChildren(empty);
   }
   function conversationReset() {
+    partials.clear();
     after = 0;
     lastJobs = '';
     $('analysisJobs').replaceChildren();
@@ -77,7 +79,8 @@
         lastModelSignature = signature;
         const model = $('analysisModel').value || saved('model') || status.default_profile;
         $('analysisModel').replaceChildren(...models.map(p => {
-          const option = new Option(p.label + (p.configured ? '' : ' · unconfigured'), p.id);
+          const harness = p.harness === 'claude' ? 'Claude Code' : p.harness === 'codex' ? 'Codex' : '';
+          const option = new Option(p.label + (harness ? ' · ' + harness : '') + (p.configured ? '' : ' · unconfigured'), p.id);
           option.disabled = !p.configured;
           return option;
         }));
@@ -119,11 +122,34 @@
       if (event.seq <= after) continue;
       after = event.seq;
       const data = event.data || {};
-      if (event.kind === 'usage' || event.kind === 'started') continue;
-      if (['thinking', 'tool_started', 'tool_finished', 'retry'].includes(event.kind)) {
+      if (event.kind === 'message_delta' || event.kind === 'thinking_delta') {
+        const channel = event.kind === 'message_delta' ? 'message' : 'thinking';
+        const key = event.task_id + ':' + channel;
+        let partial = partials.get(key);
+        if (!partial) {
+          const item = element('article', 'analysis-message');
+          const body = element('div', 'analysis-message-body', '');
+          item.append(element('div', 'analysis-message-label', channel === 'message' ? 'Researcher · streaming' : 'Thinking · streaming'), body);
+          list.append(item);
+          partial = {item, body}; partials.set(key, partial);
+        }
+        partial.body.textContent += data.text || '';
+        continue;
+      }
+      if (['message', 'thinking', 'completed', 'failed', 'cancelled', 'interrupted'].includes(event.kind)) {
+        for (const channel of ['message', 'thinking']) {
+          if (['message', 'thinking'].includes(event.kind) && event.kind !== channel) continue;
+          const key = event.task_id + ':' + channel;
+          partials.get(key)?.item.remove(); partials.delete(key);
+        }
+      }
+      if (['usage', 'started', 'harness_event'].includes(event.kind)) continue;
+      if (['thinking', 'tool_started', 'tool_finished', 'retry', 'harness_started', 'harness_diagnostic'].includes(event.kind)) {
         const detail = element('details', 'analysis-tool');
         const mark = event.kind === 'tool_started' ? '→' : data.ok === false ? '!' : '✓';
-        const label = event.kind === 'thinking' ? 'Thinking summary' : event.kind === 'retry' ? 'Provider retry' : `${mark} ${data.name}`;
+        const label = event.kind === 'thinking' ? 'Thinking summary' : event.kind === 'retry' ? 'Provider retry'
+          : event.kind === 'harness_started' ? `${data.harness} · ${data.resumed ? 'Session resumed' : 'New native session'}`
+          : event.kind === 'harness_diagnostic' ? `${data.harness} diagnostics` : `${mark} ${data.name}`;
         detail.append(element('summary', '', label), element('pre', '', data.text || JSON.stringify(data.arguments || data, null, 2)));
         list.append(detail);
       } else if (event.kind !== 'completed') {

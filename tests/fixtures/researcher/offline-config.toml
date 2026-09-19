@@ -1,0 +1,3 @@
+# Offline configuration for the container bootstrap test. No real credentials.
+token = "offline-test-only"
+profiles = []

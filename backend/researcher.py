@@ -47,11 +47,24 @@ def resolve_settings(raw, base, config):
             raise ValueError("researcher.private_dir must be outside all data mounts")
     if any(Path(runs).is_relative_to(Path(s["path"])) or Path(s["path"]).is_relative_to(Path(runs)) for s in sources):
         raise ValueError("Researcher writable runs must not overlap read-only sources")
+    from dataclasses import asdict
+    from researcher.profiles import supported_profiles
+    profiles = supported_profiles([asdict(p) for p in config.ai.profiles])
+    available = {p["id"] for p in profiles}
+    active_profile = raw.get("active_profile")
+    if active_profile and active_profile not in available:
+        raise ValueError("researcher.active_profile must select Claude (anthropic_messages) or Codex (responses)")
+    if not active_profile:
+        active_profile = config.ai.active_profile if config.ai.active_profile in available else next(
+            (p["id"] for p in profiles if p.get("api_key")), profiles[0]["id"] if profiles else None)
+    timeout = int(raw.get("request_timeout_seconds", 7200))
+    if timeout < 0:
+        raise ValueError("researcher.request_timeout_seconds must be nonnegative (0 means unlimited)")
     return {"enabled": bool(raw.get("enabled", True)), "port": port, "runs_dir": runs, "private_dir": private,
             "sources": sources, "permissions": permissions, "default_permission": default,
-            "active_profile": raw.get("active_profile") or config.ai.active_profile,
+            "active_profile": active_profile,
             "memory": str(raw.get("memory", "4g")), "cpus": float(raw.get("cpus", 2)),
-            "exec_timeout": int(raw.get("exec_timeout", 600)), "max_rounds": int(raw.get("max_rounds", 80))}
+            "request_timeout_seconds": timeout}
 
 
 def tools():
