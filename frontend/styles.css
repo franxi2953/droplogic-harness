@@ -1528,6 +1528,10 @@ button:disabled {
   overflow: hidden;
 }
 
+.viewer.matrix:has(.matrix-initialization-overlay:not([hidden])) > .empty {
+  visibility: hidden;
+}
+
 .visual-panel {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);

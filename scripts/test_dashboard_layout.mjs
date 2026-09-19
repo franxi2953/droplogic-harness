@@ -48,6 +48,7 @@ await page.addInitScript(() => {
 
 try {
   await page.goto(`http://127.0.0.1:${address.port}/`, {waitUntil: "domcontentloaded"});
+  await page.waitForFunction(() => !document.querySelector("#matrixInitializationOverlay")?.hidden);
   const layout = await page.evaluate(() => {
     const conversation = document.querySelector(".conversation-panel").getBoundingClientRect();
     const streamer = document.querySelector(".streamer-panel").getBoundingClientRect();
@@ -62,6 +63,7 @@ try {
   assert.ok(Math.abs(layout.conversationTop - layout.matrixTop) <= 1, JSON.stringify(layout));
   assert.equal(layout.menus.length, 2, JSON.stringify(layout));
   assert.ok(layout.menus.every((menu) => menu.background !== "rgba(0, 0, 0, 0)" && menu.border !== "0px"), JSON.stringify(layout));
+  assert.equal(await page.locator("#matrixEmpty").evaluate((node) => getComputedStyle(node).visibility), "hidden");
   await page.getByText("Laboratory", {exact: false}).click();
   assert.equal(await page.locator(".menu-category[open] .menu-items").count(), 1);
   await mkdir(dirname(output), {recursive: true});
