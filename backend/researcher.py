@@ -3,6 +3,7 @@
 No model-generated command ever executes here. Only Docker runs the harness.
 """
 import asyncio
+import http.client
 import json
 import mimetypes
 from pathlib import Path
@@ -97,7 +98,7 @@ class ResearcherBridge:
             except Exception:
                 message = "Researcher request failed"
             raise ValueError(message) from None
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
             raise ValueError("Researcher is offline. Start Docker Desktop and run start.ps1.") from None
 
     def validate_run(self, rid):

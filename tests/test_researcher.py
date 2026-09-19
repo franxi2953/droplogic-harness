@@ -1,4 +1,5 @@
 import asyncio
+import http.client
 from dataclasses import asdict
 from http.server import ThreadingHTTPServer
 import json
@@ -138,6 +139,17 @@ class ResearcherTests(unittest.TestCase):
             data = response.read().decode()
         self.assertNotIn("private-api-secret", data)
         self.assertNotIn("test-token", data)
+
+    def test_bridge_treats_startup_disconnect_as_retryable_offline_state(self):
+        cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))
+        cfg.researcher = resolve_settings({}, self.root, cfg)
+        private = Path(cfg.researcher["private_dir"])
+        private.mkdir(parents=True)
+        (private / "token").write_text("test-token")
+        bridge = ResearcherBridge(cfg, cfg.runs_dir)
+        with patch("backend.researcher.urllib.request.urlopen", side_effect=http.client.RemoteDisconnected("starting")):
+            with self.assertRaisesRegex(ValueError, "offline"):
+                bridge.request("GET", "/status")
 
     def run_fake(self, tid, native_id="native-session", answer="Report created"):
         task = self.runtime.store.query("SELECT * FROM tasks WHERE id=?", (tid,))[0]
