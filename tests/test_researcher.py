@@ -59,6 +59,50 @@ class ResearcherTests(unittest.TestCase):
         events = self.runtime.store.query("SELECT * FROM events WHERE kind='cancelled'")
         self.assertEqual(len(events), 1)
 
+    def test_persistent_goal_lifecycle_and_prompt_context(self):
+        self.assertEqual(self.runtime.goal(self.sid, "run-a")["status"], "none")
+        goal = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "set", "text": "Compare all replicates"})
+        self.assertEqual(goal["status"], "active")
+        self.runtime.submit(self.body())
+        mocked = self.run_fake("task-a")
+        instructions = mocked.return_value.run.call_args.args[1]
+        self.assertIn("Persistent analysis goal: Compare all replicates", instructions)
+        paused = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "pause"})
+        self.assertEqual(paused["status"], "paused")
+        completed = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "complete"})
+        self.assertEqual(completed["status"], "completed")
+        cleared = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "clear"})
+        self.assertEqual(cleared["status"], "none")
+        self.assertTrue(self.runtime.store.query("SELECT * FROM events WHERE kind='goal_updated'"))
+
+    def test_steer_queues_priority_resume_and_interrupts_only_same_session(self):
+        self.runtime.submit(self.body())
+        with self.runtime.store.connect() as db:
+            db.execute("UPDATE tasks SET status='running' WHERE id='task-a'")
+        cancel = threading.Event()
+        self.runtime.active_cancel = ("task-a", cancel)
+        steered = self.runtime.steer(self.body("task-b", prompt="Focus on the outlier"))
+        self.assertEqual(steered["interrupted_task_id"], "task-a")
+        self.assertTrue(cancel.is_set())
+        queued = self.runtime.store.query("SELECT body,priority FROM tasks WHERE id='task-b'")[0]
+        self.assertEqual(queued["priority"], 0)
+        self.assertEqual(json.loads(queued["body"])["mode"], "steer")
+        task = self.runtime.store.query("SELECT * FROM tasks WHERE id='task-b'")[0]
+        with patch("researcher.service.Harness") as mocked:
+            mocked.return_value.run.return_value = "continued"
+            self.runtime.run_task(task, threading.Event())
+        self.assertIn("operator interrupted the previous turn", mocked.return_value.run.call_args.args[0])
+
+        other = self.runtime.session({"run_id": "run-a"})["session_id"]
+        not_cancelled = threading.Event()
+        self.runtime.active_cancel = ("task-a", not_cancelled)
+        queued = self.runtime.steer({**self.body("task-c", prompt="Independent request"), "session_id": other})
+        self.assertIsNone(queued["interrupted_task_id"])
+        self.assertFalse(not_cancelled.is_set())
+        stored = self.runtime.store.query("SELECT body,priority FROM tasks WHERE id='task-c'")[0]
+        self.assertEqual(stored["priority"], 10)
+        self.assertEqual(json.loads(stored["body"])["mode"], "queue")
+
     def test_permissions_enforced_by_native_harness_and_container_gate(self):
         with self.assertRaises(ValueError):
             self.runtime.submit(self.body(permission="host"))

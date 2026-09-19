@@ -112,11 +112,17 @@ class ResearcherBridge:
         if path == "/sessions":
             return self.request(method, path + ("?" + urlencode({"run_id": rid}) if method == "GET" else ""), body)
         sessions = self.request("GET", "/sessions?" + urlencode({"run_id": rid}))["items"]
-        if path in {"/events", "/tasks"} and (body or {}).get("session_id", query.get("session_id", [""])[0]) not in {s["id"] for s in sessions}:
+        if path in {"/events", "/tasks", "/steer", "/goal"} and (body or {}).get("session_id", query.get("session_id", [""])[0]) not in {s["id"] for s in sessions}:
             raise ValueError("Session does not belong to this run")
         if path == "/events" and method == "GET":
             return self.request(method, "/events?" + urlencode({"session_id": query["session_id"][0], "after": query.get("after", [0])[0]}))
         if path == "/tasks" and method == "POST":
+            return self.request(method, path, body)
+        if path == "/steer" and method == "POST":
+            return self.request(method, path, body)
+        if path == "/goal":
+            if method == "GET":
+                return self.request(method, path + "?" + urlencode({"session_id": query["session_id"][0], "run_id": rid}))
             return self.request(method, path, body)
         if path == "/cancel" and method == "POST":
             task = next((t for t in self.request("GET", "/tasks")["items"] if t["id"] == body.get("task_id") and t["run_id"] == rid), None)

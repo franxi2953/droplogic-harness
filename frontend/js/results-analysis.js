@@ -5,6 +5,8 @@
   let source = 'run', folder = '', after = 0, online = false, polling = false;
   let fileGeneration = 0, previewGeneration = 0, pending = null;
   let models = [], lastFiles = '', lastJobs = '', lastModelSignature = '';
+  let runningTask = null, pendingTasks = 0;
+  let goal = {text: '', status: 'none', updated: null};
   const drafts = new Map();
   const partials = new Map();
   const json = async (url, body) => {
@@ -40,6 +42,7 @@
     lastJobs = '';
     $('analysisJobs').replaceChildren();
     $('analysisConversation').replaceChildren(element('p', 'analysis-chat-empty', 'Ask a scientific question about this experiment. The research agent can inspect your data, run Python and create reports in its Docker workspace.'));
+    runningTask = null; pendingTasks = 0; goal = {text: '', status: 'none', updated: null}; renderGoal();
   }
   function setRun(id) {
     if (!id || id === run) return;
@@ -54,11 +57,20 @@
   }
   function setActive(value) { active = value; if (value) { loadFiles(); poll(); } }
   function controls() {
-    $('analysisSend').disabled = !online || busy || !run || !models.some(p => p.id === $('analysisModel').value && p.configured);
-    $('analysisNewSession').disabled = !online || busy || !run;
-    $('analysisSession').disabled = busy;
-    $('analysisModel').disabled = busy;
-    $('analysisPermission').disabled = busy;
+    const configured = models.some(p => p.id === $('analysisModel').value && p.configured);
+    const hasPrompt = Boolean($('analysisPrompt').value.trim());
+    $('analysisSend').disabled = !online || busy || !run || !hasPrompt || !configured;
+    $('analysisSend').firstChild.textContent = runningTask ? 'Steer ' : 'Send ';
+    $('analysisQueue').hidden = !runningTask;
+    $('analysisQueue').disabled = !online || busy || !run || !hasPrompt || !configured;
+    $('analysisNewSession').disabled = !online || busy || !run || pendingTasks > 0;
+    $('analysisSession').disabled = busy || pendingTasks > 0;
+    $('analysisModel').disabled = busy || pendingTasks > 0;
+    $('analysisPermission').disabled = busy || pendingTasks > 0;
+    $('analysisSetGoal').disabled = !online || busy || !run || !hasPrompt;
+    $('analysisToggleGoal').disabled = !online || busy || goal.status === 'none' || goal.status === 'completed';
+    $('analysisCompleteGoal').disabled = !online || busy || goal.status === 'none' || goal.status === 'completed';
+    $('analysisClearGoal').disabled = !online || busy || goal.status === 'none';
     $('analysisPermissionHint').textContent = $('analysisPermission').value === 'read'
       ? 'Can list and read files. Shell execution and writing are disabled.'
       : 'Can execute commands and change files throughout Docker and all analysis sessions. Experiment sources stay read-only.';
@@ -97,10 +109,11 @@
       $('analysisSession').value = session;
       if (session) {
         const sid = session;
-        const [events, tasks] = await Promise.all([api('/events', {session_id: sid, after}), api('/run-tasks')]);
+        const [events, tasks, currentGoal] = await Promise.all([api('/events', {session_id: sid, after}), api('/run-tasks'), api('/goal', {session_id: sid})]);
         if (gen !== generation || sid !== session) return;
         appendEvents(events.items);
         jobs(tasks.items.filter(t => t.session_id === sid));
+        goal = currentGoal; renderGoal();
       }
       if ($('analysisError').dataset.offline === 'true') { error(); delete $('analysisError').dataset.offline; }
     } catch (exc) {
@@ -154,7 +167,8 @@
         list.append(detail);
       } else if (event.kind !== 'completed') {
         const item = element('article', 'analysis-message ' + event.kind);
-        const label = event.kind === 'prompt' ? 'You · ' + (data.profile_id || '') : event.kind === 'message' ? 'Researcher' : event.kind;
+        const label = event.kind === 'prompt' ? 'You · ' + (data.profile_id || '') : event.kind === 'message' ? 'Researcher'
+          : event.kind === 'goal_updated' ? `Goal · ${data.status}` : event.kind === 'steer_requested' ? 'Steering requested' : event.kind;
         item.append(element('div', 'analysis-message-label', label), element('div', 'analysis-message-body', data.prompt || data.text || ''));
         list.append(item);
       }
@@ -165,7 +179,10 @@
     const signature = JSON.stringify(tasks.map(t => [t.id, t.status]));
     if (signature === lastJobs) return;
     lastJobs = signature;
-    const nodes = tasks.filter(t => ['running', 'queued'].includes(t.status)).map(t => {
+    const activeTasks = tasks.filter(t => ['running', 'queued'].includes(t.status));
+    runningTask = activeTasks.find(t => t.status === 'running') || null;
+    pendingTasks = activeTasks.length;
+    const nodes = activeTasks.map(t => {
       const row = element('div', 'analysis-job');
       row.append(element('span', '', (t.status === 'running' ? '◉ Working' : '○ Queued') + ' · ' + t.id.slice(0, 8)));
       const button = element('button', '', 'Cancel');
@@ -179,7 +196,27 @@
     });
     if (!nodes.length && tasks.length) nodes.push(element('div', 'analysis-job', 'Latest request · ' + tasks[0].status));
     $('analysisJobs').replaceChildren(...nodes);
-    loadFiles();
+    controls(); loadFiles();
+  }
+  function renderGoal() {
+    const status = goal?.status || 'none';
+    $('analysisGoal').dataset.status = status;
+    $('analysisGoalStatus').textContent = status === 'none' ? 'No goal' : status[0].toUpperCase() + status.slice(1);
+    $('analysisGoalText').textContent = goal?.text || 'Set a persistent goal for this analysis session';
+    $('analysisToggleGoal').textContent = status === 'paused' ? 'Resume' : 'Pause';
+  }
+  async function updateGoal(action) {
+    if (busy || !run) return;
+    const rid = run;
+    if (!session && !await newSession()) return;
+    const body = {run_id: rid, session_id: session, action};
+    if (action === 'set') body.text = $('analysisPrompt').value.trim();
+    busy = true; controls(); error();
+    try {
+      goal = await api('/goal', {}, body);
+      if (rid === run) renderGoal();
+    } catch (exc) { if (rid === run) error(exc.message); }
+    finally { busy = false; controls(); poll(); }
   }
   async function newSession() {
     const gen = generation;
@@ -191,18 +228,19 @@
       return session;
     } catch (exc) { if (gen === generation) error(exc.message); return null; }
   }
-  async function submit() {
+  async function submit(mode = 'auto') {
     if (busy || !run || !$('analysisPrompt').value.trim()) return;
     const rid = run;
     busy = true; controls(); error();
     try {
       if (!session && !await newSession()) return;
       if (rid !== run) return;
-      const body = {run_id: rid, session_id: session, prompt: $('analysisPrompt').value.trim(), profile_id: $('analysisModel').value, permission: $('analysisPermission').value};
+      const steering = mode === 'steer' || (mode === 'auto' && runningTask);
+      const body = {run_id: rid, session_id: session, prompt: $('analysisPrompt').value.trim(), profile_id: $('analysisModel').value, permission: $('analysisPermission').value, mode: steering ? 'steer' : 'queue'};
       // A timed-out retry uses the same ID/body. Editing any field creates a new request.
       const key = JSON.stringify(body);
       if (!pending || pending.key !== key) pending = {key, id: crypto.randomUUID().replaceAll('-', '')};
-      await api('/tasks', {}, {...body, task_id: pending.id});
+      await api(steering ? '/steer' : '/tasks', {}, {...body, task_id: pending.id});
       if (rid !== run) return;
       pending = null; $('analysisPrompt').value = ''; drafts.delete(rid);
     } catch (exc) { if (rid === run) error(exc.message); }
@@ -314,11 +352,17 @@
   $('analysisSession').onchange = () => { session = $('analysisSession').value; generation++; persist('session.' + run, session); conversationReset(); poll(); };
   $('analysisModel').onchange = () => { persist('model', $('analysisModel').value); controls(); };
   $('analysisPermission').onchange = () => { persist('permission', $('analysisPermission').value); controls(); };
-  $('analysisSend').onclick = submit;
-  $('analysisPrompt').onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); if (!$('analysisSend').disabled) submit(); } };
+  $('analysisSetGoal').onclick = () => updateGoal('set');
+  $('analysisToggleGoal').onclick = () => updateGoal(goal.status === 'paused' ? 'resume' : 'pause');
+  $('analysisCompleteGoal').onclick = () => updateGoal('complete');
+  $('analysisClearGoal').onclick = () => updateGoal('clear');
+  $('analysisSend').onclick = () => submit('auto');
+  $('analysisQueue').onclick = () => submit('queue');
+  $('analysisPrompt').oninput = controls;
+  $('analysisPrompt').onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); if (!$('analysisSend').disabled) submit('auto'); } };
   document.addEventListener('click', e => document.querySelectorAll('.menu-category[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('button')) d.open = false; }));
   document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('.menu-category[open]').forEach(d => d.open = false); });
   setInterval(() => { if (active && !document.hidden) poll(); }, 2000);
   window.ResultsAnalysis = {setRun, setActive, notification};
-  controls();
+  renderGoal(); controls();
 })();

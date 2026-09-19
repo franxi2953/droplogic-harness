@@ -241,7 +241,6 @@ const state = {
   },
   layout: {
     collapsed: {
-      visuals: false,
       streamer: false,
       matrix: false,
       bottom: false,
@@ -1591,7 +1590,7 @@ function applyDashboardLayout(options = {}) {
   main.style.setProperty("--streamer-width", `${Math.round(state.layout.streamerRatio * 1000) / 10}%`);
   main.classList.toggle("layout-collapse-streamer", collapsed.streamer);
   main.classList.toggle("layout-collapse-matrix", collapsed.matrix);
-  main.classList.toggle("layout-collapse-visuals", collapsed.visuals || (collapsed.streamer && collapsed.matrix));
+  main.classList.toggle("layout-collapse-visuals", collapsed.streamer && collapsed.matrix);
   main.classList.toggle("layout-collapse-bottom", collapsed.bottom);
   main.classList.toggle("layout-collapse-chat", collapsed.chat);
   document.querySelector(".streamer-panel")?.classList.toggle("collapsed", collapsed.streamer);
@@ -1619,7 +1618,6 @@ function updateDashboardCollapseButtons() {
   const labels = {
     streamer: "streamer",
     matrix: "matrix",
-    visuals: "visual panels",
     bottom: "bottom panels",
     chat: "conversation",
   };
@@ -1653,8 +1651,8 @@ function startDashboardResize(event, resizer) {
 function canResizeDashboardKind(kind) {
   const collapsed = state.layout.collapsed;
   if (kind === "chat") return !collapsed.chat;
-  if (kind === "bottom") return !collapsed.bottom && !collapsed.visuals && !(collapsed.streamer && collapsed.matrix);
-  if (kind === "visual") return !collapsed.visuals && !collapsed.streamer && !collapsed.matrix;
+  if (kind === "bottom") return !collapsed.bottom && !(collapsed.streamer && collapsed.matrix);
+  if (kind === "visual") return !collapsed.streamer && !collapsed.matrix;
   return false;
 }
 
@@ -6144,7 +6142,7 @@ function isMatrixPanelVisible() {
 }
 
 function shouldRenderMatrixPanel() {
-  if (state.layout.collapsed.visuals || state.layout.collapsed.matrix) return false;
+  if (state.layout.collapsed.matrix) return false;
   const canvas = $("matrixScene");
   if (!canvas) return false;
   return true;

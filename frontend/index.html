@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=20260722-streamer-source-select" />
-    <link rel="stylesheet" href="/js/results-analysis.css?v=1" />
+    <link rel="stylesheet" href="/styles.css?v=20260919-layout-align" />
+    <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
   </head>
   <body>
     <main class="app">
@@ -71,12 +71,6 @@
         <section class="main-layout" id="mainLayout">
           <section class="control-surface">
             <section class="visual-section">
-              <header class="section-header">
-                <div class="panel-title">
-                  <button class="panel-collapse section-collapse" type="button" data-collapse-panel="visuals" title="Fold visual panels" aria-label="Fold visual panels" aria-expanded="true"></button>
-                  <h2>Visuals</h2>
-                </div>
-              </header>
               <section class="visual-grid">
                 <article class="panel visual-panel streamer-panel">
                   <header>
@@ -459,6 +453,10 @@
             <section class="analysis-chat">
               <div class="analysis-panel-title"><strong>Research agent</strong><span class="analysis-docker-label">Docker</span></div>
               <div class="analysis-session-row"><select id="analysisSession" aria-label="Analysis session"></select><button id="analysisNewSession" title="Create a new conversation" aria-label="New analysis session">+</button></div>
+              <div id="analysisGoal" class="analysis-goal" data-status="none">
+                <div class="analysis-goal-copy"><span id="analysisGoalStatus">No goal</span><strong id="analysisGoalText">Set a persistent goal for this analysis session</strong></div>
+                <div class="analysis-goal-actions"><button id="analysisSetGoal" type="button">Set</button><button id="analysisToggleGoal" type="button" disabled>Pause</button><button id="analysisCompleteGoal" type="button" disabled>Complete</button><button id="analysisClearGoal" type="button" disabled>Clear</button></div>
+              </div>
               <div id="analysisConversation" class="analysis-conversation" role="log" aria-label="Research conversation" aria-live="polite"></div>
               <div id="analysisJobs" class="analysis-jobs" aria-live="polite"></div>
               <div id="analysisError" class="analysis-error" role="alert" hidden></div>
@@ -466,7 +464,7 @@
                 <div class="analysis-settings"><label class="analysis-field"><span>Model for next message</span><select id="analysisModel"></select></label><label class="analysis-field"><span>Permissions</span><select id="analysisPermission"></select></label></div>
                 <p id="analysisPermissionHint" class="analysis-permission-hint"></p>
                 <textarea id="analysisPrompt" rows="3" placeholder="Analyze these results…" aria-label="Message to research agent"></textarea>
-                <div class="analysis-send-row"><span>Ctrl + Enter to send</span><button id="analysisSend">Send to researcher <span aria-hidden="true">↗</span></button></div>
+                <div class="analysis-send-row"><span>Ctrl + Enter to send</span><div class="analysis-send-actions"><button id="analysisQueue" type="button" hidden>Queue</button><button id="analysisSend" type="button">Send <span aria-hidden="true">↗</span></button></div></div>
               </div>
             </section>
           </div>
@@ -766,7 +764,7 @@
 
     <script src="/js/state-panel.js?v=20260918-live-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
-    <script src="/js/results-analysis.js?v=1"></script>
-    <script src="/app.js?v=20260919-analysis"></script>
+    <script src="/js/results-analysis.js?v=20260919-goals"></script>
+    <script src="/app.js?v=20260919-layout-align"></script>
   </body>
 </html>

@@ -42,7 +42,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, task_id TEXT, kind TEXT, data TEXT, created REAL);
             CREATE INDEX IF NOT EXISTS session_events ON events(session_id, seq);
             CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT PRIMARY KEY, fingerprint TEXT, native_id TEXT);
+            CREATE TABLE IF NOT EXISTS goals(session_id TEXT PRIMARY KEY, text TEXT NOT NULL, status TEXT NOT NULL, updated REAL NOT NULL);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+            if "priority" not in columns:
+                db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 10")
 
     @contextmanager
     def connect(self):
@@ -77,6 +81,7 @@ class Runtime:
         self.config, self.store = config, Store(root)
         self.profiles = {p["id"]: p for p in supported_profiles(config.get("profiles", []))}
         self.active_cancel = None
+        self.steer_requests = set()
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         for task in self.store.query("SELECT * FROM tasks WHERE status='running'"):
@@ -100,6 +105,49 @@ class Runtime:
         (folder / "session.json").write_text(json.dumps({"session_id": sid, "dashboard_run_id": run_id, "title": title}), encoding="utf-8")
         return {"session_id": sid, "run_id": run_id}
 
+    def session_owned(self, sid, rid=None):
+        sid = identifier(sid)
+        rows = self.store.query("SELECT id,run_id FROM sessions WHERE id=?", (sid,))
+        if not rows or (rid is not None and rows[0]["run_id"] != identifier(rid)):
+            raise ValueError("Session does not belong to this dashboard run")
+        return rows[0]
+
+    def goal(self, sid, rid=None):
+        self.session_owned(sid, rid)
+        rows = self.store.query("SELECT text,status,updated FROM goals WHERE session_id=?", (sid,))
+        return rows[0] if rows else {"text": "", "status": "none", "updated": None}
+
+    def update_goal(self, body):
+        sid = identifier(body["session_id"])
+        self.session_owned(sid, body["run_id"])
+        action = str(body.get("action") or "").strip().lower()
+        current = self.goal(sid)
+        now = time.time()
+        if action == "set":
+            text = str(body.get("text") or "").strip()
+            if not text or len(text) > 20000:
+                raise ValueError("Goal must contain 1–20000 characters")
+            status = "active"
+            with self.store.connect() as db:
+                db.execute("INSERT INTO goals VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET text=excluded.text,status=excluded.status,updated=excluded.updated",
+                           (sid, text, status, now))
+        elif action in {"pause", "resume", "complete"}:
+            if current["status"] == "none":
+                raise ValueError("Set a goal before changing its status")
+            status = {"pause": "paused", "resume": "active", "complete": "completed"}[action]
+            text = current["text"]
+            with self.store.connect() as db:
+                db.execute("UPDATE goals SET status=?,updated=? WHERE session_id=?", (status, now, sid))
+        elif action == "clear":
+            text, status = "", "none"
+            with self.store.connect() as db:
+                db.execute("DELETE FROM goals WHERE session_id=?", (sid,))
+        else:
+            raise ValueError("Unknown goal action")
+        result = {"text": text, "status": status, "updated": now}
+        self.store.event(sid, "goal", "goal_updated", {"action": action, **result})
+        return result
+
     def submit(self, body):
         tid, sid, rid = (identifier(body[k]) for k in ("task_id", "session_id", "run_id"))
         if not self.store.query("SELECT id FROM sessions WHERE id=? AND run_id=?", (sid, rid)):
@@ -112,25 +160,51 @@ class Runtime:
         prompt = str(body.get("prompt", "")).strip()
         if not prompt or len(prompt) > 100000:
             raise ValueError("Prompt must contain 1–100000 characters")
+        mode = str(body.get("mode") or "queue")
+        if mode not in {"queue", "steer"}:
+            raise ValueError("Unknown request mode")
         normalized = {k: body[k] for k in ("task_id", "session_id", "run_id", "profile_id", "permission")}
+        normalized["mode"] = mode
         normalized["prompt"] = prompt
         with self.store.connect() as db:
             old = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
             if old:
                 old_body = json.loads(old["body"])
                 old_body.pop("effective_profile", None)
+                old_body.setdefault("mode", "queue")
                 if old_body != normalized:
                     raise ValueError("Task ID already used for another request")
                 return {"task_id": tid, "status": old["status"], "session_id": sid}
             normalized["effective_profile"] = {k: v for k, v in profile.items() if k not in {"api_key", "api_key_env", "api_key_id"}}
             encoded = json.dumps(normalized, sort_keys=True)
-            db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?)", (tid, sid, rid, "queued", encoded, time.time(), None, None))
+            priority = 0 if mode == "steer" else 10
+            db.execute("INSERT INTO tasks(id,session_id,run_id,status,body,created,finished,result,priority) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (tid, sid, rid, "queued", encoded, time.time(), None, None, priority))
             db.execute("INSERT INTO events(session_id,task_id,kind,data,created) VALUES(?,?,?,?,?)", (sid, tid, "prompt", encoded, time.time()))
-        return {"task_id": tid, "session_id": sid, "status": "queued"}
+        return {"task_id": tid, "session_id": sid, "status": "queued", "mode": mode}
+
+    def steer(self, body):
+        interrupted = None
+        with self.lock:
+            if self.active_cancel:
+                active_id, active_cancel = self.active_cancel
+                rows = self.store.query("SELECT session_id,status FROM tasks WHERE id=?", (active_id,))
+                if (rows and rows[0]["session_id"] == body["session_id"] and rows[0]["status"] == "running"
+                        and not active_cancel.is_set()):
+                    interrupted = active_id
+            mode = "steer" if interrupted else "queue"
+            result = self.submit({**body, "mode": mode})
+            if interrupted:
+                self.steer_requests.add(active_id)
+                active_cancel.set()
+        if interrupted:
+            self.store.event(body["session_id"], result["task_id"], "steer_requested", {"interrupted_task_id": interrupted})
+        return {**result, "interrupted_task_id": interrupted}
 
     def cancel(self, tid):
         with self.lock:
             if self.active_cancel and self.active_cancel[0] == tid:
+                self.steer_requests.discard(tid)
                 self.active_cancel[1].set()
                 return {"status": "cancel_requested"}
             rows = self.store.query("SELECT * FROM tasks WHERE id=?", (identifier(tid),))
@@ -143,7 +217,7 @@ class Runtime:
     def worker(self):
         while not self.stopping.wait(.25):
             with self.lock:
-                rows = self.store.query("SELECT * FROM tasks WHERE status='queued' ORDER BY created,rowid LIMIT 1")
+                rows = self.store.query("SELECT * FROM tasks WHERE status='queued' ORDER BY priority,created,rowid LIMIT 1")
                 if not rows:
                     continue
                 task = rows[0]
@@ -155,6 +229,7 @@ class Runtime:
                 self.run_task(task, cancel)
             finally:
                 with self.lock:
+                    self.steer_requests.discard(task["id"])
                     self.active_cancel = None
 
     def run_task(self, task, cancel):
@@ -188,6 +263,8 @@ class Runtime:
             state_dir = folder / ".harness" / fingerprint
             state_dir.mkdir(parents=True, exist_ok=True)
             prompt = body["prompt"]
+            if body.get("mode") == "steer":
+                prompt = "The operator interrupted the previous turn with this steering update. Continue the same analysis session and follow it now:\n\n" + prompt
             if not native_id:
                 # Legacy/cross-provider turns stay available without a custom
                 # compactor. The native agent can read this complete transcript.
@@ -203,6 +280,12 @@ class Runtime:
                 with self.store.connect() as db:
                     db.execute("INSERT INTO native_sessions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET fingerprint=excluded.fingerprint,native_id=excluded.native_id",
                                (sid, fingerprint, native_id))
+            goal = self.goal(sid)
+            goal_context = ""
+            if goal["status"] == "active":
+                goal_context = f"\nPersistent analysis goal: {goal['text']}\nUse each turn to advance this goal and state clearly what remains."
+            elif goal["status"] == "paused":
+                goal_context = f"\nPaused analysis goal (context only; do not advance unless asked): {goal['text']}"
             instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
 Dashboard experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
 Publish reports, figures, CSV and reproducible analysis code in {folder / 'artifacts'}.
@@ -212,18 +295,19 @@ Use the built-in tools of your harness for shell execution, file editing and ana
 Never invent measurements. Source folders are live: distinguish incomplete experiments and report limitations.
 Scientific Python packages and PDF utilities are installed. Finish analysis commands before reporting completion.
 Preserve useful methods and intermediate results in workspace files. Final response should explain findings, limitations and artifact paths.
-Never put credentials or secrets in outputs."""
+Never put credentials or secrets in outputs.{goal_context}"""
             emit("started", {"profile_id": body["profile_id"], "permission": body["permission"]})
             harness = Harness(profile, folder / "workspace", state_dir, body["permission"], emit, save_session,
                               session_id=native_id, timeout=self.config.get("request_timeout_seconds", 7200))
             result = harness.run(prompt, instructions, cancel)
             status = "cancelled" if cancel.is_set() else "completed"
             if status == "cancelled":
-                result = "Cancelled by user"
+                result = "Interrupted by steering request" if tid in self.steer_requests else "Cancelled by user"
         except InterruptedError:
-            status, result = "cancelled", "Cancelled by user"
+            status, result = "cancelled", "Interrupted by steering request" if tid in self.steer_requests else "Cancelled by user"
         except Exception as exc:
-            status, result = ("cancelled", "Cancelled by user") if cancel.is_set() else ("failed", str(exc))
+            cancelled = "Interrupted by steering request" if tid in self.steer_requests else "Cancelled by user"
+            status, result = ("cancelled", cancelled) if cancel.is_set() else ("failed", str(exc))
         finally:
             self.store.finish(task, status, scrub(result))
 
@@ -232,6 +316,8 @@ Never put credentials or secrets in outputs."""
             return self.public()
         if path == "/sessions":
             return {"items": self.store.query("SELECT * FROM sessions WHERE run_id=? ORDER BY created", (identifier(query["run_id"][0]),))}
+        if path == "/goal":
+            return self.goal(query["session_id"][0], query.get("run_id", [None])[0])
         if path == "/tasks":
             columns = "SELECT id,session_id,run_id,status,created,finished,result FROM tasks"
             if query.get("run_id"):
@@ -278,6 +364,10 @@ def handler(runtime):
                         result = runtime.submit(body)
                     elif url.path == "/cancel":
                         result = runtime.cancel(body["task_id"])
+                    elif url.path == "/steer":
+                        result = runtime.steer(body)
+                    elif url.path == "/goal":
+                        result = runtime.update_goal(body)
                     else:
                         raise ValueError("Unknown endpoint")
                 self.respond(200, result)

@@ -157,6 +157,25 @@ jobs: configuration/image updates wait until an idle restart. This is a local
 trusted-operator preview; arbitrary full-access agent code can change its own
 container and shared session files.
 
+## Goals, queueing and steering
+
+Each analysis conversation can store one persistent goal. Its text and status
+(`active`, `paused` or `completed`) live in the Researcher SQLite database and
+survive browser, Dashboard and container restarts. An active goal is added to the
+system instructions for every native turn; a paused goal is supplied only as
+context. Setting a goal does not silently start a model request.
+
+When no request is running, **Send** starts the next turn. During a running turn,
+the same control becomes **Steer** and a separate **Queue** control appears.
+Queueing leaves the current process alone. Steering records the new instruction,
+terminates the current CLI process, and gives that instruction priority as the
+next turn in the same analysis conversation. The harness then uses `codex exec
+resume <thread-id> -` or `claude --resume <session-id>` as appropriate. This is
+an interrupt-and-resume operation: the non-interactive official CLIs do not
+accept a second operator message through stdin after a turn has started. Partial
+files produced before the interruption remain in the session workspace, and the
+event log identifies the interrupted and steering task IDs.
+
 ## Verification
 
 `python -m unittest discover -s tests -v` covers acceptance/recovery, permissions,

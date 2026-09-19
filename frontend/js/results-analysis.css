@@ -4,10 +4,11 @@
 .top-menu > .tabs button.active { background: #29343e; color: #b5e7ff; }
 .analysis-nav span { color: #87dcca; margin-right: 5px; }
 .menu-category { position: relative; }
-.menu-category summary { list-style: none; cursor: pointer; padding: 8px 11px; font-size: 12px; color: var(--muted); border-radius: 8px; }
+.menu-category summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; list-style: none; cursor: pointer; padding: 6px 9px; font-size: 12px; color: var(--text); border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); }
 .menu-category summary::-webkit-details-marker { display: none; }
-.menu-category summary span { margin-left: 12px; }
-.menu-category[open] summary, .menu-category summary:hover { background: var(--panel-2); color: var(--text); }
+.menu-category summary span { margin-left: 4px; color: var(--muted); }
+.menu-category[open] summary, .menu-category summary:hover { border-color: var(--accent); background: #29343e; color: var(--text); }
+.menu-category summary:focus-visible { outline: 2px solid rgba(100, 210, 255, .55); outline-offset: 2px; }
 .menu-items { position: absolute; top: calc(100% + 10px); right: 0; width: 230px; display: grid; gap: 4px; padding: 10px; border: 1px solid #43434c; border-radius: 12px; background: #202027; box-shadow: 0 18px 50px #0009; z-index: 40; }
 .menu-items button { width: 100%; text-align: left; background: transparent; border: 0; padding: 10px; border-radius: 6px; }
 .menu-items button:hover { background: #34343f; }
@@ -66,6 +67,16 @@
 .analysis-format-tags span { font-size: 9px; padding: 5px 8px; border: 1px solid #303742; border-radius: 4px; color: #919da9; }
 .analysis-session-row { display: flex; gap: 7px; padding: 0 14px 12px; border-bottom: 1px solid #303139; }
 .analysis-session-row button { background: #2d3540; font-size: 16px; }
+.analysis-goal { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 9px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #303139; border-left: 3px solid #555965; background: #1c1e25; }
+.analysis-goal[data-status="active"] { border-left-color: #79d6ae; background: #1d2726; }
+.analysis-goal[data-status="paused"] { border-left-color: #d7ae68; background: #29251f; }
+.analysis-goal[data-status="completed"] { border-left-color: #82b9df; background: #1e252c; }
+.analysis-goal-copy { min-width: 0; }
+.analysis-goal-copy span { display: block; margin-bottom: 3px; color: #8e98a5; font-size: 8px; font-weight: 720; letter-spacing: .12em; text-transform: uppercase; }
+.analysis-goal-copy strong { display: block; color: #d7dbe2; font-size: 10px; font-weight: 540; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.analysis-goal-actions { display: flex; gap: 4px; }
+.analysis-goal-actions button { padding: 4px 6px; border-color: #383b45; background: transparent; color: #aeb7c2; font-size: 9px; }
+.analysis-goal-actions button:hover:not(:disabled) { border-color: #71bfae; color: #e6f7f2; }
 .analysis-conversation { flex: 1; min-height: 120px; overflow: auto; padding: 15px; scroll-behavior: smooth; }
 .analysis-chat-empty { color: #929ca8; font-size: 12px; line-height: 1.8; padding: 14px 4px; }
 .analysis-message { font-size: 12px; line-height: 1.7; margin-bottom: 18px; overflow-wrap: anywhere; }
@@ -86,6 +97,8 @@
 .analysis-composer textarea:focus { outline: 1px solid #80b7c6; }
 .analysis-send-row { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 8px; }
 .analysis-send-row > span { color: #737e8c; font-size: 9px; }
+.analysis-send-actions { display: flex; align-items: center; gap: 6px; }
+#analysisQueue { background: transparent; border-color: #46505e; color: #adbac8; font-size: 10px; padding: 8px 10px; }
 #analysisSend { background: #a4d7d1; color: #142828; border: 0; font-size: 11px; font-weight: 650; border-radius: 6px; padding: 9px 12px; }
 #analysisSend:disabled { opacity: .4; }
 .analysis-error { padding: 10px 14px; background: #402b2b; color: #efb2a8; font-size: 11px; line-height: 1.6; }

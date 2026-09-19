@@ -13,7 +13,8 @@
     "bench:move:real": "node scripts/bench_real_dashboard_move.mjs",
     "test": "node --check scripts/bench_dashboard_ui.mjs && node --check scripts/bench_matrix_motion_live.mjs && node --check scripts/bench_agent_matrix_motion.mjs",
     "test:goal-run": "node scripts/test_goal_run_isolation.mjs",
-    "test:context-viewer": "node scripts/test_context_viewer.mjs"
+    "test:context-viewer": "node scripts/test_context_viewer.mjs",
+    "test:layout": "node scripts/test_dashboard_layout.mjs"
   },
   "keywords": [],
   "author": "",

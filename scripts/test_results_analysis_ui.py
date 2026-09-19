@@ -67,9 +67,28 @@ def main():
                     ws.on_message(receive)
                 page.route_web_socket("**/*", websocket)
                 page.goto(f"http://127.0.0.1:{httpd.server_port}")
+                geometry = page.evaluate("""() => {
+                  const conversation = document.querySelector('.conversation-panel').getBoundingClientRect();
+                  const streamer = document.querySelector('.streamer-panel').getBoundingClientRect();
+                  const menus = [...document.querySelectorAll('.menu-category > summary')].map(node => {
+                    const style = getComputedStyle(node);
+                    return {background: style.backgroundColor, border: style.borderTopWidth};
+                  });
+                  return {conversationTop: conversation.top, streamerTop: streamer.top, menus};
+                }""")
+                assert abs(geometry["conversationTop"] - geometry["streamerTop"]) <= 1, geometry
+                assert geometry["menus"] and all(m["background"] != "rgba(0, 0, 0, 0)" and m["border"] != "0px" for m in geometry["menus"]), geometry
                 page.get_by_role("button", name="Results Analysis").click()
                 expect(page.locator("#analysisConnection")).to_have_text("Researcher online")
                 expect(page.locator("#analysisConversation")).to_contain_text("demonstration dataset")
+                page.fill("#analysisPrompt", "Compare all temperature replicates")
+                page.click("#analysisSetGoal")
+                expect(page.locator("#analysisGoalStatus")).to_have_text("Active")
+                expect(page.locator("#analysisGoalText")).to_have_text("Compare all temperature replicates")
+                page.click("#analysisToggleGoal")
+                expect(page.locator("#analysisGoalStatus")).to_have_text("Paused")
+                page.click("#analysisToggleGoal")
+                expect(page.locator("#analysisGoalStatus")).to_have_text("Active")
                 runtime.store.event(sid, "stream", "harness_started", {"harness": "claude", "resumed": True})
                 runtime.store.event(sid, "stream", "message_delta", {"text": "Streaming validation"})
                 expect(page.locator("#analysisConversation")).to_contain_text("Researcher · streaming")
