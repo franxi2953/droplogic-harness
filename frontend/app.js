@@ -5836,6 +5836,7 @@ function renderFilters() {
   const panel = $("conversationFilters");
   if (!panel) return;
   panel.classList.toggle("collapsed", !state.filtersOpen);
+  $("filtersToggle").setAttribute("aria-expanded", String(state.filtersOpen));
   for (const checkbox of panel.querySelectorAll("[data-filter]")) {
     checkbox.checked = state.conversationFilters[checkbox.dataset.filter] !== false;
   }

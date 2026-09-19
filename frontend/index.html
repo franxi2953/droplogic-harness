@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=20260919-layout-align" />
+    <link rel="stylesheet" href="/styles.css?v=20260919-conversation-filters" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
   </head>
   <body>
@@ -406,17 +406,7 @@
               <div id="audioStatus" class="audio-status" aria-live="polite"></div>
             </div>
             <section id="conversationFilters" class="conversation-filters collapsed">
-              <div class="filters-bar">
-                <button id="filtersToggle" class="filters-toggle" type="button">
-                  <span class="filter-chevron" aria-hidden="true"></span>
-                  Conversation Filters
-                </button>
-                <label class="ai-profile-picker">
-                  <span>Model</span>
-                  <select id="aiProfileSelect" aria-label="AI model"></select>
-                </label>
-              </div>
-              <div class="filter-options">
+              <div class="filter-options" id="filterOptions">
                 <label><input type="checkbox" data-filter="text" checked /> Text</label>
                 <label><input type="checkbox" data-filter="thinking" checked /> Thinking</label>
                 <label><input type="checkbox" data-filter="tools" checked /> Tool calls</label>
@@ -425,6 +415,16 @@
                 <label><input type="checkbox" data-filter="origin_dashboard" checked /> Dashboard</label>
                 <label><input type="checkbox" data-filter="context" checked /> Context</label>
                 <label><input type="checkbox" data-filter="system" checked /> System</label>
+              </div>
+              <div class="filters-bar">
+                <button id="filtersToggle" class="filters-toggle" type="button" aria-controls="filterOptions" aria-expanded="false">
+                  <span class="filter-chevron" aria-hidden="true"></span>
+                  Conversation Filters
+                </button>
+                <label class="ai-profile-picker">
+                  <span>Model</span>
+                  <select id="aiProfileSelect" aria-label="AI model"></select>
+                </label>
               </div>
             </section>
           </aside>
@@ -765,6 +765,6 @@
     <script src="/js/state-panel.js?v=20260918-live-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/app.js?v=20260919-layout-align"></script>
+    <script src="/app.js?v=20260919-conversation-filters"></script>
   </body>
 </html>

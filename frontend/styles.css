@@ -3404,13 +3404,10 @@ code {
 }
 
 .conversation-filters {
-  position: absolute;
-  right: 10px;
-  bottom: 8px;
-  z-index: 20;
-  width: min(360px, calc(100% - 20px));
-  display: block;
-  margin: 0;
+  flex: none;
+  align-self: flex-end;
+  width: min(360px, 100%);
+  margin: 8px 0 0;
   padding: 5px;
   border: 1px solid rgba(100, 210, 255, 0.24);
   border-radius: 9px;
@@ -3519,24 +3516,14 @@ code {
 }
 
 .filter-options {
-  min-height: 0;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
-  max-height: 100px;
-  margin-top: 5px;
-  overflow: hidden;
-  opacity: 1;
-  transform: translateY(0);
-  transition: max-height 160ms ease, margin-top 160ms ease, opacity 120ms ease, transform 160ms ease;
+  margin-bottom: 6px;
 }
 
 .conversation-filters.collapsed .filter-options {
-  max-height: 0;
-  margin-top: 0;
-  opacity: 0;
-  transform: translateY(5px);
-  pointer-events: none;
+  display: none;
 }
 
 .filter-options label {

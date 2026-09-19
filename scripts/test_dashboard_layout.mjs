@@ -64,6 +64,31 @@ try {
   assert.equal(layout.menus.length, 2, JSON.stringify(layout));
   assert.ok(layout.menus.every((menu) => menu.background !== "rgba(0, 0, 0, 0)" && menu.border !== "0px"), JSON.stringify(layout));
   assert.equal(await page.locator("#matrixEmpty").evaluate((node) => getComputedStyle(node).visibility), "hidden");
+  for (const viewport of [{width: 1500, height: 940}, {width: 390, height: 844}]) {
+    await page.setViewportSize(viewport);
+    await page.locator("#filtersToggle").click();
+    const filters = await page.evaluate(() => {
+      const rect = (selector) => {
+        const box = document.querySelector(selector).getBoundingClientRect();
+        return {top: box.top, bottom: box.bottom, left: box.left, right: box.right};
+      };
+      return {
+        panel: rect(".conversation-panel"), filters: rect("#conversationFilters"),
+        composer: rect(".composer"), goal: rect("#goalStrip"), conversation: rect("#conversation"),
+        optionsVisible: getComputedStyle(document.querySelector("#filterOptions")).display !== "none",
+      };
+    });
+    assert.ok(filters.optionsVisible, JSON.stringify({viewport, filters}));
+    assert.ok(filters.filters.top >= filters.composer.bottom, JSON.stringify({viewport, filters}));
+    assert.ok(filters.filters.top >= filters.goal.bottom, JSON.stringify({viewport, filters}));
+    assert.ok(filters.filters.bottom <= filters.panel.bottom, JSON.stringify({viewport, filters}));
+    assert.ok(filters.conversation.bottom <= filters.goal.top, JSON.stringify({viewport, filters}));
+    await mkdir(dirname(output), {recursive: true});
+    await page.screenshot({path: resolve(dirname(output), `conversation-filters-${viewport.width}.png`)});
+    await page.locator("#filtersToggle").click();
+    assert.equal(await page.locator("#filtersToggle").getAttribute("aria-expanded"), "false");
+  }
+  await page.setViewportSize({width: 1500, height: 940});
   await page.getByText("Laboratory", {exact: false}).click();
   assert.equal(await page.locator(".menu-category[open] .menu-items").count(), 1);
   await mkdir(dirname(output), {recursive: true});
