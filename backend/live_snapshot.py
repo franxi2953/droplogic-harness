@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import DROPLOGIC_ROOT
 from .tool_payloads import compact_tool_payload
+from .tool_origin import tool_provenance
 
 
 LIVE_TIMELINE_FRAME_SAMPLE_LIMIT = 160
@@ -486,6 +487,7 @@ class LiveSnapshotMixin:
         tool: str,
         arguments: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        via: str = "automatic",
     ) -> dict[str, Any]:
         try:
             result, timing = await self.mcp.call_tool_timed(
@@ -497,9 +499,11 @@ class LiveSnapshotMixin:
                 "ok": True,
                 "result": result,
                 "dashboard_timing": timing,
+                "provenance": tool_provenance({"via": via}),
             }
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": str(exc),
+                    "provenance": tool_provenance({"via": via})}
 
     async def safe_dashboard_scene(
         self,

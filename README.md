@@ -233,9 +233,12 @@ treated as an automatic planner/executor pipeline. That would require an
 orchestrator which passes a structured plan to the executor and owns the
 conversation/tool state.
 
-All providers share the Dashboard context policy: deterministic event compaction, persistent
-context checkpoints, pinned operating context, bounded tool outputs, and retry-time payload
-compaction. Responses profiles can additionally opt into OpenAI server-side compaction with:
+All providers share state-authority rules, persistent checkpoints, pinned operating
+context and an input budget. Claude Messages now defaults to an append-only
+prompt-cache layout with automatic caching, static tools/system breakpoints and
+budget-triggered compaction. See [Claude prompt caching](docs/anthropic-prompt-caching.md)
+for configuration, measured gateway limitations and usage accounting.
+Responses profiles can additionally opt into OpenAI server-side compaction with:
 
 ```json
 {

@@ -3032,7 +3032,7 @@ code {
 .conversation li.prompt,
 .conversation li.response {
   color: var(--text);
-  padding-right: 112px;
+  padding-right: 158px;
 }
 
 .conversation li.prompt {
@@ -3049,18 +3049,63 @@ code {
 .conversation li.goal,
 .conversation li.system {
   padding: 7px 8px;
-  padding-right: 112px;
+  padding-right: 122px;
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   border-radius: 6px;
   background: rgba(37, 37, 42, 0.72);
 }
 
-.context-badge {
+.conversation-meta {
   position: absolute;
+  top: 7px;
+  right: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  max-width: 96px;
+  z-index: 3;
+  pointer-events: auto;
+  padding: 1px 3px;
+  border-radius: 4px;
+  background: rgba(25, 25, 30, 0.86);
+  text-align: right;
+}
+
+.conversation li.prompt .conversation-meta,
+.conversation li.response .conversation-meta {
   top: 1px;
-  right: 42px;
-  max-width: 70px;
+  right: 76px;
+}
+
+.conversation li:has(.conversation-meta) {
+  padding-right: 122px;
+}
+
+.conversation li.prompt:has(.conversation-meta),
+.conversation li.response:has(.conversation-meta) {
+  padding-right: 158px;
+}
+
+.message-time {
+  color: rgba(235, 235, 245, 0.5);
+  font-size: 9px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.conversation li:has(.message-time):has(.context-badge) {
+  min-height: 38px;
+}
+
+.conversation li:has(.message-time):has(.tool-context-badge) {
+  min-height: 49px;
+}
+
+.context-badge {
+  max-width: 96px;
   color: rgba(235, 235, 245, 0.42);
   font-size: 9px;
   font-weight: 600;
@@ -3075,9 +3120,6 @@ code {
 }
 
 .tool-context-badge {
-  position: absolute;
-  top: 7px;
-  right: 8px;
   max-width: 88px;
   color: rgba(255, 159, 10, 0.72);
   font-size: 9px;
@@ -3100,19 +3142,6 @@ code {
 
 .tool-context-badge.with-context span:last-child {
   color: rgba(255, 159, 10, 0.76);
-}
-
-.conversation li:has(.context-badge) .tool-context-badge {
-  top: 20px;
-}
-
-.conversation li.thinking .context-badge,
-.conversation li.tool .context-badge,
-.conversation li.context .context-badge,
-.conversation li.goal .context-badge,
-.conversation li.system .context-badge {
-  top: 7px;
-  right: 8px;
 }
 
 .conversation li.thinking {
@@ -3254,7 +3283,7 @@ code {
   position: absolute;
   top: 0;
   right: 0;
-  z-index: 2;
+  z-index: 4;
   padding: 2px 5px;
   border-color: transparent;
   background: transparent;
@@ -5084,4 +5113,77 @@ pre {
   .timeline li {
     grid-template-columns: 1fr;
   }
+}
+/* Keep a saved plan visible without suggesting that its hardware is live. */
+.matrix-initialization-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  background: rgba(36, 42, 49, 0.16);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  text-align: center;
+  color: #f3f4f6;
+}
+.matrix-initialization-overlay[hidden], .system-initialization-state[hidden] { display: none; }
+.state-grid[hidden] { display: none; }
+.initialization-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(100%, 330px);
+  box-sizing: border-box;
+  text-align: center;
+}
+.matrix-initialization-overlay .initialization-message {
+  padding: 26px 24px;
+  border: 1px solid rgba(200, 222, 239, 0.16);
+  border-radius: 16px;
+  background: rgba(20, 25, 32, 0.70);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.initialization-message strong {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.25px;
+  text-wrap: balance;
+}
+.initialization-message span, .initialization-message p {
+  margin: 0;
+  max-width: 280px;
+  color: #acb7c3;
+  font-size: 12px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.system-initialization-state {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  overflow: auto;
+  color: #e3e5e8;
+}
+.initialization-message button {
+  margin-top: 5px;
+  padding: 10px 18px;
+  border: 1px solid rgba(100, 210, 255, 0.32);
+  border-radius: 9px;
+  background: rgba(100, 210, 255, 0.12);
+  color: #c9eeff;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.initialization-message button:hover:not(:disabled) {
+  background: rgba(100, 210, 255, 0.22);
+  border-color: rgba(100, 210, 255, 0.65);
+}
+.initialization-message button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }

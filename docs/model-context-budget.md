@@ -54,9 +54,28 @@ with an explicit budget error instead of silently dropping them.
 The event-log/context-builder compactors may reduce their own sections earlier,
 but this complete-payload preflight is the final authoritative guard.
 
+Claude's incremental cache path compacts new tool outputs once, before their
+first submission, and preserves subsequent transcript prefixes. At a budget
+boundary it replaces old history with deterministic run memory while retaining
+the request, fresh state, guides and complete recent assistant/tool exchanges.
+The static tools/system cache can survive this history rebuild. Signed thinking
+in retained exchanges is preserved verbatim. The target after compaction is at
+most 70% of the hard ceiling where protected content permits it.
+
+After three eligible warm Claude rounds with less than 10% reported cache reuse,
+the cost guard also limits transcript growth using `target_context_chars`
+(default 40,000, minimum 16,000). This is a soft limit: the latest complete tool
+exchange and current state remain protected by the hard ceiling. The event
+records `reason=low_cache_reuse`; this condition is not mistaken for API latency
+or task failure. A later eligible round with at least 10% reuse clears the guard.
+
 ## Telemetry
 
 Every `agent_model_response` records both the estimate used for preflight and the
 provider's measured input tokens when available, together with the estimator
 ratio, error, effective limit, and the conservative ratio selected for the next
 request.
+
+Narrative checkpoint calls now also emit `agent_model_response`, with
+`usage_purpose=context_summary`, raw usage and a reference to their exact request.
+They count towards run consumption but do not update the agent's guide selection.

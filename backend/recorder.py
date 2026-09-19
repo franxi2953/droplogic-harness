@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from .tool_origin import TOOL_EVENTS, tool_provenance
 
 TEMPERATURE_HISTORY_FILENAME = "temperature_history.json"
 TEMPERATURE_HISTORY_MAX_BYTES = 50 * 1024 * 1024
@@ -109,6 +110,8 @@ class RunRecorder:
         path.write_text(json.dumps(metadata, indent=2, ensure_ascii=True), encoding="utf-8")
 
     def append(self, event_type: str, **fields: Any) -> dict[str, Any]:
+        if event_type in TOOL_EVENTS:
+            fields["provenance"] = tool_provenance({"type": event_type, **fields})
         event = {
             "ts": utc_now(),
             "t": time.time(),

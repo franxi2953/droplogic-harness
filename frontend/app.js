@@ -27,6 +27,9 @@ const STREAMER_HISTOGRAM_SAMPLE_EDGE = 256;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
+const eventPayloadCache = new WeakMap();
+let timelineHistoryIndex = null;
+const TEMPERATURE_LIVE_MAX_POINTS = 6000;
 
 const state = {
   ws: null,
@@ -49,6 +52,8 @@ const state = {
     totalEventCount: 0,
   },
   status: null,
+  initializationPending: false,
+  restorationPending: false,
   live: null,
   liveFrameFreshness: {},
   liveSceneFreshnessReset: false,
@@ -582,8 +587,10 @@ function restoreMatrixSceneCache() {
     state.matrixSceneCache = cached;
     state.live = {
       ...(state.live || {}),
+      state: cached.state,
+      visualizers: cached.visualizers,
       updated_at: cached.updated_at,
-      scene: cached.scene,
+      scene: { ...scene, recovery_preview: true },
     };
   } catch {
     state.matrixSceneCache = null;
@@ -591,13 +598,18 @@ function restoreMatrixSceneCache() {
 }
 
 function persistMatrixScene(scene, live = {}) {
-  if (!scene?.available) return;
+  if (!scene?.available || scene.recovery_preview) return;
   if (!matrixSceneMatchesRuntimeSession(scene, live)) return;
   const cached = {
+    run_id: state.selectedRunId || state.status?.run_id || "",
     updated_at: live.updated_at || new Date().toISOString(),
     scene,
+    state: live.state,
+    visualizers: live.visualizers,
   };
   state.matrixSceneCache = cached;
+  if (Date.now() - (state.lastPhysicalCacheWriteAt || 0) < 1000) return;
+  state.lastPhysicalCacheWriteAt = Date.now();
   try {
     window.localStorage?.setItem(MATRIX_SCENE_STORAGE_KEY, JSON.stringify(cached));
   } catch {
@@ -606,8 +618,19 @@ function persistMatrixScene(scene, live = {}) {
 }
 
 function mergeLiveWithMatrixCache(live, options = {}) {
-  const nextLive = mergeLiveWithFreshFrames(live || {});
+  const nextLive = mergeLiveWithFreshState(mergeLiveWithFreshFrames(live || {}));
   const scene = nextLive?.scene?.result || nextLive?.scene;
+  const cachedPreview = state.matrixSceneCache?.scene?.result || state.matrixSceneCache?.scene;
+  const currentRun = state.selectedRunId || state.status?.run_id || "";
+  const experiment = experimentStateFromLive(nextLive);
+  const authoritativeState = experiment.available && experiment.restore_required === false;
+  if (scene?.recovery_preview) return nextLive;
+  if (!authoritativeState && cachedPreview?.available
+      && (!scene?.available || !matrixSceneMatchesRuntimeSession(cachedPreview, nextLive))
+      && (!scene?.available || Number(scene?.plan?.frame_count || 0) <= 1)) {
+    return { ...nextLive, scene: { ...cachedPreview, recovery_preview: true },
+      hardware_system_loaded: systemInitializationState(nextLive) };
+  }
   if (scene?.available) {
     if (matrixSceneMatchesRuntimeSession(scene, nextLive)) {
       const currentScene = state.live?.scene?.result || state.live?.scene;
@@ -641,6 +664,19 @@ function mergeLiveWithMatrixCache(live, options = {}) {
     };
   }
   return nextLive;
+}
+
+function mergeLiveWithFreshState(live) {
+  const previous = state.live || {};
+  const incomingSession = runtimeSessionIdFromLive(live);
+  const previousSession = runtimeSessionIdFromLive(previous);
+  if (incomingSession && previousSession && incomingSession !== previousSession) return live;
+  const incomingTime = Number(live.state?.captured_at || 0);
+  const previousTime = Number(previous.state?.captured_at || 0);
+  if (incomingTime && previousTime && incomingTime < previousTime) {
+    return { ...live, state: previous.state, visualizers: previous.visualizers };
+  }
+  return live;
 }
 
 function mergeLiveWithFreshFrames(live) {
@@ -1078,6 +1114,9 @@ function handleStageMotionMessage(data) {
 function syncStageMotionWithLive() {
   const livePosition = rawLiveStagePosition();
   if (!livePosition) return;
+  const observedAt = Number(state.live?.state?.stage_observed_at || 0) * 1000;
+  const finalAt = Number(state.stageMotion.eventPositionAt || 0);
+  if (finalAt && observedAt && observedAt < finalAt) return;
   if (state.stageMotion.active && stagePositionsClose(livePosition, state.stageMotion.target)) {
     finishStageMotionFromPayload({ actual_position: livePosition });
     return;
@@ -1089,7 +1128,7 @@ function syncStageMotionWithLive() {
     state.stageMotion.lastPositionAt = 0;
     return;
   }
-  if (state.stageMotion.lastPosition && Date.now() - Number(state.stageMotion.lastPositionAt || 0) < 5000) {
+  if (state.stageMotion.lastPosition && !observedAt) {
     return;
   }
   state.stageMotion.eventPosition = livePosition;
@@ -1107,12 +1146,19 @@ function stagePositionsClose(a, b) {
 }
 
 function appendEvent(event, options = {}) {
+  if (options.replay !== true && ["mcp_started", "mcp_stopped"].includes(event?.type)) {
+    const previousScene = state.live?.scene?.result || state.live?.scene;
+    state.live = { ...(state.live || {}), runtime: { system: { loaded: false } },
+      hardware_system_loaded: false,
+      scene: previousScene?.available ? { ...previousScene, recovery_preview: true } : previousScene };
+    renderInitializationState();
+  }
   if (isFrontendTelemetryOnlyEvent(event)) {
     ingestFrontendTelemetryEvent(event);
     return;
   }
   const key = eventKey(event);
-  if (state.eventKeys.has(key) || state.events.some((item) => eventKey(item) === key)) return;
+  if (state.eventKeys.has(key)) return;
   state.eventKeys.add(key);
   state.events.push(event);
   state.eventWindow.loadedEventCount = Math.max(
@@ -1716,13 +1762,18 @@ function renderConversation() {
       li.appendChild(toolCategoryBadge(event));
     }
     if (event._newThinkingSegment) li.classList.add("new-thinking-segment");
+    const meta = document.createElement("span");
+    meta.className = "conversation-meta";
+    const messageTime = conversationTimeForEvent(event);
+    if (messageTime) meta.appendChild(messageTime);
     const contextBadge = contextBadgeForEvent(event);
-    if (contextBadge) li.appendChild(contextBadge);
+    if (contextBadge) meta.appendChild(contextBadge);
     const toolBadge = toolContextBadgeForEvent(event);
     if (toolBadge) {
       li.classList.add("has-tool-context-badge");
-      li.appendChild(toolBadge);
+      meta.appendChild(toolBadge);
     }
+    if (meta.childElementCount) li.appendChild(meta);
     const body = document.createElement("span");
     body.className = "conversation-text";
     const fullDisplay = conversationDisplay(event);
@@ -1863,7 +1914,20 @@ function isConversationEvent(item) {
 
 function passesConversationFilters(item) {
   const group = conversationGroup(item);
+  if (isToolConversationEvent(item) && state.conversationFilters[`origin_${toolActor(item)}`] === false) return false;
   return state.conversationFilters[group] !== false;
+}
+
+function isToolConversationEvent(event) {
+  return ["mcp_tool_call", "mcp_tool_result", "dashboard_tool_call", "dashboard_tool_result"].includes(event.type);
+}
+
+function toolActor(event) {
+  if (event.provenance?.actor) return event.provenance.actor;
+  const via = event.tool_invocation_origin || event.via || "";
+  if (event.called_by_user || ["dashboard_user", "dashboard_matrix", "calibration", "calibration_target"].includes(via) || via.startsWith("preset.")) return "operator";
+  if (via === "agent" || (!via && event.type.startsWith("dashboard_tool_"))) return "agent";
+  return via ? "dashboard" : "unknown";
 }
 
 function hasTextSelectionInside(node) {
@@ -2376,6 +2440,23 @@ function conversationDisplay(event) {
   return splitThinkingText(conversationText(event));
 }
 
+function conversationTimeForEvent(event) {
+  const seconds = event?.t !== null && event?.t !== undefined && event?.t !== ""
+    ? Number(event.t) : NaN;
+  const millis = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(event?.ts || "");
+  if (!Number.isFinite(millis)) return null;
+  const date = new Date(millis);
+  if (!Number.isFinite(date.getTime())) return null;
+  const time = document.createElement("time");
+  time.className = "message-time";
+  time.dateTime = date.toISOString();
+  time.textContent = date.toLocaleTimeString(undefined, {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  time.title = `${date.toLocaleString(undefined, { timeZoneName: "short" })}\n${date.toISOString()} (UTC)`;
+  return time;
+}
+
 function contextBadgeForEvent(event) {
   const metrics = modelMetricsForEvent(event);
   if (!metrics) return null;
@@ -2499,7 +2580,7 @@ function nextModelRequestMetricsForToolResult(event) {
 }
 
 function contextTokensForMetrics(metrics) {
-  const tokens = Number(metrics?.input_tokens ?? metrics?.estimated_context_tokens ?? 0);
+  const tokens = Number(metrics?.total_input_tokens ?? metrics?.measured_context_tokens ?? metrics?.input_tokens ?? metrics?.estimated_context_tokens ?? 0);
   return Number.isFinite(tokens) && tokens > 0 ? tokens : null;
 }
 
@@ -2519,6 +2600,11 @@ function formatContextMetricsTitle(metrics) {
   if (metrics.retry_attempts) parts.push(`${metrics.retry_attempts} retries`);
   if (metrics.retry_wait_seconds) parts.push(`${metrics.retry_wait_seconds}s retry backoff`);
   if (metrics.attempt) parts.push(`retry attempt ${metrics.attempt}`);
+  if (metrics.cache_read_fraction !== undefined && metrics.cache_read_fraction !== null) {
+    parts.push(`${(100 * metrics.cache_read_fraction).toFixed(1)}% cache read`);
+  }
+  if (metrics.usage_purpose === "context_summary") parts.push("context summary call (billable)");
+  if (metrics.cache_warning) parts.push(metrics.cache_warning);
   return parts.join("; ") || "model request metrics unavailable";
 }
 
@@ -2765,7 +2851,7 @@ function tokenSamples() {
   return state.events
     .filter((event) => event.type === "agent_model_response")
     .map((event, index) => {
-      const inputTokens = Number(event.input_tokens ?? event.estimated_context_tokens ?? 0);
+      const inputTokens = Number(event.total_input_tokens ?? event.measured_context_tokens ?? event.input_tokens ?? event.estimated_context_tokens ?? 0);
       const outputTokens = Number(event.output_tokens ?? 0);
       const reasoningTokens = Number(event.reasoning_tokens ?? 0);
       return {
@@ -3367,12 +3453,16 @@ function appendThinkingSummary(summaryNode, title, summaryText) {
 function conversationGroup(event) {
   if (event.type === "agent_prompt" || event.type === "agent_steer" || event.type === "agent_response" || event.type === "agent_message") return "text";
   if (event.type === "agent_started" || event.type === "agent_thinking" || event.type === "agent_finished") return "thinking";
-  if (event.type === "mcp_tool_call" || event.type === "mcp_tool_result") return "tools";
+  if (isToolConversationEvent(event)) return "tools";
   if (event.type === "context_compacted" || event.type === "context_ai_summary") return "context";
   return "system";
 }
 
 function send(message) {
+  if (message.type === "mcp_tool" && ["start_plan", "resume_plan", "execute_segment_to_breakpoint", "start_execute_until_breakpoint"].includes(message.tool)
+      && !hardwareReadyForPlan()) {
+    throw new Error("Initialize BoxMini and restore the saved plan before execution.");
+  }
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     throw new Error("WebSocket is not connected");
   }
@@ -3580,6 +3670,104 @@ function contextValueType(value) {
   if (Array.isArray(value)) return `array · ${value.length}`;
   if (typeof value === "object") return `object · ${Object.keys(value).length}`;
   return typeof value;
+}
+
+function systemInitializationState(live = state.live || {}) {
+  if (state.status?.mcp?.running === false) return false;
+  if (typeof live.hardware_system_loaded === "boolean") return live.hardware_system_loaded;
+  const runtime = live.runtime?.result || live.runtime?.structuredContent?.result || live.runtime;
+  if (typeof runtime?.system?.loaded === "boolean") return runtime.system.loaded;
+  const scene = live.scene?.result || live.scene;
+  if (!scene?.recovery_preview && matrixSceneMatchesRuntimeSession(scene, live)
+      && typeof scene?.system_loaded === "boolean") return scene.system_loaded;
+  return null;
+}
+
+function hardwareReadyForPlan() {
+  const scene = state.live?.scene?.result || state.live?.scene;
+  return systemInitializationState() === true && !scene?.recovery_preview
+    && !experimentStateFromLive().restore_required;
+}
+
+function experimentStateFromLive(live = state.live || {}) {
+  const runtime = live.runtime?.result || live.runtime?.structuredContent?.result || live.runtime;
+  return runtime?.experiment_state || {};
+}
+
+function restoreLatestExperiment() {
+  if (state.restorationPending || state.initializationPending
+      || systemInitializationState() !== true || !experimentStateFromLive().can_restore) return;
+  state.restorationPending = true;
+  try {
+    send({ type: "mcp_tool", tool: "restore_latest_experiment", arguments: {} });
+  } catch (error) {
+    state.restorationPending = false;
+    appendStateEditError(error.message);
+  }
+  renderInitializationState();
+}
+
+function initializeBoxMini() {
+  if (state.initializationPending || systemInitializationState() !== false) return;
+  state.initializationPending = true;
+  try {
+    send({ type: "mcp_tool", tool: "load_system", arguments: { system: "boxmini", reset_matrix: false } });
+  } catch (error) {
+    state.initializationPending = false;
+    appendStateEditError(error.message);
+  }
+  renderInitializationState();
+}
+
+function renderInitializationState() {
+  const loaded = systemInitializationState();
+  const preview = Boolean((state.live?.scene?.result || state.live?.scene)?.recovery_preview);
+  const pending = state.initializationPending;
+  const experiment = experimentStateFromLive();
+  const restoring = state.restorationPending;
+  const needsRestore = Boolean(experiment.restore_required);
+  const title = pending ? "Initializing and restoring…" : restoring ? "Restoring experiment…"
+    : loaded === false ? "BoxMini is not initialized"
+    : loaded === null ? "Checking BoxMini connection…"
+    : needsRestore ? "Restoration incomplete" : "Saved preview only";
+  const detail = loaded === true
+    ? (needsRestore ? (experiment.error || "The previous experiment is ready to restore.")
+      : "This preview has no recoverable experiment attached.")
+    : loaded === null ? "Waiting for the hardware connection."
+    : "Your last experiment will be restored automatically, with execution paused.";
+  const overlay = $("matrixInitializationOverlay");
+  if (overlay) overlay.hidden = loaded === true && !preview && !needsRestore;
+  setText("matrixInitializationTitle", loaded === false && !pending ? "Initialize BoxMini to proceed with the plan" : title);
+  setText("matrixInitializationDetail", detail);
+  const panel = $("systemInitializationState");
+  if (panel) panel.hidden = loaded === true && !preview && !needsRestore;
+  setText("systemInitializationTitle", title);
+  setText("systemInitializationDetail", detail);
+  const grid = $("stateGrid");
+  if (grid) grid.hidden = loaded !== true;
+  for (const id of ["initializeBoxMiniOverlay", "initializeBoxMiniState"]) {
+    const button = $(id);
+    if (!button) continue;
+    button.hidden = loaded === true;
+    button.disabled = pending || loaded !== false || state.ws?.readyState !== WebSocket.OPEN;
+    button.textContent = pending ? "Initializing…" : "Initialize BoxMini";
+    button.onclick = initializeBoxMini;
+  }
+  for (const id of ["restoreExperimentOverlay", "restoreExperimentState"]) {
+    const button = $(id);
+    if (!button) continue;
+    button.hidden = loaded !== true || !experiment.can_restore;
+    button.disabled = pending || restoring || state.ws?.readyState !== WebSocket.OPEN;
+    button.textContent = restoring ? "Restoring…" : "Retry restoration";
+    button.onclick = restoreLatestExperiment;
+  }
+  const saved = $("experimentSaveState");
+  if (saved) {
+    saved.textContent = experiment.error && !needsRestore ? "Save failed"
+      : experiment.available ? `Saved · ${experiment.next_frame}/${experiment.frame_count} frames` : "";
+    saved.title = experiment.error || (experiment.saved_at
+      ? `Last saved ${new Date(experiment.saved_at * 1000).toLocaleString()} · ${experiment.droplet_count} droplets` : "");
+  }
 }
 
 function contextValueBytes(value) {
@@ -4000,17 +4188,11 @@ function connect() {
       syncSpeechConfig(data.status?.speech);
       state.runs = data.runs || [];
       state.selectedRunId = data.status?.run_id || "";
-      if (data.historical_scene?.available) {
-        state.live = {
-          ...(state.live && typeof state.live === "object" ? state.live : {}),
-          scene: data.historical_scene,
-          updated_at: data.historical_scene.updated_at || new Date().toISOString(),
-        };
-      }
+      // Selecting a conversation must not replace the current physical machine
+      // with a past run's scene or stage position.
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
       resetRunEvents(data.events || [], data.event_window || {});
-      rehydrateStageMotionFromEvents(state.events);
       state.audio.transcribing = audioTranscriptionPending(state.events);
       applyTemperatureHistory(data.temperature_history);
       state.temperatureHover = null;
@@ -4022,6 +4204,12 @@ function connect() {
       state.agentBusy = Boolean(data.status?.agent_busy);
       render();
     } else if (data.type === "tool_result") {
+      if (["load_system", "restore_latest_experiment", "restore_runtime_checkpoint"].includes(data.event?.tool)) {
+        state.initializationPending = false;
+        state.restorationPending = false;
+        requestLiveFallbackSnapshot(true);
+        renderInitializationState();
+      }
       $("toolResult").textContent = JSON.stringify(data.result, null, 2);
       if ((data.result?.error || data.event?.ok === false) && typeof clearPendingMetricEdit === "function") {
         clearPendingMetricEdit();
@@ -6006,6 +6194,7 @@ function applyLiveScene(data) {
   state.live = mergeLiveWithMatrixCache(live, {
     resetSceneFreshness: state.liveSceneFreshnessReset === true,
   });
+  syncStageMotionWithLive();
   bootstrapTimelineLiveFromScene(state.live?.scene?.result || state.live?.scene);
   setText("liveState", state.live.updated_at || state.status?.live?.updated_at || "-");
   setText("liveStateAdvanced", state.live.updated_at || state.status?.live?.updated_at || "-");
@@ -6101,6 +6290,7 @@ function directStreamerUrlWithOptions(baseUrl, resolution) {
 }
 
 function renderMatrixPanel(live) {
+  renderInitializationState();
   const effectiveLive = mergeLiveWithMatrixCache(live || {});
   const scene = effectiveLive?.scene?.result || effectiveLive?.scene;
   if (scene?.available) {
@@ -6706,27 +6896,43 @@ function timelineSceneIsRunRelevant(scene) {
 }
 
 function timelineHasPlanOrExecutionEventsThisRun() {
-  return timelineHistoricalRunEvents().some((event) => {
-    const tool = String(event?.tool || "").toLowerCase();
-    const type = String(event?.type || "").toLowerCase();
-    return timelineToolIsPlanOrExecution(tool)
-      || timelineToolIsProtocolLifecycle(tool)
-      || type.startsWith("matrix_selection_plan")
-      || type.startsWith("matrix_waypoint_plan")
-      || type === "matrix_plan_tail_trimmed";
-  });
+  return timelineIndexedHistory().hasPlanEvents;
 }
 
 function timelineRunPlanEventFrameCount() {
-  let maxFrame = -1;
-  for (const event of timelineActiveRunEvents()) {
+  return timelineIndexedHistory().maxFrame + 1;
+}
+
+function timelineIndexedHistory() {
+  const events = state.events || [];
+  // Run loads/prepends replace the array. Live updates only append immutable
+  // events, so each result needs parsing and indexing once, not once per frame.
+  if (!timelineHistoryIndex || timelineHistoryIndex.events !== events
+      || timelineHistoryIndex.count > events.length) {
+    timelineHistoryIndex = { events, count: 0, resetIndex: -1, maxFrame: -1, hasPlanEvents: false, active: null };
+  }
+  const index = timelineHistoryIndex;
+  if (index.count === events.length) return index;
+  for (let i = index.count; i < events.length; i += 1) {
+    const event = events[i];
     const tool = String(event?.tool || "").toLowerCase();
+    const type = String(event?.type || "").toLowerCase();
+    if (timelineToolIsPlanOrExecution(tool) || timelineToolIsProtocolLifecycle(tool)
+        || type.startsWith("matrix_selection_plan") || type.startsWith("matrix_waypoint_plan")
+        || type === "matrix_plan_tail_trimmed") index.hasPlanEvents = true;
+    if (timelineEventClearsCurrentPlan(event)) {
+      index.resetIndex = i;
+      index.maxFrame = -1;
+      continue;
+    }
     if (!timelineToolIsPlanOrExecution(tool)) continue;
     if (event?.type !== "mcp_tool_result" && event?.type !== "dashboard_tool_result") continue;
     const extent = timelineRunEventFrameExtent(event);
-    if (Number.isFinite(extent)) maxFrame = Math.max(maxFrame, extent);
+    if (Number.isFinite(extent)) index.maxFrame = Math.max(index.maxFrame, extent);
   }
-  return maxFrame >= 0 ? maxFrame + 1 : 0;
+  index.count = events.length;
+  index.active = null;
+  return index;
 }
 
 function timelineRunEventFrameExtent(event) {
@@ -6762,9 +6968,9 @@ function timelineRunEventFrameExtent(event) {
 }
 
 function timelineActiveRunEvents() {
-  const events = state.events || [];
-  const resetIndex = timelineLastPlanResetEventIndex(events);
-  return resetIndex >= 0 ? events.slice(resetIndex + 1) : events;
+  const index = timelineIndexedHistory();
+  if (!index.active) index.active = index.resetIndex >= 0 ? index.events.slice(index.resetIndex + 1) : index.events;
+  return index.active;
 }
 
 function timelineHistoricalRunEvents() {
@@ -7171,6 +7377,7 @@ function renderPlanTimeline() {
   const stopToggle = $("timelineStopToggle");
   const executing = Boolean(scene?.executor?.is_executing || scene?.executor?.running);
   const processing = Boolean(state.matrixCommands.planning);
+  const executionDisabled = processing || !hardwareReadyForPlan();
   const timelineControl = timelineControlStatus(scene, timeline);
   const timelinePaused = Boolean(timelineControl?.paused);
   if (liveButton) {
@@ -7183,20 +7390,20 @@ function renderPlanTimeline() {
   }
   if (playButton) {
     playButton.classList.toggle("active", executing);
-    playButton.disabled = !count || processing;
+    playButton.disabled = !count || executionDisabled;
   }
-  if (pauseButton) pauseButton.disabled = !count || processing;
-  if (rewindButton) rewindButton.disabled = !count || processing;
-  if (trimButton) trimButton.disabled = !canTrimTimelineTail(scene) || processing;
+  if (pauseButton) pauseButton.disabled = !count || executionDisabled;
+  if (rewindButton) rewindButton.disabled = !count || executionDisabled;
+  if (trimButton) trimButton.disabled = !canTrimTimelineTail(scene) || executionDisabled;
   if (executorToggle) {
     executorToggle.classList.toggle("active", state.timeline.executorMenuOpen || executing);
-    executorToggle.disabled = processing;
+    executorToggle.disabled = executionDisabled;
     executorToggle.textContent = executing ? "Plan Executor running" : "Plan Executor";
     executorToggle.setAttribute("aria-expanded", String(state.timeline.executorMenuOpen));
   }
   if (stopToggle) {
     stopToggle.classList.toggle("active", timelinePaused);
-    stopToggle.disabled = processing || (!timelineControl && !count) || timelineControl?.system_loaded === false;
+    stopToggle.disabled = executionDisabled || (!timelineControl && !count) || timelineControl?.system_loaded === false;
     stopToggle.textContent = timelinePaused ? "Start Recording" : "Stop Recording";
     stopToggle.title = timelinePaused
       ? (timelineControl?.system_loaded === false
@@ -7271,7 +7478,7 @@ function renderTimelineExecutorMenu() {
   if (!menu || !toggle) return;
   const scene = state.live?.scene?.result || state.live?.scene;
   const executing = Boolean(scene?.executor?.is_executing || scene?.executor?.running);
-  const processing = Boolean(state.matrixCommands.planning);
+  const processing = Boolean(state.matrixCommands.planning) || !hardwareReadyForPlan();
   menu.hidden = !state.timeline.executorMenuOpen;
   toggle.classList.toggle("active", state.timeline.executorMenuOpen || executing);
   toggle.disabled = processing;
@@ -10522,6 +10729,9 @@ function addCaptureRecordCandidates(value, addCandidate) {
 }
 
 function eventPayloadRoots(event) {
+  if (!event || typeof event !== "object") return [];
+  const cached = eventPayloadCache.get(event);
+  if (cached) return cached;
   const roots = [];
   const push = (value) => {
     if (value && typeof value === "object") roots.push(value);
@@ -10541,6 +10751,7 @@ function eventPayloadRoots(event) {
       }
     }
   }
+  eventPayloadCache.set(event, roots);
   return roots;
 }
 
@@ -16176,11 +16387,37 @@ function appendTemperatureStorageSampleToState(sample) {
 }
 
 function scheduleTemperatureHistoryPersist() {
+  boundLiveTemperatureHistory();
   if (state.temperaturePersistTimer !== null) return;
   state.temperaturePersistTimer = window.setTimeout(() => {
     state.temperaturePersistTimer = null;
     persistTemperatureHistoryLocal();
   }, TEMPERATURE_HISTORY_PERSIST_MS);
+}
+
+function boundLiveTemperatureHistory() {
+  // Preserve the full time range and bucket extrema, with a detailed recent
+  // tail. The recorder retains the original measurements on disk.
+  for (const key of ["temperatureSamples", "temperatureTargetSamples"]) {
+    const samples = state[key];
+    if (!samples || samples.length <= TEMPERATURE_LIVE_MAX_POINTS) continue;
+    const tailStart = samples.length - 2000;
+    const older = samples.slice(0, tailStart);
+    const compact = [older[0]];
+    const bucketSize = Math.max(4, Math.ceil(older.length / 1500));
+    for (let i = 1; i < older.length - 1; i += bucketSize) {
+      const bucket = older.slice(i, Math.min(older.length - 1, i + bucketSize));
+      let min = bucket[0], max = bucket[0];
+      for (const point of bucket) {
+        if (point.value < min.value) min = point;
+        if (point.value > max.value) max = point;
+      }
+      for (const point of [...new Set([min, max])].sort((a, b) => a.t - b.t)) compact.push(point);
+    }
+    compact.push(older[older.length - 1]);
+    state[key] = [...compact, ...samples.slice(tailStart)];
+    state.temperatureRevision += 1;
+  }
 }
 
 function persistTemperatureHistoryLocal() {

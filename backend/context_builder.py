@@ -1465,6 +1465,8 @@ def force_compact_large_event(
 
 def tool_origin_fields(event: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {}
+    if isinstance(event.get("provenance"), dict):
+        fields["provenance"] = event["provenance"]
     if event.get("via"):
         fields["via"] = event.get("via")
     if event.get("called_by_user") is True:
@@ -1744,7 +1746,8 @@ def latest_tool_result_event_index(events: list[dict[str, Any]]) -> int | None:
 def summarize_event_line(event: dict[str, Any]) -> str:
     event_type = str(event.get("type") or "event")
     if event_type in {"mcp_tool_call", "mcp_tool_result"}:
-        tool = event.get("tool") or "tool"
+        actor = (event.get("provenance") or {}).get("actor")
+        tool = f"[{actor}] {event.get('tool') or 'tool'}" if actor else event.get("tool") or "tool"
         if event.get("error"):
             return short_text(f"{tool}: {event.get('error')}", 500)
         return short_text(f"{tool}: ok={event.get('ok')} {event.get('message') or ''}", 500)

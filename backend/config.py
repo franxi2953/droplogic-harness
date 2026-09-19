@@ -56,6 +56,18 @@ class McpConfig:
 
 
 @dataclass
+class AuxiliaryMcpConfig:
+    id: str
+    command: str
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    enabled: bool = False
+    tool_prefix: str = "report_"
+    allowed_tools: list[str] = field(default_factory=list)
+
+
+@dataclass
 class AiProfile:
     id: str
     label: str
@@ -308,6 +320,46 @@ def load_config(path: str | None = None) -> CockpitConfig:
     from .researcher import resolve_settings
     cfg.researcher = resolve_settings(raw.get("researcher", {}), config_path.parent, cfg)
     return cfg
+
+
+def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) -> None:
+    """Resolve operator output destinations once, before starting any process.
+
+    TOML/JSON path-table values override legacy output environment settings.
+    This does not load DropLogic or give agents access to these directories.
+    """
+    def absolute(value):
+        path = Path(expand_path(str(value)) or str(value))
+        return str((path if path.is_absolute() else base / path).resolve())
+
+    dashboard = paths.get("dashboard", {})
+    droplogic = paths.get("droplogic", {})
+    for name, values, allowed in (
+        ("dashboard", dashboard, {"root", "runs", "logs", "runtime"}),
+        ("droplogic", droplogic, {"root", "captures", "logs", "runtime"}),
+    ):
+        if not isinstance(values, dict) or set(values) - allowed:
+            raise ValueError(f"Invalid paths.{name}; allowed keys: {sorted(allowed)}")
+    dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
+    for key in ("runs", "logs", "runtime"):
+        value = dashboard.get(key)
+        if value is not None or dash_root:
+            setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
+    # Scene producer and consumer must share the very same path.
+    if dashboard.get("runtime") is not None or dash_root:
+        cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
+    env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
+                 "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
+    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else None
+    for key, env_name in env_names.items():
+        if key in droplogic:
+            cfg.mcp.env[env_name] = absolute(droplogic[key])
+        elif drop_root and key != "root":
+            cfg.mcp.env[env_name] = str(Path(drop_root) / key)
+    # An explicit logs directory supersedes an inherited per-file override.
+    if drop_root or "logs" in droplogic:
+        cfg.mcp.env["DROPLOGIC_LOG_FILE"] = str(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]) / "droplogic_debug.log")
+    cfg.captures_dir = cfg.mcp.env.get("DROPLOGIC_CAPTURE_ROOT") or os.environ.get("DROPLOGIC_CAPTURE_ROOT") or cfg.captures_dir
 
 
 def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) -> None:

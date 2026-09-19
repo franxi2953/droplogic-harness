@@ -64,12 +64,20 @@ class ContextMemoryMixin:
             large_event_chars=self.config.ai.large_event_chars,
             protect_latest_tool_result=True,
         )
+        async def log_summary_usage(metrics: dict[str, Any]) -> None:
+            # Count memory calls, without treating their output as agent guide selection.
+            metrics["usage_purpose"] = "context_summary"
+            metrics["ai_profile"] = self.ai.status().get("profile")
+            await self.record("agent_model_response", **metrics)
+
         try:
             summary = await self.ai.summarize_context_memory(
                 summary_context.events,
                 max_chars=self.config.ai.ai_context_summary_max_chars,
                 on_retry=on_retry,
                 on_context_compacted=on_context_compacted,
+                on_model_response=log_summary_usage,
+                on_context_capture=self.capture_model_context,
             )
         except Exception as exc:
             await self.record(

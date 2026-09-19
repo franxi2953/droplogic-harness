@@ -17,6 +17,8 @@ document.addEventListener("pointerdown", (event) => {
 });
 
 function renderStateGrid(live) {
+  renderInitializationState();
+  if (systemInitializationState(live) !== true) return;
   const container = $("stateGrid");
   if (!container) return;
   if (container.querySelector(".metric.editing")) return;
@@ -247,7 +249,7 @@ function selectStreamerSource(target) {
     tool: "set_streamer_source",
     arguments: {
       source: target,
-      electrode_overlay: target === "microscope",
+      electrode_overlay: null,
       coordinates: false,
       bring_to_front: false,
     },
@@ -335,10 +337,18 @@ function renderImagingCard(settings, title) {
   ];
   if (channel !== undefined) {
     items.push(canEdit && kind === "microscope"
-      ? editableMetric("Ch", channel, { kind: "microscope", field: "channel", input: "text" })
+      ? editableMetric("Ch", channel, { kind: "microscope", field: "channel", input: "select",
+          options: microscopeChannels(settings).map((value) => ({ value, label: value })) })
       : ["Ch", channel]);
   }
   return metricGrid(items, "compact");
+}
+
+function microscopeChannels(settings = {}) {
+  const configured = settings.total_channels || settings.available_channels || [];
+  const values = Array.isArray(configured) ? configured : Object.keys(configured);
+  const current = settings.current_channel || settings.channel;
+  return [...new Set([...values, current].filter((value) => typeof value === "string" && value.trim()))];
 }
 
 function renderLightCard(settings) {
@@ -771,8 +781,8 @@ function commitMicroscopeMetric(editor, rawValue) {
 
   if (editor.field === "channel") {
     const channel = String(rawValue || "").trim();
-    if (!channel) {
-      appendStateEditError("Channel cannot be empty.");
+    if (!microscopeChannels(settings).includes(channel)) {
+      appendStateEditError("Select one of the available microscope channels.");
       return { ok: false };
     }
     next.channel = channel;

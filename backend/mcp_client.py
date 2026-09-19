@@ -29,6 +29,8 @@ class McpStdioClient:
         self.errlog_path = errlog_path
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
+        self._lifecycle_task: asyncio.Task | None = None
+        self._stop_requested: asyncio.Event | None = None
         self._lock = asyncio.Lock()
         self._exclusive_call_lock = asyncio.Lock()
         self._call_semaphore = asyncio.Semaphore(8)
@@ -109,6 +111,17 @@ class McpStdioClient:
         async with self._lock:
             if self._session is not None:
                 return
+            if self._lifecycle_task is not None and not self._lifecycle_task.done():
+                raise RuntimeError("MCP lifecycle is still starting/stopping; wait for it before retrying.")
+            ready = asyncio.get_running_loop().create_future()
+            self._stop_requested = asyncio.Event()
+            self._lifecycle_task = asyncio.create_task(self._run_session(ready), name="dashboard-mcp-session")
+            # An agent turn ending/cancelling must not own or cancel the stdio
+            # task group. Its enter and exit also need to run in the same task.
+            await asyncio.shield(ready)
+
+    async def _run_session(self, ready) -> None:
+        try:
             env = os.environ.copy()
             env.update(self.env)
             params = StdioServerParameters(
@@ -124,7 +137,7 @@ class McpStdioClient:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 errlog = path.open("a", encoding="utf-8", buffering=1)
                 stack.callback(errlog.close)
-            try:
+            async with stack:
                 read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
                 session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=None))
                 await session.initialize()
@@ -137,15 +150,11 @@ class McpStdioClient:
 
     async def stop(self) -> None:
         async with self._lock:
-            stack = self._stack
-            self._session = None
-            self._stack = None
-            if stack is not None:
-                try:
-                    await stack.aclose()
-                except BaseException as exc:
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                        raise
+            if self._stop_requested is not None:
+                self._stop_requested.set()
+            if self._lifecycle_task is not None:
+                await asyncio.shield(self._lifecycle_task)
+            self._lifecycle_task = None
 
     async def call_tool(
         self,

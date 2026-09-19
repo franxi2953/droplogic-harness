@@ -2,6 +2,9 @@
   "enabled": true,
   "active_profile": "dgx-gateway",
   "max_context_tokens": 122000,
+  "anthropic_prompt_cache_enabled": true,
+  "anthropic_cache_mode": "automatic",
+  "anthropic_cache_ttl": "5m",
   "api_keys": {
     "dgx": "EMPTY",
     "codex": "",

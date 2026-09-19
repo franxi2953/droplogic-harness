@@ -4,6 +4,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import tempfile
+import time
 from typing import Any
 
 from .config import DROPLOGIC_ROOT
@@ -45,11 +47,33 @@ def load_config(path: Path) -> dict[str, Any]:
 
 
 def save_config(path: Path, data: dict[str, Any]) -> None:
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    with temp_path.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=4)
-        handle.write("\n")
-    os.replace(temp_path, path)
+    """Replace the config atomically, allowing brief Windows file locks to clear."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(data, handle, indent=4)
+            handle.write("\n")
+        # Close our handle before replacing; Windows readers or virus scanners
+        # may also briefly prevent replacement. Keep the original intact while
+        # retrying, and do not retry unrelated errors or wait indefinitely.
+        for attempt in range(5):
+            try:
+                os.replace(temp_path, path)
+                return
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 4:
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def resolve_config_path() -> Path:
@@ -386,11 +410,13 @@ class DashboardCalibrationSession:
         else:
             self._recalculate_mapping_if_possible()
 
+        if self.guided_index + 1 == len(self.guided_steps):
+            # Preserve the final step and reference points if saving fails.
+            self.save()
         self.guided_index += 1
         next_step = self.current_step
         if next_step is None:
             self.workflow_complete = True
-            self.save()
             self.status_message = f"Complete; saved to {self.config_path}"
         else:
             self.status_message = f"Recorded {step['label']}"

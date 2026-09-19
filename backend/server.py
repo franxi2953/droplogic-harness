@@ -577,23 +577,22 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return {
             "ok": False,
             "isError": True,
-            "reason": "mcp_runtime_restarted_state_lost",
+            "reason": "mcp_runtime_restarted_recovery_required",
             "tool_not_run": tool,
             "via": via,
             "error": (
                 "The dashboard MCP process was not running and has just been restarted. "
-                "The previous in-memory BoxMini system, executor, planning job, execution wait, "
-                "and plan cannot be resumed from this process."
+                "BoxMini must be initialized before continuing. The latest saved experiment "
+                "will be restored automatically when available. Background jobs must be resumed separately."
             ),
             "recovery_steps": [
-                "Do not call execution_wait_status or execute_segment_to_breakpoint for the lost executor.",
-                "Check runtime_status(detail='compact') and only load_system(system='boxmini', reset_matrix=false) if the physical state is safe to preserve.",
-                "Inspect matrix_summary(source='state') or the matrix visualizer to reconstruct logical droplets from active electrodes.",
-                "Create or reshape the logical droplets that match the physical state, then plan and execute a fresh segment.",
+                "Check runtime_status(detail='compact'); if uninitialized, call load_system(system='boxmini', reset_matrix=false). No restoration confirmation is required.",
+                "Inspect experiment_state, droplets and executor after initialization. Continue the restored plan from its saved cursor; do not recreate restored droplets.",
+                "If restoration failed, resolve its reported error and retry restore_latest_experiment(). Only reconstruct from the physical matrix when no recoverable experiment exists.",
             ],
             "agent_guidance": (
                 "Treat this as a runtime restart, not as a normal paused execution. "
-                "Recover from the current physical/persisted matrix state before continuing."
+                "Recover the saved experiment before continuing. Do not assume that a new process means the saved plan was lost."
             ),
         }
 
@@ -654,8 +653,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             ),
             "recovery_steps": [
                 "Inspect health.queue_workers and health.last_error.",
-                "Use restart_system(reset_matrix=false) if the existing logical state can be discarded.",
-                "After restart, re-load or rebuild the intended plan from the current physical state.",
+                "If restarting is necessary, use restart_system(reset_matrix=false) to recover the latest saved experiment paused.",
+                "After restart, inspect experiment_state and the restored execution cursor before continuing. Rebuild only when no recoverable experiment exists.",
             ],
         }
 
@@ -1645,6 +1644,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if not isinstance(capture, dict):
                 continue
             paths = []
+            from backend.capture_manifest import read_capture_manifest
+            manifest = ()
+            if capture.get("metadata_path"):
+                try:
+                    manifest = await asyncio.to_thread(read_capture_manifest, str(capture["metadata_path"]))
+                except (OSError, ValueError):
+                    # A partial/unavailable manifest is retried on the next
+                    # monitor tick; sample paths remain useful in the meantime.
+                    pass
+            details_by_path = {str(item["path"]): item for item in manifest}
+            paths.extend(details_by_path)
             if capture.get("path"):
                 paths.append(capture.get("path"))
             for item in capture.get("paths_sample") or []:
@@ -1665,6 +1675,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     except Exception:
                         pass
                 capture_event = {
+                    "droplet_id": details_by_path.get(raw_path, {}).get("droplet_id"),
+                    "channel": details_by_path.get(raw_path, {}).get("channel"),
                     "path": raw_path,
                     "absolute_path": raw_path,
                     "mime_type": capture.get("mime_type") or "image/png",
@@ -1699,10 +1711,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         via: str,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        call = await self.record("mcp_tool_call", tool=tool, arguments=arguments or {}, via=via)
         guard_result = await self.mcp_health_guard_result(tool, via=via, arguments=arguments)
-        if guard_result is not None:
-            return guard_result
-        return await self.safe_tool(tool, arguments, timeout_seconds=timeout_seconds)
+        result = guard_result if guard_result is not None else await self.safe_tool(tool, arguments, timeout_seconds=timeout_seconds, via=via)
+        await self.record("mcp_tool_result", tool=tool, result=result,
+                          ok=mcp_tool_call_succeeded(result), via=via, call_event_id=call["t"])
+        return result
 
     async def call_stage_motion_tool(
         self,
@@ -1720,7 +1734,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             call_event_id=call_event_id,
             preset_category=preset_category,
         )
-        result = await self.safe_tool("move_stage", arguments)
+        result = await self.safe_tool("move_stage", arguments, via=source)
         await self.broadcast_stage_motion_end(
             arguments,
             result=result,
@@ -3531,7 +3545,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "set_streamer_source",
                 {
                     "source": "microscope",
-                    "electrode_overlay": True,
+                    "electrode_overlay": None,
                     "coordinates": True,
                     "bring_to_front": False,
                 },
@@ -3860,7 +3874,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 camera_settings = camera_settings if isinstance(camera_settings, dict) else {}
                 streamer_args = {
                     "source": "camera",
-                    "electrode_overlay": False,
+                    "electrode_overlay": None,
                     "bring_to_front": False,
                 }
                 result = await self.guarded_safe_tool(
@@ -4049,6 +4063,279 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if paths:
                 return paths
         return []
+
+    @staticmethod
+    def required_guide_context_paths(tool: str, arguments: dict[str, Any]) -> list[str]:
+        """Return detailed guides that must be loaded before specialized MCP actions."""
+        if tool == "start_melting_curve_capture":
+            return [
+                "agent-guide/10-imaging-light-vision.md",
+                "agent-guide/11-temperature.md",
+            ]
+        if tool in {"temperature_hold", "start_temperature_routine"}:
+            return ["agent-guide/11-temperature.md"]
+        if tool in {"capture_droplet_images", "inspect_droplet_images"}:
+            return ["agent-guide/10-imaging-light-vision.md"]
+        if tool == "set_execution_view_mode" and arguments.get("mode") == "whole_chip_camera":
+            return ["agent-guide/09-execution-view-modes-diagnostics.md"]
+        if (
+            tool == "execute_segment_to_breakpoint"
+            and arguments.get("execution_view_mode") == "whole_chip_camera"
+        ):
+            return ["agent-guide/09-execution-view-modes-diagnostics.md"]
+        return []
+
+    def guide_context_guard_result(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        guide_context_state: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        required = self.required_guide_context_paths(tool, arguments)
+        loaded = set(guide_context_state.get("paths") or [])
+        missing = [path for path in required if path not in loaded]
+        if not missing:
+            return None
+        return {
+            "ok": False,
+            "isError": True,
+            "error": (
+                "Required detailed guide context is not loaded for this specialized operation. "
+                "Call select_guide_context with the missing paths, then continue on the next reasoning turn."
+            ),
+            "tool": tool,
+            "required_guide_paths": required,
+            "loaded_guide_paths": list(guide_context_state.get("paths") or []),
+            "missing_guide_paths": missing,
+        }
+
+    def melting_capture_workflow_required(self, prompt: str = "") -> bool:
+        goal = self.goal_status()
+        text = "\n".join([str(prompt or ""), str(goal.get("objective") or "")]).lower()
+        return "melting" in text and any(
+            marker in text for marker in ("brightfield", "fam", "image", "imaging", "capture")
+        )
+
+    def melting_capture_workflow_guard_result(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        prompt: str = "",
+    ) -> dict[str, Any] | None:
+        """Prevent temperature-only or visualizer-only substitutes for image-based melting."""
+        if not self.melting_capture_workflow_required(prompt):
+            return None
+        if tool in {"temperature_hold", "start_temperature_routine"}:
+            return {
+                "ok": False,
+                "isError": True,
+                "error": (
+                    "This melting objective requires real per-step microscope images. "
+                    "A temperature-only routine cannot satisfy it; start the integrated melting capture workflow."
+                ),
+                "tool": tool,
+                "required_tool": "start_melting_curve_capture",
+            }
+        if tool == "plan_activation_frame" and arguments.get("event_type") == "temperature_checkpoint":
+            return {
+                "ok": False,
+                "isError": True,
+                "error": (
+                    "Temperature checkpoint plan frames are not physical temperature or microscope measurements. "
+                    "Use the integrated melting capture workflow instead."
+                ),
+                "tool": tool,
+                "required_tool": "start_melting_curve_capture",
+            }
+        return None
+
+    @staticmethod
+    def agent_continuity_guard_result(
+        state: dict[str, Any],
+        tool: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Reject destructive repeats and impossible next steps within one agent request."""
+        if tool in {"load_system", "restart_system"} and state.get("initialized"):
+            return {
+                "ok": False,
+                "isError": True,
+                "reason": "agent_state_continuity_guard",
+                "tool_not_run": tool,
+                "error": (
+                    "BoxMini was already initialized successfully in this request. Repeating this call "
+                    "would erase the current droplets and plan. Continue from the confirmed state."
+                ),
+                "required_next_tool": "create_droplet" if not state.get("droplet_created") else None,
+            }
+        if tool == "clear_droplet_state" and (state.get("matrix_reset") or state.get("droplets_cleared")):
+            return {
+                "ok": False,
+                "isError": True,
+                "reason": "agent_state_continuity_guard",
+                "tool_not_run": tool,
+                "error": (
+                    "Droplet and plan state was already cleared in this request. Do not clear it again; "
+                    "continue with droplet creation or the existing plan."
+                ),
+                "required_next_tool": "create_droplet" if not state.get("droplet_created") else None,
+            }
+        if tool in {"plan_move", "start_plan"} and state.get("known_empty") and not state.get("droplet_created"):
+            return {
+                "ok": False,
+                "isError": True,
+                "reason": "agent_state_continuity_guard",
+                "tool_not_run": tool,
+                "error": "No droplet exists after the confirmed reset. Create the requested droplet first.",
+                "required_next_tool": "create_droplet",
+            }
+        return None
+
+    @staticmethod
+    def update_agent_continuity_state(
+        state: dict[str, Any],
+        tool: str,
+        arguments: dict[str, Any],
+        result: Any,
+    ) -> None:
+        if not mcp_tool_call_succeeded(result):
+            return
+        if tool in {"load_system", "restart_system"}:
+            state["initialized"] = True
+            if bool(arguments.get("reset_matrix")):
+                state["matrix_reset"] = True
+                state["known_empty"] = True
+                state["droplet_created"] = False
+        elif tool == "clear_droplet_state":
+            state["droplets_cleared"] = True
+            state["known_empty"] = True
+            state["droplet_created"] = False
+        elif tool == "create_droplet":
+            state["droplet_created"] = True
+            state["known_empty"] = False
+
+    async def ensure_required_guide_context(
+        self,
+        guide_context_state: dict[str, Any],
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        trigger_round: int | None,
+    ) -> dict[str, Any] | None:
+        """Load deterministic per-tool guide requirements before an MCP call."""
+        required = self.required_guide_context_paths(tool, arguments)
+        loaded = set(guide_context_state.get("paths") or [])
+        missing = [path for path in required if path not in loaded]
+        if not missing:
+            return None
+
+        previous = list(guide_context_state.get("paths") or [])
+        # Add the immediate tool contract without silently replacing the
+        # agent's ranked selection for subsequent work. Only the normal
+        # priority budget may omit the remaining, lower-priority guides.
+        requested = list(dict.fromkeys([*required, *previous]))
+        reason = f"Required guide context for {tool}."
+        try:
+            raw_result = await self.call_agent_mcp_tool(
+                GUIDE_CONTEXT_TOOL,
+                {"paths": requested, "reason": reason},
+            )
+            result = compact_tool_payload(mark_failed_mcp_payload(raw_result))
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc), "isError": True}
+
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = result.get("error") if isinstance(result, dict) else "Invalid MCP guide-selection result."
+            await self.record(
+                "guide_context_selection_failed",
+                level="warning",
+                internal=True,
+                source="tool_requirement",
+                trigger_tool=tool,
+                trigger_round=trigger_round,
+                required_paths=required,
+                missing_paths=missing,
+                selector_error=error,
+                fallback_paths=previous,
+            )
+            return {
+                "ok": False,
+                "isError": True,
+                "error": f"Unable to load required guide context for {tool}: {error}",
+                "tool": tool,
+                "required_guide_paths": required,
+                "loaded_guide_paths": previous,
+                "missing_guide_paths": missing,
+            }
+
+        selected = result.get("selected_paths")
+        if not isinstance(selected, list) or not all(isinstance(path, str) for path in selected):
+            return {
+                "ok": False,
+                "isError": True,
+                "error": f"MCP returned no usable guide selection for required tool {tool}.",
+                "tool": tool,
+                "required_guide_paths": required,
+                "loaded_guide_paths": previous,
+                "missing_guide_paths": missing,
+            }
+
+        _, guide_metadata = self.load_turn_guide_expansions(selected)
+        effective_paths = self.effective_guide_paths(guide_metadata)
+        missing_effective = [path for path in required if path not in effective_paths]
+        if missing_effective:
+            return {
+                "ok": False,
+                "isError": True,
+                "error": f"Required guides for {tool} were not included in the next-turn context.",
+                "tool": tool,
+                "required_guide_paths": required,
+                "loaded_guide_paths": effective_paths,
+                "missing_guide_paths": missing_effective,
+                "omitted_guide_paths": [
+                    str(item.get("path") or "")
+                    for item in guide_metadata.get("files") or []
+                    if isinstance(item, dict) and item.get("omitted")
+                ],
+            }
+
+        guide_context_state["paths"] = effective_paths
+        guide_context_state["reason"] = str(result.get("reason") or reason)
+        guide_context_state["revision"] = int(result.get("revision") or guide_context_state.get("revision", 0) + 1)
+        event_type = "guide_context_selected" if not previous else "guide_context_changed"
+        await self.record(
+            event_type,
+            internal=True,
+            source="tool_requirement",
+            trigger_tool=tool,
+            trigger_round=trigger_round,
+            required_paths=required,
+            missing_paths=missing,
+            selected_paths=selected,
+            effective_paths=effective_paths,
+            omitted_guide_paths=[
+                str(item.get("path") or "")
+                for item in guide_metadata.get("files") or []
+                if isinstance(item, dict) and item.get("omitted")
+            ],
+            previous_paths=previous,
+            reason=guide_context_state["reason"],
+            revision=guide_context_state["revision"],
+            **guide_metadata,
+        )
+        return None
+
+    @staticmethod
+    def effective_guide_paths(guide_metadata: dict[str, Any]) -> list[str]:
+        """Return only guide shards that were actually included in the model context."""
+        paths: list[str] = []
+        for item in guide_metadata.get("files") or []:
+            if not isinstance(item, dict) or item.get("omitted"):
+                continue
+            path = str(item.get("path") or "").strip()
+            if path and path not in paths:
+                paths.append(path)
+        return paths
 
     @staticmethod
     def required_guide_context_paths(tool: str, arguments: dict[str, Any]) -> list[str]:
@@ -4875,6 +5162,61 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 metrics["guide_context_source"] = "agent_next_guides_declaration"
                 await self.record("agent_model_response", **metrics)
 
+            async def logged_text(text: str, round_index: int) -> None:
+                await self.record("agent_message", text=text, round=round_index)
+                await self.apply_agent_guide_declaration(
+                    guide_context_state,
+                    guide_declaration_state,
+                    text,
+                    round_index=round_index,
+                    source="assistant_text",
+                )
+
+            async def logged_model_response(metrics: dict[str, Any]) -> None:
+                round_index = int(metrics.get("round") or 0)
+                guide_context_state["active_round"] = round_index
+                allowed_paths = [
+                    str(item.get("path") or "")
+                    for item in self.available_guide_shards()
+                    if item.get("path")
+                ]
+                missing_declaration = {"status": "missing", "paths": [], "invalid_paths": []}
+                guide_declaration_state.update(
+                    {
+                        "round": round_index,
+                        "status": "missing",
+                        "source": "",
+                        "alert": self.guide_declaration_alert(missing_declaration, allowed_paths),
+                    }
+                )
+                metadata_status = str(metrics.get("next_guides_status") or "missing")
+                metadata_paths = metrics.get("next_guides")
+                if metadata_status == "declared" and isinstance(metadata_paths, list):
+                    await self.apply_agent_guide_declaration(
+                        guide_context_state,
+                        guide_declaration_state,
+                        f"{NEXT_GUIDES_MARKER}: {json.dumps(metadata_paths, ensure_ascii=True)}",
+                        round_index=round_index,
+                        source=str(metrics.get("next_guides_source") or "provider_metadata"),
+                    )
+                elif metadata_status == "invalid":
+                    guide_declaration_state.update(
+                        {
+                            "status": "invalid",
+                            "source": str(metrics.get("next_guides_source") or "provider_metadata"),
+                            "alert": (
+                                f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
+                                "Include one corrected NEXT_GUIDES JSON array line alongside normal task work; "
+                                "do not respond with only metadata or omit a required event wait."
+                            ),
+                        }
+                    )
+                metrics["ai_profile"] = self.ai.status().get("profile")
+                metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
+                metrics["guide_context_revision"] = guide_context_state["revision"]
+                metrics["guide_context_source"] = "agent_next_guides_declaration"
+                await self.record("agent_model_response", **metrics)
+
             async def logged_provider_retry(details: dict[str, Any]) -> None:
                 await self.record("agent_provider_retry", level="warning", **details)
 
@@ -5032,6 +5374,125 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self._agent_run_id = None
                 await self.start_next_queued_agent_prompt()
                 await self.broadcast_json({"type": "status", "status": self.status()})
+
+    def _auxiliary_values(self, run_id: str) -> dict[str, str]:
+        run_dir = self._selected_recorder.open_run(run_id).run_dir
+        report_dir = run_dir / "artifacts" / "report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "report_dir": str(report_dir),
+            "captures_dir": self.config.captures_dir,
+        }
+
+    @staticmethod
+    def _format_auxiliary(value: str, values: dict[str, str]) -> str:
+        try:
+            return value.format(**values)
+        except (KeyError, ValueError):
+            # Configuration errors are reported at startup/turn time rather
+            # than silently passing an unresolved path to a child process.
+            return value
+
+    async def auxiliary_agent_tools(self, run_id: str) -> list[dict[str, Any]]:
+        """Start configured non-hardware MCPs and expose prefixed tools."""
+        tools: list[dict[str, Any]] = []
+        self._auxiliary_tool_routes = {}
+        if not any(spec.enabled for spec in self.config.mcp.auxiliary_servers):
+            return tools
+        values = self._auxiliary_values(run_id)
+        for spec in self.config.mcp.auxiliary_servers:
+            if not spec.enabled:
+                continue
+            try:
+                client = self._auxiliary_mcps.get(spec.id)
+                if client is not None and self._auxiliary_run_ids.get(spec.id) != run_id:
+                    await client.stop()
+                    client = None
+                if client is None:
+                    args = [self._format_auxiliary(item, values) for item in spec.args]
+                    env = {
+                        key: self._format_auxiliary(value, values)
+                        for key, value in spec.env.items()
+                    }
+                    cwd = self._format_auxiliary(spec.cwd, values) if spec.cwd else None
+                    if cwd and not Path(cwd).is_absolute():
+                        cwd = str(COCKPIT_ROOT / cwd)
+                    client = McpStdioClient(
+                        command=spec.command,
+                        args=args,
+                        env=env,
+                        cwd=cwd,
+                        errlog_path=str(Path(values["run_dir"]) / f"{spec.id}.stderr.log"),
+                    )
+                    self._auxiliary_mcps[spec.id] = client
+                    self._auxiliary_run_ids[spec.id] = run_id
+                if not client.running:
+                    await client.start()
+                    await self.record(
+                        "auxiliary_mcp_started",
+                        server_id=spec.id,
+                        run_id=run_id,
+                        command=" ".join([spec.command, *[self._format_auxiliary(item, values) for item in spec.args]]),
+                        via="agent",
+                    )
+                result = await client.list_tools()
+                prefix = spec.tool_prefix or f"{spec.id}_"
+                if not prefix.endswith("_"):
+                    prefix += "_"
+                for item in result.get("tools", []) if isinstance(result, dict) else []:
+                    if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                        continue
+                    original_name = str(item["name"])
+                    if spec.allowed_tools and original_name not in spec.allowed_tools:
+                        continue
+                    exposed = dict(item)
+                    exposed["name"] = f"{prefix}{original_name}"
+                    exposed["description"] = (
+                        f"Report sandbox MCP ({spec.id}). "
+                        + str(item.get("description") or "")
+                    ).strip()
+                    tools.append(exposed)
+                    self._auxiliary_tool_routes[exposed["name"]] = (spec.id, original_name)
+            except Exception as exc:
+                await self.record(
+                    "auxiliary_mcp_error",
+                    level="warning",
+                    server_id=spec.id,
+                    run_id=run_id,
+                    error=exception_diagnostic(exc),
+                    message="Optional report MCP unavailable; hardware MCP remains isolated.",
+                    via="agent",
+                )
+        return tools
+
+    async def call_auxiliary_mcp_tool(self, exposed_tool: str, arguments: dict[str, Any]) -> Any:
+        route = self._auxiliary_tool_routes.get(exposed_tool)
+        if route is None:
+            return {"ok": False, "isError": True, "error": f"Unknown auxiliary tool: {exposed_tool}"}
+        server_id, original_tool = route
+        client = self._auxiliary_mcps.get(server_id)
+        if client is None or not client.running:
+            return {
+                "ok": False,
+                "isError": True,
+                "error": f"Auxiliary MCP {server_id} is not running.",
+            }
+        try:
+            result = await client.call_tool(original_tool, arguments, read_timeout_seconds=120)
+            return result
+        except Exception as exc:
+            return {"ok": False, "isError": True, "error": exception_diagnostic(exc)}
+
+    async def stop_auxiliary_mcps(self) -> None:
+        for server_id, client in list(self._auxiliary_mcps.items()):
+            try:
+                await client.stop()
+            finally:
+                self._auxiliary_mcps.pop(server_id, None)
+                self._auxiliary_run_ids.pop(server_id, None)
+        self._auxiliary_tool_routes = {}
 
     async def call_agent_mcp_tool(self, tool: str, call_arguments: dict[str, Any]) -> Any:
         mcp_auto_started = await self.ensure_mcp_started_for_tool(via="agent", tool=tool)
