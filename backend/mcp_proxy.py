@@ -191,7 +191,8 @@ async def run_proxy(config_path: str | None = None) -> None:
     ws_server = None
     live_ws_server = None
     try:
-        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir, captures_dir=getattr(config, "captures_dir", None))
+        app.researcher.start(app)
+        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir, captures_dir=getattr(config, "captures_dir", None), researcher=app.researcher)
         ws_port = config.port + 1
         live_ws_port = config.port + 2
         ws_server = await websockets.serve(
@@ -214,6 +215,9 @@ async def run_proxy(config_path: str | None = None) -> None:
                 server.create_initialization_options(),
             )
     finally:
+        if app.researcher.task is not None:
+            app.researcher.task.cancel()
+            await asyncio.gather(app.researcher.task, return_exceptions=True)
         await app.stop_live_polling()
         await app.mcp.stop()
         for active_server in (ws_server, live_ws_server):

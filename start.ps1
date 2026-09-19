@@ -60,6 +60,12 @@ function Stop-ExistingDashboardProcesses {
 
 Stop-ExistingDashboardProcesses
 
+# The researcher is a detached container: restarting Dashboard preserves jobs.
+py -3.13 scripts\start_researcher.py
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Results Analysis could not start. Dashboard will open with analysis offline; see the error above."
+}
+
 if ($Open) {
     Start-Process $url
 }

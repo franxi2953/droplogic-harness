@@ -13,5 +13,7 @@ node_modules/
 .pytest_cache/
 artifacts/
 runtime/
+output/
+.venv/
 benchmarks/results/
 backend/*.log

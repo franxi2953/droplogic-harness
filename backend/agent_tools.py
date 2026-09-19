@@ -16,6 +16,11 @@ REPORT_GENERATE_TOOL = "report_generate_run_report"
 # event must not be advertised merely because a similarly named field exists
 # inside an MCP result.
 DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
+    "researcher_task_finished": {
+        "category": "analysis", "description": "The scientific Docker agent finished, failed, was cancelled or interrupted. Inspect status and summary before notifying the user.",
+        "producer": "researcher observer", "filter_fields": ["task_id", "session_id", "status", "ok"],
+        "terminal": True, "subscribable": True,
+    },
     "state_changed": {
         "category": "state", "description": "A registered read-only observer saw a changed state, or took its initial sample. Use watch and conditions for field/threshold triggers.",
         "producer": "dashboard state observer", "filter_fields": ["source", "operation_id", "initial"],

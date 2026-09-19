@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
     <link rel="stylesheet" href="/styles.css?v=20260722-streamer-source-select" />
+    <link rel="stylesheet" href="/js/results-analysis.css?v=1" />
   </head>
   <body>
     <main class="app">
@@ -16,15 +17,22 @@
         <div id="topMenu" class="top-menu">
           <nav class="tabs" aria-label="Dashboard sections">
             <button class="tab active" data-tab="main">Main Control</button>
+            <button class="tab analysis-nav" data-tab="results"><span aria-hidden="true">◈</span> Results Analysis</button>
+          </nav>
+          <button id="runsBtn">Runs</button>
+          <details class="menu-category"><summary>Laboratory <span>⌄</span></summary><div class="menu-items">
+            <span class="menu-label">HARDWARE</span>
+            <button id="cartridgeCalibration">Cartridge Calibration</button>
+            <button id="startMcp">Start MCP</button>
+            <button id="stopMcp">Stop MCP</button>
+            <button id="statusBtn">Runtime Status</button>
+          </div></details>
+          <details class="menu-category"><summary>Tools <span>⌄</span></summary><div class="menu-items">
+            <span class="menu-label">INSPECT &amp; CONFIGURE</span>
             <button class="tab" data-tab="context">Context Analysis</button>
             <button class="tab" data-tab="advanced">Advanced Tools</button>
-          </nav>
-          <button id="controlsBtn" type="button" aria-expanded="false" aria-controls="controlsPopover">Controls</button>
-          <button id="cartridgeCalibration">Cartridge Calibration</button>
-          <button id="runsBtn">Runs</button>
-          <button id="startMcp">Start MCP</button>
-          <button id="stopMcp">Stop MCP</button>
-          <button id="statusBtn">Runtime Status</button>
+            <button id="controlsBtn" type="button" aria-expanded="false" aria-controls="controlsPopover">Controls &amp; Shortcuts</button>
+          </div></details>
         </div>
         <div id="controlsPopover" class="controls-popover" hidden>
           <section>
@@ -409,6 +417,42 @@
         </section>
       </section>
 
+      <section id="resultsTab" class="tab-page" aria-label="Results Analysis">
+        <div class="analysis-shell">
+          <header class="analysis-heading">
+            <div><span class="analysis-eyebrow">RESEARCH WORKSPACE</span><h2>Results Analysis</h2><p id="analysisRun">Select an experiment to begin</p></div>
+            <div class="analysis-heading-actions"><span id="analysisConnection" class="analysis-connection">Connecting</span><button id="analysisRefresh" title="Refresh files and session">↻ Refresh</button></div>
+          </header>
+          <div class="analysis-grid">
+            <aside class="analysis-files">
+              <div class="analysis-panel-title"><strong>Files &amp; results</strong><span id="analysisFileCount"></span></div>
+              <label class="analysis-field"><span>Source</span><select id="analysisSource"><option value="run">This experiment</option><option value="research">Analysis sessions</option><option value="captures">captures</option></select></label>
+              <div class="analysis-file-shortcuts"><button id="analysisOutputs">Session outputs</button><button id="analysisAllRuns">All sessions</button></div>
+              <div class="analysis-breadcrumb"><button id="analysisParent" title="Parent folder" aria-label="Parent folder">↑</button><span id="analysisPath">/</span></div>
+              <div id="analysisFiles" class="analysis-file-list" role="list" aria-label="Files"></div>
+              <div class="analysis-source-note">Experiment sources are read-only.<br>Analysis sessions share their outputs.</div>
+            </aside>
+            <section class="analysis-viewer">
+              <header class="analysis-viewer-header"><div><span class="analysis-eyebrow">PREVIEW</span><strong id="analysisPreviewName">Your research, in view</strong></div><a id="analysisDownload" hidden download>↓ Download</a></header>
+              <div id="analysisPreview" class="analysis-preview"><div class="analysis-empty"><span class="analysis-empty-mark">◈</span><h3>From experiment to insight</h3><p>Explore the files from this run, ask the research agent a question, and open its figures, tables and reports here.</p><div class="analysis-format-tags"><span>PDF reports</span><span>Figures</span><span>Data &amp; code</span></div></div></div>
+            </section>
+            <section class="analysis-chat">
+              <div class="analysis-panel-title"><strong>Research agent</strong><span class="analysis-docker-label">Docker</span></div>
+              <div class="analysis-session-row"><select id="analysisSession" aria-label="Analysis session"></select><button id="analysisNewSession" title="Create a new conversation" aria-label="New analysis session">+</button></div>
+              <div id="analysisConversation" class="analysis-conversation" role="log" aria-label="Research conversation" aria-live="polite"></div>
+              <div id="analysisJobs" class="analysis-jobs" aria-live="polite"></div>
+              <div id="analysisError" class="analysis-error" role="alert" hidden></div>
+              <div class="analysis-composer">
+                <div class="analysis-settings"><label class="analysis-field"><span>Model for next message</span><select id="analysisModel"></select></label><label class="analysis-field"><span>Permissions</span><select id="analysisPermission"></select></label></div>
+                <p id="analysisPermissionHint" class="analysis-permission-hint"></p>
+                <textarea id="analysisPrompt" rows="3" placeholder="Analyze these results…" aria-label="Message to research agent"></textarea>
+                <div class="analysis-send-row"><span>Ctrl + Enter to send</span><button id="analysisSend">Send to researcher <span aria-hidden="true">↗</span></button></div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
       <section id="contextTab" class="tab-page">
         <section class="context-analysis-layout">
           <article class="panel token-panel">
@@ -702,6 +746,7 @@
 
     <script src="/js/state-panel.js?v=20260722-streamer-source-select"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
-    <script src="/app.js?v=20260916-run-isolation"></script>
+    <script src="/js/results-analysis.js?v=1"></script>
+    <script src="/app.js?v=20260919-analysis"></script>
   </body>
 </html>

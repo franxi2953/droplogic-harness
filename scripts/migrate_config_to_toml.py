@@ -64,6 +64,8 @@ def to_toml(data):
 def migrate(source, destination):
     cfg = load_config(source)
     data = asdict(cfg)
+    # Resolved built-in sources are implicit; serializing them would duplicate IDs.
+    data["researcher"]["sources"] = [s for s in data["researcher"].get("sources", []) if s["id"] not in {"dashboard", "captures"}]
     data["ai"]["external_files_enabled"] = False
     # The loader resolved credentials/defaults into every profile. These fields
     # now describe the active model at runtime, not shared AI configuration.

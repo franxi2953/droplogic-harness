@@ -56,6 +56,7 @@ if __package__ in {None, ""}:
     from backend.recorder import RunRecorder
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.reporting import generate_run_report
+    from backend.researcher import ResearcherBridge, tools as researcher_tools
     from backend.tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -98,6 +99,7 @@ else:
     from .recorder import RunRecorder
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .reporting import generate_run_report
+    from .researcher import ResearcherBridge, tools as researcher_tools
     from .tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -328,6 +330,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             contextvars.ContextVar("droplogic_agent_run_recorder", default=None)
         )
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
+        self.researcher = ResearcherBridge(config, runs_dir)
         self.ai = AiProvider(config.ai)
         self.mcp = McpStdioClient(
             command=config.mcp.command,
@@ -4515,6 +4518,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="agent",
                 )
             tools.extend(report_tools())
+            if self.config.researcher.get("enabled"):
+                tools.extend(researcher_tools())
             # These are dashboard orchestration tools, deliberately kept
             # separate from the hardware/MCP catalog.  They let the model
             # request an asynchronous continuation without the dashboard
@@ -4544,6 +4549,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             agent_continuity_state: dict[str, Any] = {}
 
             async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+                if tool == "researcher_submit":
+                    call_event = await self.record("dashboard_tool_call", tool=tool, arguments=arguments, via="agent")
+                    try:
+                        result = await self.researcher.submit(self, target_run_id, arguments.get("prompt", ""), arguments.get("session_id"))
+                    except (ValueError, OSError) as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    await self.record("dashboard_tool_result", tool=tool, ok=result.get("ok", True), result=result, call_event_id=call_event.get("t"), via="agent")
+                    return result
                 if tool == GUIDE_CONTEXT_TOOL:
                     call_event = await self.record(
                         "mcp_tool_call",
@@ -5736,11 +5749,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     async def run(self) -> None:
         await self.record("cockpit_started", host=self.config.host, port=self.config.port)
         await self.restore_event_observers()
+        self.researcher.start(self)
         if self.config.speech.enabled and self.config.speech.preload:
             self._audio_preload_task = asyncio.create_task(self.preload_audio_transcriber_background())
         httpd = None
         try:
-            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir)
+            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir, researcher=self.researcher)
             ws_port = self.config.port + 1
             live_ws_port = self.config.port + 2
             async with (
@@ -5762,6 +5776,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 print(f"DropLogic Dashboard Live WS: ws://{self.config.host}:{live_ws_port}")
                 await asyncio.Future()
         finally:
+            if self.researcher.task is not None:
+                self.researcher.task.cancel()
+                await asyncio.gather(self.researcher.task, return_exceptions=True)
             if self._state_event_task is not None:
                 self._state_event_task.cancel()
                 await asyncio.gather(self._state_event_task, return_exceptions=True)
@@ -5975,7 +5992,7 @@ def reveal_path_in_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(resolved.parent)])
 
 
-def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None) -> http.server.ThreadingHTTPServer:
+def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None, researcher=None) -> http.server.ThreadingHTTPServer:
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -5984,11 +6001,18 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             return
 
         def do_GET(self) -> None:
+            if researcher is not None and researcher.handle_http(self, "GET"):
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/run-artifact":
                 self.serve_run_artifact(parsed.query)
                 return
             super().do_GET()
+
+        def do_POST(self) -> None:
+            if researcher is not None and researcher.handle_http(self, "POST"):
+                return
+            self.send_error(404)
 
         def serve_run_artifact(self, query: str) -> None:
             params = parse_qs(query, keep_blank_values=False)

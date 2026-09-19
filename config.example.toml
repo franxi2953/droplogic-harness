@@ -118,3 +118,23 @@ enabled = true
 preload = false
 # language = "es"  # Omit to auto-detect.
 # model = "large-v3-turbo"
+
+# --- Results Analysis: isolated scientific agent ------------------------------
+# Reuses the resolved [[ai.profiles]] and keys above, including custom API URLs.
+[researcher]
+enabled = true
+port = 8790
+runs_dir = "output/researcher/runs"
+private_dir = "runtime/researcher" # Launcher credentials; outside all data mounts.
+permissions = ["read", "full"]
+default_permission = "full"
+memory = "4g"
+cpus = 2
+exec_timeout = 600
+max_rounds = 80
+# active_profile = "dgx-gateway" # Defaults to ai.active_profile.
+# Dashboard runs and DropLogic captures are mounted read-only automatically.
+# Optional additional RESULTS directories (never a drive/home/repository):
+# [[researcher.sources]]
+# id = "assay_exports"
+# path = 'D:\Experiments\exports'

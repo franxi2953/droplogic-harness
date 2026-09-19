@@ -609,6 +609,7 @@ class ProxyStartupTests(unittest.IsolatedAsyncioTestCase):
         class FakeApp:
             def __init__(self) -> None:
                 self.recorder = SimpleNamespace(runs_dir=Path("."))
+                self.researcher = SimpleNamespace(start=lambda app: None, task=None)
                 self.mcp = FakeMcp()
                 self.live_polling_stopped = False
 

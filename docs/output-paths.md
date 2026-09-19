@@ -37,12 +37,13 @@ filenames use `captures/plans`; absolute checkpoint paths remain unchanged.
 
 The dashboard passes resolved paths to its DropLogic child process. It does not
 import or initialize BoxMini to configure directories. Configured capture files
-remain viewable via `/run-artifact` only when referenced by that run's log. This
-does not expose a directory browser or expand the agent's tools.
+remain viewable via `/run-artifact` only when referenced by that run's log.
 
 Filesystem MCP integration has been removed. Output path configuration grants
-no filesystem or terminal tool to the agent. The constrained run-summary
-generator and recorded artifact downloads remain available.
+no host filesystem or terminal tool to the control agent. The constrained
+run-summary generator and recorded artifact downloads remain available.
+[Results Analysis](results-analysis.md) adds a separate Docker agent with
+read-only source mounts, a writable analysis directory, and a file browser.
 
 Restart the dashboard to apply configuration changes. Configure DropLogic before
 constructing the system; active objects keep their destinations. No old run,

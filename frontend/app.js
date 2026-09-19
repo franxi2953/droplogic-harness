@@ -1434,6 +1434,7 @@ function syncSpeechConfig(speech) {
 }
 
 function render() {
+  window.ResultsAnalysis?.setRun(state.selectedRunId || state.status?.run_id || "");
   setText("runId", state.status?.run_id || "-");
   setText("runIdAdvanced", state.status?.run_id || "-");
   setText("mcpState", state.status?.mcp?.running ? "running" : "stopped");
@@ -3806,6 +3807,10 @@ function connect() {
   state.ws.onmessage = (message) => {
     state.wsLastMessageAt = Date.now();
     const data = JSON.parse(message.data);
+    if (data.type === "researcher_notification") {
+      window.ResultsAnalysis?.notification(data);
+      return;
+    }
     if (data.type === "status") {
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
@@ -4759,6 +4764,8 @@ function setActiveTab(name) {
   $("mainTab")?.classList.toggle("active", name === "main");
   $("contextTab")?.classList.toggle("active", name === "context");
   $("advancedTab")?.classList.toggle("active", name === "advanced");
+  $("resultsTab")?.classList.toggle("active", name === "results");
+  window.ResultsAnalysis?.setActive(name === "results");
   requestAnimationFrame(() => {
     renderMatrixPanel(state.live || {});
     renderTemperatureChart();

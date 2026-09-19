@@ -26,6 +26,8 @@ It is intentionally separate from the `droplogic` Python package: DropLogic rema
 
 ## What It Provides
 
+- **Results Analysis**: a run-scoped research workspace with files, figures/PDF previews, persistent scientific conversations, model/permission selection, and a Python agent isolated in Docker. `start.ps1` starts the container; see [setup and architecture](docs/results-analysis.md).
+
 - **Main Control**: large live streamer with source, overlay, histogram, and display-level controls; matrix visualizer; temperature chart; and BoxMini state panels with per-priority command queues.
 - **Agent Chat**: a Codex/OpenAI-compatible control loop with thinking summaries, tool calls, retries, cancellation, copy buttons, and run history.
 - **Local Audio Input**: browser microphone capture sent to a local speech-to-text model before text is placed into the agent prompt.

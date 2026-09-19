@@ -14,6 +14,7 @@ Keep credentials in your private file or in environment variables.
 | Each `[[ai.profiles]]` | One model: ID, URL, API format and model options |
 | `[mcp]`, `[mcp.env]` | DropLogic process and environment |
 | `[speech]` | Optional voice input |
+| `[researcher]`, `[[researcher.sources]]` | Docker analysis runtime, writable sessions, extra read-only results mounts and allowed permissions; see [Results Analysis](results-analysis.md) |
 
 ## Multiple profiles and kwargs
 

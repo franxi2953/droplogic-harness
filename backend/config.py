@@ -184,6 +184,7 @@ class CockpitConfig:
     mcp: McpConfig = field(default_factory=McpConfig)
     ai: AiConfig = field(default_factory=AiConfig)
     speech: SpeechConfig = field(default_factory=SpeechConfig)
+    researcher: dict[str, Any] = field(default_factory=dict)
 
 
 def load_config(path: str | None = None) -> CockpitConfig:
@@ -304,6 +305,8 @@ def load_config(path: str | None = None) -> CockpitConfig:
     apply_env_overrides(cfg)
     apply_output_paths(cfg, raw.get("paths", {}), config_path.parent)
     finalize_ai_profiles(cfg.ai)
+    from .researcher import resolve_settings
+    cfg.researcher = resolve_settings(raw.get("researcher", {}), config_path.parent, cfg)
     return cfg
 
 
