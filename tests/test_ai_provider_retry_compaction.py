@@ -284,6 +284,169 @@ class RetryPayloadCompactionTests(unittest.TestCase):
             round(provider.context_chars_per_token(), 4),
         )
 
+    def test_context_estimator_requires_repeated_evidence_and_rises_gradually(self) -> None:
+        provider = AiProvider(AiConfig(active_profile="codex", max_context_tokens=122_000))
+        payload = {"messages": [{"role": "user", "content": "x" * 54_900}]}
+
+        ratios = []
+        for _index in range(5):
+            metrics = {"input_tokens": 10_000}
+            provider.annotate_and_calibrate_context_metrics(metrics, payload)
+            ratios.append(provider.context_chars_per_token())
+
+        self.assertEqual(ratios[:2], [2.0, 2.0])
+        self.assertGreater(ratios[-1], 3.0)
+        self.assertLess(ratios[-1], 5.49)
+        self.assertEqual(metrics["context_estimator_sample_count"], 5)
+        self.assertEqual(metrics["previous_context_estimator_chars_per_token"], round(ratios[-2], 4))
+
+    def test_context_estimator_ignores_one_high_outlier_and_moves_down_for_safety(self) -> None:
+        provider = AiProvider(AiConfig(active_profile="codex"))
+        high_payload = {"messages": [{"role": "user", "content": "x" * 59_900}]}
+        provider.annotate_and_calibrate_context_metrics({"input_tokens": 10_000}, high_payload)
+        self.assertEqual(provider.context_chars_per_token(), 2.0)
+
+        low_payload = {"messages": [{"role": "user", "content": "x" * 11_900}]}
+        provider.annotate_and_calibrate_context_metrics({"input_tokens": 10_000}, low_payload)
+        self.assertLess(provider.context_chars_per_token(), 2.0)
+
+    def test_context_estimator_does_not_learn_from_base64_images(self) -> None:
+        provider = AiProvider(AiConfig(active_profile="codex"))
+        payload = {
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "data:image/png;base64," + "x" * 50_000}],
+            }],
+        }
+        metrics = {"input_tokens": 1_000}
+
+        provider.annotate_and_calibrate_context_metrics(metrics, payload)
+
+        self.assertEqual(provider.context_chars_per_token(), 2.0)
+        self.assertEqual(metrics["context_estimator_calibration_skipped"], "image_input")
+
+    def test_calibrated_budget_avoids_early_compaction_but_keeps_hard_limit(self) -> None:
+        provider = AiProvider(AiConfig(active_profile="codex", max_context_tokens=122_000))
+        calibration_payload = {"messages": [{"role": "user", "content": "x" * 54_900}]}
+        for _index in range(5):
+            provider.annotate_and_calibrate_context_metrics(
+                {"input_tokens": 10_000}, calibration_payload
+            )
+
+        representative = {
+            "model": "gpt-5.6-sol",
+            "messages": [{"role": "user", "content": "x" * 250_000}],
+        }
+        self.assertIsNone(provider.enforce_context_budget(representative, "responses"))
+
+        oversized = {
+            "model": "gpt-5.6-sol",
+            "messages": [
+                historical_context_message({"events": [{"padding": "x" * 600_000}]}),
+                request_context_message("continue"),
+                current_state_message({"loaded": True}),
+            ],
+        }
+        details = provider.enforce_context_budget(oversized, "responses")
+        self.assertIsNotNone(details)
+        self.assertLessEqual(
+            details["estimated_tokens_after"],
+            provider.config.max_context_tokens,
+        )
+
+    def test_turn_guides_and_current_state_are_a_replaceable_suffix_for_all_transports(self) -> None:
+        async def exercise(transport: str) -> list[dict]:
+            provider = AiProvider(AiConfig(
+                base_url="https://example.invalid/v1",
+                model="test-model",
+                api_key="test-key",
+                wire_api=transport,
+                anthropic_prompt_cache_enabled=False,
+            ))
+            requests: list[dict] = []
+            state = {"generation": 0}
+            if transport == "responses":
+                responses = [
+                    {"output": [{"type": "function_call", "call_id": "call-1", "name": "status", "arguments": "{}"}]},
+                    {"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}]},
+                ]
+            elif transport == "chat_completions":
+                responses = [
+                    {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "call-1", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+                    ]}}]},
+                    {"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+                ]
+            else:
+                responses = [
+                    {"content": [{"type": "tool_use", "id": "call-1", "name": "status", "input": {}}]},
+                    {"content": [{"type": "text", "text": "done"}]},
+                ]
+
+            async def post(payload: dict, **_kwargs: object) -> dict:
+                requests.append(deepcopy(payload))
+                return responses.pop(0)
+
+            async def call_tool(_name: str, _arguments: dict) -> dict:
+                state["generation"] = 1
+                return {"ok": True}
+
+            provider._post_response = post  # type: ignore[method-assign]
+            provider._post_chat_completion = post  # type: ignore[method-assign]
+            provider._post_anthropic_message = post  # type: ignore[method-assign]
+            await provider.ask_with_tools(
+                "continue",
+                [],
+                [{"name": "status", "inputSchema": {"type": "object", "properties": {}}}],
+                call_tool,
+                current_state_provider=lambda: deepcopy(state),
+                pinned_context=lambda: (
+                    "Stable operating rule.\n\n# Turn-Scoped Detailed Guide Expansions\n"
+                    f"Guide revision {state['generation']}\n\n# Next-turn guide declaration\n"
+                    f"Feedback {state['generation']}"
+                ),
+            )
+            return requests
+
+        for transport in ("responses", "chat_completions", "anthropic_messages"):
+            with self.subTest(transport=transport):
+                requests = asyncio.run(exercise(transport))
+                self.assertEqual(len(requests), 2)
+                if transport == "chat_completions":
+                    first_system = requests[0]["messages"][0]["content"]
+                    second_system = requests[1]["messages"][0]["content"]
+                else:
+                    system_key = "instructions" if transport == "responses" else "system"
+                    first_system = requests[0][system_key]
+                    second_system = requests[1][system_key]
+                self.assertEqual(first_system, second_system)
+                self.assertIn("Stable operating rule", str(first_system))
+                self.assertEqual(str(first_system).count("Pinned BoxMini operating context"), 1)
+                self.assertNotIn("Guide revision", str(first_system))
+
+                item_key = "input" if transport == "responses" else "messages"
+                first_items = requests[0][item_key]
+                second_items = requests[1][item_key]
+                stable_prefix = first_items[:-1]
+                self.assertEqual(second_items[:len(stable_prefix)], stable_prefix)
+                self.assertNotIn("Guide revision", str(stable_prefix))
+                self.assertIn("Guide revision 0", str(first_items[-1]))
+                self.assertIn("Guide revision 1", str(second_items[-1]))
+                self.assertEqual(
+                    sum("CURRENT_STATE (authoritative" in str(item) for item in second_items),
+                    1,
+                )
+                self.assertIn('"generation": 1', str(second_items[-1]))
+                if transport == "responses":
+                    self.assertEqual(second_items[-3]["type"], "function_call")
+                    self.assertEqual(second_items[-2]["type"], "function_call_output")
+                elif transport == "chat_completions":
+                    self.assertEqual(second_items[-3]["role"], "assistant")
+                    self.assertEqual(second_items[-2]["role"], "tool")
+                else:
+                    self.assertEqual(second_items[-3]["role"], "assistant")
+                    self.assertEqual(second_items[-2]["content"][0]["type"], "tool_result")
+
     def test_chat_transcript_is_bounded_and_keeps_recent_tool_pair(self) -> None:
         messages = [
             {"role": "system", "content": "instructions"},
@@ -358,13 +521,14 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
         removed = compact_chat_transcript(messages, max_chars=12_000)
         encoded = json.dumps(messages)
-        current_payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+        current_payload = json.loads(messages[-1]["content"].split("\n", 1)[1])
 
         self.assertGreater(removed, 0)
         self.assertIs(current_payload["facts"]["system_loaded"]["value"], True)
         self.assertIn("continue the protocol", encoded)
         self.assertNotIn('"system_loaded": false', encoded)
-        self.assertEqual(messages[-1]["tool_call_id"], "call_19")
+        self.assertEqual(messages[-2]["tool_call_id"], "call_19")
+        self.assertTrue(messages[-1]["content"].startswith("CURRENT_STATE"))
 
     def test_chat_tool_round_replaces_current_state_after_tool_result(self) -> None:
         async def exercise() -> list[dict]:
@@ -425,6 +589,9 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertIn('"value": false', first_state["content"])
         self.assertIn('"value": true', second_state["content"])
         self.assertNotIn('"value": false', second_state["content"])
+        self.assertIs(requests[0]["messages"][-1], first_state)
+        self.assertIs(requests[1]["messages"][-1], second_state)
+        self.assertEqual(requests[1]["messages"][-2]["role"], "tool")
 
     def test_goal_completion_stops_chat_tool_loop_without_followup_model_call(self) -> None:
         async def exercise() -> tuple[dict, list[dict]]:
@@ -694,7 +861,8 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         )
         self.assertEqual(assistant["reasoning_content"], "Inspect the stage before moving it.")
         self.assertEqual(assistant["tool_calls"][0]["id"], "call_status")
-        self.assertEqual(requests[1]["messages"][-1]["role"], "tool")
+        self.assertEqual(requests[1]["messages"][-2]["role"], "tool")
+        self.assertTrue(requests[1]["messages"][-1]["content"].startswith("CURRENT_STATE"))
 
     def test_native_response_compaction_is_transport_specific(self) -> None:
         responses_config = AiConfig(
@@ -973,8 +1141,9 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         )
         self.assertEqual(replayed[0]["encrypted_content"], "opaque-first")
         self.assertEqual(replayed[3]["phase"], "final_answer")
-        self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-1]["content"])
-        self.assertNotIn("CURRENT_USER_REQUEST:\nfirst", replayed[-1]["content"])
+        self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-2]["content"])
+        self.assertNotIn("CURRENT_USER_REQUEST:\nfirst", replayed[-2]["content"])
+        self.assertTrue(replayed[-1]["content"].startswith("CURRENT_STATE"))
         self.assertEqual(last_response_id, "resp_second_complete")
 
     def test_anthropic_messages_payload_returns_all_expected_detail_keys(self) -> None:

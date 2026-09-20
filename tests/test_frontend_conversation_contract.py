@@ -35,12 +35,13 @@ class FrontendConversationContractTests(unittest.TestCase):
         self.assertIn("tool-category-badge", source)
         self.assertIn('li.dataset.toolCategory = toolConversationCategory(event)', source)
 
-    def test_conversation_filters_are_a_floating_upward_popup(self) -> None:
+    def test_conversation_filters_stay_in_flow_without_overlapping_controls(self) -> None:
         styles = (Path(__file__).resolve().parents[1] / "frontend" / "styles.css").read_text(encoding="utf-8")
 
         start = styles.index(".conversation-filters {")
         end = styles.index(".filters-bar {", start)
         block = styles[start:end]
-        self.assertIn("position: absolute", block)
-        self.assertIn("bottom: 8px", block)
-        self.assertIn("z-index: 20", block)
+        self.assertNotIn("position: absolute", block)
+        self.assertIn("align-self: flex-end", block)
+        self.assertIn("width: min(360px, 100%)", block)
+        self.assertIn("margin: 8px 0 0", block)

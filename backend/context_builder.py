@@ -588,6 +588,76 @@ def selected_fields(value: dict[str, Any], fields: tuple[str, ...]) -> dict[str,
     }
 
 
+def compact_queue_wait_state(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    projected = selected_fields(
+        value,
+        (
+            "pending_count",
+            "pending_commands",
+            "failed_queue",
+            "error",
+            "retry_count",
+            "successful_attempt",
+            "success",
+            "ok",
+        ),
+    )
+    attempts = value.get("attempts")
+    if isinstance(attempts, list):
+        projected.setdefault("attempt_count", len(attempts))
+        errors = [
+            attempt.get("error")
+            for attempt in attempts
+            if isinstance(attempt, dict) and attempt.get("error")
+        ]
+        if errors and "error" not in projected:
+            projected["error"] = compact_value(errors[-1], path="current_state.executor.queue_error")
+        if "successful_attempt" not in projected:
+            for index, attempt in enumerate(attempts, start=1):
+                if isinstance(attempt, dict) and (attempt.get("success") is True or attempt.get("ok") is True):
+                    projected["successful_attempt"] = index
+                    break
+    queue_wait = value.get("queue_wait")
+    if isinstance(queue_wait, dict):
+        for field in ("pending_count", "pending_commands", "failed_queue", "error", "success", "ok"):
+            if field not in projected and queue_wait.get(field) is not None:
+                projected[field] = compact_value(
+                    queue_wait[field], path=f"current_state.executor.queue_wait.{field}"
+                )
+    return projected or None
+
+
+def compact_executor_frame(value: Any, *, applied: bool = False) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    fields = (
+        "index",
+        "frame_index",
+        "started_at",
+        "start_time",
+        "finished_at",
+        "finish_time",
+        "applied_at",
+        "duration",
+        "duration_seconds",
+        "elapsed_seconds",
+        "error",
+        "ok",
+        "success",
+        "retry_count",
+        "successful_attempt",
+    )
+    if applied:
+        fields += ("plan_id", "plan_frame_count", "active_droplet_ids")
+    projected = selected_fields(value, fields)
+    queue = compact_queue_wait_state(value.get("matrix_queue_wait"))
+    if queue:
+        projected["matrix_queue_wait"] = queue
+    return projected or None
+
+
 def project_current_state_section(name: str, value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
@@ -601,7 +671,7 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
             projected["queue_summary"] = selected_fields(queue, ("pending_commands", "queues"))
         return projected or None
     if name == "executor":
-        return selected_fields(
+        projected = selected_fields(
             value,
             (
                 "is_executing",
@@ -617,10 +687,15 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "fixed_stage_position",
                 "verify_positions",
                 "last_stage_target_position",
-                "last_frame",
-                "last_applied_frame",
             ),
-        ) or None
+        )
+        last_frame = compact_executor_frame(value.get("last_frame"))
+        if last_frame:
+            projected["last_frame"] = last_frame
+        last_applied_frame = compact_executor_frame(value.get("last_applied_frame"), applied=True)
+        if last_applied_frame:
+            projected["last_applied_frame"] = last_applied_frame
+        return projected or None
     if name == "plan":
         projected = selected_fields(
             value,

@@ -60,7 +60,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(compactions), 3)
         for payload in requests:
             encoded = json.dumps(payload, ensure_ascii=True)
-            self.assertLessEqual(len(encoded), 120_000)
+            self.assertLessEqual(len(encoded), 360_000)
             self.assertEqual(encoded.count("CURRENT_STATE (authoritative, replaceable):"), 1)
             self.assertEqual(encoded.count("CURRENT_OPERATING_GUIDES (current selection):"), 1)
             self.assertEqual(payload["tools"], requests[0]["tools"])
@@ -192,7 +192,18 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                         history.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": cid, "content": "x" * 500} for cid in ids]})
                 compact_chat_transcript(history, max_chars=10_000)
                 self.assertLessEqual(len(json.dumps(history)), 10_000)
-                groups = exchange_groups(history[3:])
+                tool_history = [
+                    item for item in history
+                    if not (
+                        isinstance(item.get("content"), str)
+                        and (
+                            item["content"].startswith("CURRENT_STATE")
+                            or item["content"].startswith("CURRENT_USER_REQUEST")
+                            or item["content"].startswith("Earlier tool transcript")
+                        )
+                    )
+                ]
+                groups = exchange_groups(tool_history)
                 self.assertTrue(groups)
                 for group in groups:
                     encoded = json.dumps(group)

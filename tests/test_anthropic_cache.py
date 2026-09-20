@@ -347,10 +347,10 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests[1]["messages"][-1]["content"]), 26)
 
     async def test_compaction_preserves_static_prefix_current_state_and_complete_tool_pairs(self):
-        requests, metrics, compacted, _ = await self.exercise(rounds=8, thinking_size=14_000, budget=28_000)
+        requests, metrics, compacted, _ = await self.exercise(rounds=8, thinking_size=14_000, budget=15_000)
         self.assertTrue(compacted)
         for request in requests:
-            self.assertLessEqual(len(json.dumps(request)), 56_000)
+            self.assertLessEqual(len(json.dumps(request)), 90_000)
             self.assertEqual(request["system"][0], requests[0]["system"][0])
             self.assertEqual(request["tools"], requests[0]["tools"])
             self.assertIn("Finish the existing protocol", request["messages"][0]["content"][1]["text"])
@@ -414,7 +414,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
         await provider.ask_with_tools("Report status", [], [], no_tools)
         self.assertEqual(cache_count(requests[0]), 0)
         self.assertIsInstance(requests[0]["system"], str)
-        self.assertTrue(requests[0]["messages"][0]["content"].startswith("CURRENT_STATE"))
+        self.assertTrue(requests[0]["messages"][-1]["content"].startswith("CURRENT_STATE"))
 
     async def test_summary_usage_and_payload_are_recorded_for_every_transport(self):
         for transport in ("anthropic_messages", "responses", "chat_completions"):

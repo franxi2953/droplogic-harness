@@ -11,6 +11,7 @@ from backend.context_builder import (
     compact_old_tool_event,
     latest_tool_results_by_tool,
     old_tool_event_indices,
+    project_current_state_section,
 )
 from backend.config import DROPLOGIC_ROOT
 from backend.pinned_context import (
@@ -22,6 +23,51 @@ from backend.pinned_context import (
 
 
 class ContextCompactionPolicyTests(unittest.TestCase):
+    def test_executor_projection_removes_duplicate_queue_trees_but_keeps_outcome(self) -> None:
+        duplicated_queues = {
+            "matrix": {"pending": [str(index) * 100 for index in range(100)]},
+            "stage": {"pending": [str(index) * 100 for index in range(100)]},
+        }
+        executor = {
+            "is_executing": False,
+            "current_frame": 42,
+            "last_frame": {
+                "index": 41,
+                "duration_seconds": 0.72,
+                "success": True,
+                "matrix_queue_wait": {
+                    "retry_count": 2,
+                    "successful_attempt": 3,
+                    "queue_wait": {"pending_count": 0, "queues": duplicated_queues},
+                    "attempts": [
+                        {"error": "queue busy", "queue_wait": {"queues": duplicated_queues}},
+                        {"error": "queue busy", "queue_wait": {"queues": duplicated_queues}},
+                        {"success": True, "queue_wait": {"queues": duplicated_queues}},
+                    ],
+                },
+            },
+            "last_applied_frame": {
+                "index": 41,
+                "applied_at": "2026-09-20T10:00:00Z",
+                "plan_id": "plan-7",
+                "plan_frame_count": 43,
+                "active_droplet_ids": [1, 2],
+                "matrix": [list(range(128)) for _index in range(128)],
+            },
+        }
+
+        projected = project_current_state_section("executor", executor)
+        encoded = json.dumps(projected)
+
+        self.assertLess(len(encoded), 1_000)
+        self.assertNotIn('"queues"', encoded)
+        self.assertNotIn('"attempts"', encoded)
+        self.assertEqual(projected["last_frame"]["index"], 41)
+        self.assertTrue(projected["last_frame"]["success"])
+        self.assertEqual(projected["last_frame"]["matrix_queue_wait"]["retry_count"], 2)
+        self.assertEqual(projected["last_frame"]["matrix_queue_wait"]["successful_attempt"], 3)
+        self.assertEqual(projected["last_applied_frame"]["active_droplet_ids"], [1, 2])
+
     def test_new_run_marks_existing_physical_plan_as_inherited_baseline(self) -> None:
         events = [
             {

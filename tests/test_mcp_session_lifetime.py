@@ -3,12 +3,18 @@ import sys
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from backend import mcp_client as mcp_client_module
 from backend.mcp_client import McpStdioClient
 
 
 class SessionLifetimeTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(
+        mcp_client_module.StdioServerParameters is object,
+        "The real MCP SDK is not installed in this test environment.",
+    )
     async def test_real_stdio_session_survives_agent_cancellation_and_restarts(self):
         fixture = Path(__file__).parent / "fixtures" / "mcp_lifecycle_server.py"
         client = McpStdioClient(sys.executable, [str(fixture)])
@@ -65,7 +71,14 @@ class SessionLifetimeTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True}
 
         client = McpStdioClient("unused", [])
-        with patch('backend.mcp_client.stdio_client', stdio), patch('backend.mcp_client.ClientSession', lambda *a, **k: Session()):
+        with (
+            patch('backend.mcp_client.stdio_client', stdio),
+            patch('backend.mcp_client.ClientSession', lambda *a, **k: Session()),
+            patch(
+                'backend.mcp_client.StdioServerParameters',
+                lambda **kwargs: SimpleNamespace(**kwargs),
+            ),
+        ):
             async def agent():
                 await client.start()
                 await asyncio.Event().wait()

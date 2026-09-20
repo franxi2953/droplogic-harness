@@ -8,7 +8,7 @@ import json
 import time
 from math import ceil
 from collections.abc import AsyncIterable, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +47,11 @@ MAX_CHAT_TRANSCRIPT_CHARS = 220_000
 CHAT_TRANSCRIPT_RECENT_MESSAGES = 10
 DEFAULT_CONTEXT_CHARS_PER_TOKEN = 2.0
 MIN_CONTEXT_CHARS_PER_TOKEN = 1.0
-MAX_CONTEXT_CHARS_PER_TOKEN = 4.0
+MAX_CONTEXT_CHARS_PER_TOKEN = 6.0
 CONTEXT_CALIBRATION_SAFETY_FACTOR = 0.95
+CONTEXT_CALIBRATION_WINDOW = 7
+CONTEXT_CALIBRATION_MIN_UPWARD_SAMPLES = 3
+CONTEXT_CALIBRATION_MAX_UPWARD_FACTOR = 1.20
 RESPONSE_CONTEXT_SCHEMA_VERSION = 1
 MAX_RESPONSE_CONTEXT_CHARS = 100_000
 MIN_RESPONSE_CONTEXT_CHARS = 20_000
@@ -121,6 +124,35 @@ class RetryableProviderStreamError(RuntimeError):
     """A transient failure reported inside an otherwise successful SSE response."""
 
 
+@dataclass
+class ContextEstimatorCalibration:
+    """Bounded observations used to tune one provider/profile estimator."""
+
+    ratio: float = DEFAULT_CONTEXT_CHARS_PER_TOKEN
+    observations: list[float] = field(default_factory=list)
+
+    def observe(self, observed: float) -> float:
+        bounded = normalized_context_chars_per_token(observed)
+        self.observations.append(bounded)
+        self.observations = self.observations[-CONTEXT_CALIBRATION_WINDOW:]
+        safe_observations = sorted(
+            value * CONTEXT_CALIBRATION_SAFETY_FACTOR
+            for value in self.observations
+        )
+        # One high provider-accounting anomaly cannot inflate the estimate.
+        # Moving downward is conservative; upward movement needs repeated
+        # evidence and remains rate limited.
+        safe_observed = bounded * CONTEXT_CALIBRATION_SAFETY_FACTOR
+        target = safe_observations[len(safe_observations) // 2]
+        if safe_observed < self.ratio:
+            self.ratio = normalized_context_chars_per_token(safe_observed)
+        elif len(self.observations) >= CONTEXT_CALIBRATION_MIN_UPWARD_SAMPLES:
+            self.ratio = normalized_context_chars_per_token(
+                min(target, self.ratio * CONTEXT_CALIBRATION_MAX_UPWARD_FACTOR)
+            )
+        return self.ratio
+
+
 async def capture_context_payload(
     callback: ContextCaptureCallback | None,
     payload: dict[str, Any],
@@ -156,20 +188,21 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
         None,
     )
     if tagged_current is not None:
-        # Preserve only instructions, the replaceable current state and the
-        # request.  The historical event-log message is intentionally allowed
-        # to disappear; it is evidence, not live state.
+        # Keep stable instructions/request at the front and the replaceable
+        # current state as the final authoritative suffix. Historical events
+        # are evidence and may disappear.
         prefix = [
             item
             for item in messages
             if item.get("role") == "system"
-            or is_dashboard_current_state_message(item)
             or is_dashboard_request_message(item)
         ]
         tail = [
             item
             for item in messages
-            if item not in prefix and not is_dashboard_historical_message(item)
+            if item not in prefix
+            and item is not tagged_current
+            and not is_dashboard_historical_message(item)
         ]
     else:
         prefix = messages[:2]
@@ -183,10 +216,11 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
             "Use the authoritative event log and recent tool result; do not repeat confirmed actions."
         ),
     }
-    compacted = [*prefix, marker, *(item for group in kept_groups for item in group)]
+    suffix = [tagged_current] if tagged_current is not None else []
+    compacted = [*prefix, marker, *(item for group in kept_groups for item in group), *suffix]
     while encoded_json_length(compacted) > max_chars and len(kept_groups) > 1:
         kept_groups.pop(0)
-        compacted = [*prefix, marker, *(item for group in kept_groups for item in group)]
+        compacted = [*prefix, marker, *(item for group in kept_groups for item in group), *suffix]
     # Leave an oversized protected tail intact. The authoritative budget gate
     # will reject it, rather than silently cutting a tool pair or current state.
     removed = sum(
@@ -433,7 +467,7 @@ class AiProvider:
         self.config = config
         self._response_context_sessions: dict[str, ResponseContextSession] = {}
         self._anthropic_transcripts: dict[str, AnthropicTranscript] = {}
-        self._context_chars_per_token: dict[str, float] = {}
+        self._context_calibrations: dict[str, ContextEstimatorCalibration] = {}
 
     def context_estimator_key(self) -> str:
         return "|".join(
@@ -447,10 +481,8 @@ class AiProvider:
         )
 
     def context_chars_per_token(self) -> float:
-        return self._context_chars_per_token.get(
-            self.context_estimator_key(),
-            DEFAULT_CONTEXT_CHARS_PER_TOKEN,
-        )
+        state = self._context_calibrations.get(self.context_estimator_key())
+        return state.ratio if state is not None else DEFAULT_CONTEXT_CHARS_PER_TOKEN
 
     def enforce_context_budget(
         self,
@@ -481,12 +513,19 @@ class AiProvider:
         metrics["measured_context_tokens"] = measured_tokens
         if measured_tokens is None or measured_tokens <= 0:
             return
+        if count_input_images(payload):
+            metrics["context_estimator_calibration_skipped"] = "image_input"
+            return
         observed = request_chars / measured_tokens
-        calibrated = normalized_context_chars_per_token(
-            min(chars_per_token, observed * CONTEXT_CALIBRATION_SAFETY_FACTOR)
+        key = self.context_estimator_key()
+        calibration = self._context_calibrations.setdefault(
+            key,
+            ContextEstimatorCalibration(ratio=chars_per_token),
         )
-        self._context_chars_per_token[self.context_estimator_key()] = calibrated
+        calibrated = calibration.observe(observed)
         metrics["observed_context_chars_per_token"] = round(observed, 4)
+        metrics["context_estimator_sample_count"] = len(calibration.observations)
+        metrics["previous_context_estimator_chars_per_token"] = round(chars_per_token, 4)
         metrics["next_context_estimator_chars_per_token"] = round(calibrated, 4)
         if estimated_tokens is not None:
             metrics["context_estimation_error_tokens"] = estimated_tokens - measured_tokens
@@ -970,10 +1009,11 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+            instructions, pinned_context, current
+        )
         response_tools = mcp_tools_to_response_tools(tools)
         context_input = [
-            current_state_message(current),
             historical_context_message(history),
             request_context_message(prompt),
         ]
@@ -1011,6 +1051,7 @@ class AiProvider:
             response_context_meta["reused"] = False
             response_context_meta["reset_reason"] = "response_context_budget_exceeded_before_request"
         input_list.extend(context_input)
+        input_list.append(volatile_message)
         payload = {
             "model": self.config.model,
             "instructions": effective_instructions,
@@ -1119,9 +1160,11 @@ class AiProvider:
             # Results are already compacted before their first submission.
             # Rewrite historical evidence only at the full-request budget gate.
             compacted_tool_history = compacted_tools = 0
-            effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+                instructions, pinned_context, current
+            )
             input_list = [item for item in input_list if not is_dashboard_current_state_message(item)]
-            input_list.insert(0, current_state_message(current))
+            input_list.append(volatile_message)
             followup = {
                 "model": self.config.model,
                 "instructions": effective_instructions,
@@ -1241,12 +1284,14 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+            instructions, pinned_context, current
+        )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": effective_instructions},
-            current_state_message(current),
             historical_context_message(history),
             request_context_message(prompt),
+            volatile_message,
         ]
         chat_tools = mcp_tools_to_chat_tools(tools)
         payload = {
@@ -1345,15 +1390,14 @@ class AiProvider:
                 # another turn after the dashboard has cleared the goal.
                 break
             compacted_tool_history = compacted_tools = 0
-            messages[0] = {
-                "role": "system",
-                "content": instructions_with_pinned_context(instructions, pinned_context),
-            }
-            # Replace the current-state message in place.  Historical context
-            # and old tool transcript may be compacted independently.
+            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+                instructions, pinned_context, current
+            )
+            messages[0] = {"role": "system", "content": effective_instructions}
+            # The mutable state and selected guides stay after the append-only
+            # tool transcript, leaving the reusable prefix byte-identical.
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
-            insert_at = 1 if messages and messages[0].get("role") == "system" else 0
-            messages.insert(insert_at, current_state_message(current))
+            messages.append(volatile_message)
             followup = {
                 "model": self.config.model,
                 "messages": messages,
@@ -1458,11 +1502,13 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+            instructions, pinned_context, current
+        )
         messages: list[dict[str, Any]] = [
-            current_state_message(current),
             historical_context_message(history),
             request_context_message(prompt),
+            volatile_message,
         ]
         anthropic_tools = mcp_tools_to_anthropic_tools(tools)
         payload = {
@@ -1550,9 +1596,11 @@ class AiProvider:
                 )
             messages.append({"role": "user", "content": tool_results})
             compacted_tool_history = compacted_tools = 0
-            effective_instructions = instructions_with_pinned_context(instructions, pinned_context)
+            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+                instructions, pinned_context, current
+            )
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
-            messages.insert(0, current_state_message(current))
+            messages.append(volatile_message)
             followup = {
                 "model": self.config.model,
                 "system": effective_instructions,
@@ -2842,6 +2890,25 @@ def instructions_with_pinned_context(
     return f"{instructions}\n\n{pinned}"
 
 
+def stable_instructions_and_volatile_message(
+    instructions: str,
+    pinned_context: str | Callable[[], str] | None,
+    current: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Separate reusable rules from state and turn-scoped guide material."""
+
+    pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
+    stable_pinned, turn_guides = split_pinned_context(pinned.strip())
+    selected_guides, guide_feedback = split_turn_guides(turn_guides)
+    stable_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+    volatile = current_state_message(current)["content"]
+    if selected_guides:
+        volatile += "\n\nCURRENT_OPERATING_GUIDES (turn-scoped, replaceable):\n" + selected_guides
+    if guide_feedback:
+        volatile += "\n\n" + guide_feedback
+    return stable_instructions, {"role": "user", "content": volatile}
+
+
 def dashboard_context_sections(
     events: list[dict[str, Any]],
     prompt: str,
@@ -3127,6 +3194,7 @@ def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
         },
         "tools_schema": {"label": "Tool Schema", "chars": encoded_json_length(payload.get("tools") or [])},
         "user_context": {"label": "Guide/Event Log", "chars": 0},
+        "volatile_state": {"label": "Current State / Turn Guides", "chars": 0},
         "model_history": {"label": "Model History", "chars": 0},
         "tool_outputs": {"label": "Tool Outputs", "chars": 0},
         "images": {"label": "Images", "chars": 0, "count": 0},
@@ -3155,8 +3223,15 @@ def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 if is_anthropic_tool_result_message(item):
                     buckets["tool_outputs"]["chars"] += encoded_json_length(item)
                     continue
-                text_chars, image_chars, image_count = input_content_breakdown(item.get("content"))
-                buckets["user_context"]["chars"] += text_chars
+                content = item.get("content")
+                text_chars, image_chars, image_count = input_content_breakdown(content)
+                volatile_chars = volatile_context_chars(content)
+                tool_result_chars = mixed_tool_result_chars(content)
+                buckets["volatile_state"]["chars"] += volatile_chars
+                buckets["tool_outputs"]["chars"] += tool_result_chars
+                buckets["user_context"]["chars"] += max(
+                    0, text_chars - volatile_chars - tool_result_chars
+                )
                 buckets["images"]["chars"] += image_chars
                 buckets["images"]["count"] += image_count
                 buckets["overhead"]["chars"] += max(0, encoded_json_length(item) - text_chars - image_chars)
@@ -3193,6 +3268,30 @@ def input_content_breakdown(content: Any) -> tuple[int, int, int]:
         else:
             text_chars += encoded_json_length(part)
     return text_chars, image_chars, image_count
+
+
+def volatile_context_chars(content: Any) -> int:
+    if isinstance(content, str):
+        return len(content) if content.startswith(DASHBOARD_CURRENT_STATE_PREFIX) else 0
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        encoded_json_length(part)
+        for part in content
+        if isinstance(part, dict)
+        and part.get("type") == "text"
+        and str(part.get("text") or "").startswith(DASHBOARD_CURRENT_STATE_PREFIX)
+    )
+
+
+def mixed_tool_result_chars(content: Any) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        encoded_json_length(part)
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "tool_result"
+    )
 
 
 def pop_model_attachments(result: Any) -> tuple[Any, list[dict[str, Any]]]:
