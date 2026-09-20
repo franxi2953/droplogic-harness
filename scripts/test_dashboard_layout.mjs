@@ -64,6 +64,25 @@ try {
   assert.equal(layout.menus.length, 2, JSON.stringify(layout));
   assert.ok(layout.menus.every((menu) => menu.background !== "rgba(0, 0, 0, 0)" && menu.border !== "0px"), JSON.stringify(layout));
   assert.equal(await page.locator("#matrixEmpty").evaluate((node) => getComputedStyle(node).visibility), "hidden");
+  const frameCoordinates = await page.evaluate(() => {
+    const original = timelineExecutorBelongsToRun;
+    timelineExecutorBelongsToRun = () => true;
+    const scene = (executor) => ({
+      available: true,
+      timeline: {available: true, frame_count: 10},
+      plan: {frame_count: 10},
+      executor,
+    });
+    const values = {
+      running: liveFrameCoordinate(scene({current_frame: 5, last_frame: {index: 4}})),
+      complete: liveFrameCoordinate(scene({current_frame: 10, last_frame: {index: 9}})),
+      lastFrameFallback: liveFrameCoordinate(scene({last_frame: {index: 4}})),
+      initial: liveFrameCoordinate(scene({current_frame: 0})),
+    };
+    timelineExecutorBelongsToRun = original;
+    return values;
+  });
+  assert.deepEqual(frameCoordinates, {running: 5, complete: 10, lastFrameFallback: 5, initial: 0});
   for (const viewport of [{width: 1500, height: 940}, {width: 390, height: 844}]) {
     await page.setViewportSize(viewport);
     await page.locator("#filtersToggle").click();

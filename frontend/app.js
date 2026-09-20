@@ -1263,7 +1263,9 @@ function timelineCanvasBaseKey(scene, count, width, height) {
     timelineLayoutCacheKey(scene, count, width, height),
     timelineHasFiniteNumber(scene?.frame?.index) ? Math.trunc(Number(scene.frame.index)) : "",
     timelineHasFiniteNumber(executor?.current_frame) ? Math.trunc(Number(executor.current_frame)) : "",
+    timelineHasFiniteNumber(executor?.frames_executed) ? Math.trunc(Number(executor.frames_executed)) : "",
     timelineHasFiniteNumber(executor?.last_applied_frame?.index) ? Math.trunc(Number(executor.last_applied_frame.index)) : "",
+    timelineHasFiniteNumber(executor?.last_frame?.index) ? Math.trunc(Number(executor.last_frame.index)) : "",
     Boolean(executor?.is_executing || executor?.running),
     Boolean(state.matrixCommands.planning),
     Object.keys(overlays).sort().map((key) => `${key}:${overlays[key] !== false ? 1 : 0}`).join(","),
@@ -6818,10 +6820,11 @@ function compactPath(path) {
 function syncTimelineSelection(scene) {
   if (!state.timeline.followLive) return;
   const liveFrame = liveFrameIndex(scene);
+  const liveCoordinate = liveFrameCoordinate(scene);
   state.timeline.selectedFrame = liveFrame;
-  state.timeline.selectedFrameCoordinate = liveFrame;
-  state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, liveFrame);
-  ensureTimelineFrameVisible(liveFrame, timelineFrameCount(scene));
+  state.timeline.selectedFrameCoordinate = liveCoordinate;
+  state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, liveCoordinate);
+  ensureTimelineFrameVisible(liveCoordinate, timelineFrameCount(scene));
 }
 
 function liveFrameIndex(scene) {
@@ -6834,6 +6837,30 @@ function liveFrameIndex(scene) {
   const count = timelineFrameCount(scene);
   if (Number.isFinite(Number(executorFrame)) && count > 0) {
     return clamp(Number(executorFrame) - 1, 0, count - 1);
+  }
+  return null;
+}
+
+function liveFrameCoordinate(scene) {
+  if (!timelineExecutorBelongsToRun(scene) && !timelineHasExecutionEventsThisRun()) return null;
+  const count = timelineFrameCount(scene);
+  if (!count) return null;
+  const executor = scene?.executor || scene?.executor_status || {};
+  const candidates = [
+    executor?.current_frame,
+    executor?.frames_executed,
+    timelineHasFiniteNumber(executor?.last_applied_frame?.index)
+      ? Number(executor.last_applied_frame.index) + 1
+      : null,
+    timelineHasFiniteNumber(executor?.last_frame?.index)
+      ? Number(executor.last_frame.index) + 1
+      : null,
+    timelineHasFiniteNumber(scene?.frame?.index)
+      ? Number(scene.frame.index) + 1
+      : null,
+  ];
+  for (const value of candidates) {
+    if (timelineHasFiniteNumber(value)) return clamp(Number(value), 0, count);
   }
   return null;
 }
@@ -7444,8 +7471,8 @@ function renderPlanTimeline() {
   else state.timelineHitboxes = [];
   if (timelineOverlayEnabled("plan")) drawSelectedDropletTimeline(ctx, layout, scene);
   drawTimelineOverlays(ctx, layout, scene, timeline, count);
-  drawTimelineCursor(ctx, layout, count - 1, "rgba(191, 90, 242, 0.96)", true, "planned");
-  const executed = liveFrameIndex(scene);
+  drawTimelineCursor(ctx, layout, count, "rgba(191, 90, 242, 0.96)", true, "planned");
+  const executed = liveFrameCoordinate(scene);
   if (Number.isFinite(Number(executed))) {
     drawTimelineCursor(ctx, layout, Number(executed), "rgba(48, 209, 88, 0.98)", true, "executed");
   }
@@ -8623,11 +8650,11 @@ function timelineHasFiniteNumber(value) {
 }
 
 function drawTimelineExecutedRegion(ctx, layout, scene) {
-  const liveFrame = liveFrameIndex(scene);
+  const liveFrame = liveFrameCoordinate(scene);
   if (!Number.isFinite(Number(liveFrame))) return;
-  const visibleLiveFrame = clamp(Number(liveFrame), layout.startFrame, layout.endFrame);
+  const visibleLiveFrame = clamp(Number(liveFrame), layout.frameStart, layout.frameEndExclusive);
   const x = timelineXForFrame(layout, visibleLiveFrame);
-  if (Number(liveFrame) < layout.startFrame) return;
+  if (Number(liveFrame) < layout.frameStart) return;
   ctx.save();
   ctx.fillStyle = "rgba(48, 209, 88, 0.08)";
   ctx.fillRect(layout.left, layout.top - 5, Math.max(0, x - layout.left), Math.max(1, layout.axisY - layout.top + 9));
@@ -11692,12 +11719,13 @@ function resetTimelineLiveState(scene = null) {
   state.timeline.moved = false;
   state.timeline.dragMode = "";
   const frame = liveFrameIndex(resolvedScene);
+  const frameCoordinate = liveFrameCoordinate(resolvedScene);
   if (timelineHasFiniteNumber(frame)) {
     state.timeline.selectedFrame = Math.trunc(Number(frame));
-    state.timeline.selectedFrameCoordinate = Number(frame);
+    state.timeline.selectedFrameCoordinate = frameCoordinate;
     state.timeline.selectedTime = timelineTimeForFrameFromScene(
       resolvedScene,
-      state.timeline.selectedFrame,
+      frameCoordinate,
     );
   } else {
     state.timeline.selectedFrame = null;

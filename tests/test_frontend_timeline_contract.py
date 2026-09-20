@@ -117,4 +117,24 @@ def test_frame_scale_cursor_uses_exact_click_coordinate() -> None:
     assert "state.timeline.selectedFrameCoordinate = frameCoordinate" in selection
     assert 'if (layout.scaleMode === "frames")' in dynamic
     assert "state.timeline.selectedFrameCoordinate" in dynamic
-    assert 'layout.scaleMode === "frames" ? layout.frameEndExclusive' in cursor_source
+    assert "const visibleEnd = layout.frameEndExclusive" in cursor_source
+
+
+def test_live_and_planned_cursors_mark_boundaries_after_frames() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    live_coordinate = source[source.index("function liveFrameCoordinate"):source.index("function timelineFrameCount")]
+    render = source[source.index("function renderPlanTimeline"):source.index("function renderTimelineOverlayMenu")]
+    selection = source[source.index("function syncTimelineSelection"):source.index("function liveFrameIndex")]
+    executed_region = source[source.index("function drawTimelineExecutedRegion"):source.index("function drawTimelineEvents")]
+
+    assert "executor?.current_frame" in live_coordinate
+    assert "executor?.frames_executed" in live_coordinate
+    assert "Number(executor.last_applied_frame.index) + 1" in live_coordinate
+    assert "Number(executor.last_frame.index) + 1" in live_coordinate
+    assert "return clamp(Number(value), 0, count)" in live_coordinate
+    assert 'drawTimelineCursor(ctx, layout, count, "rgba(191, 90, 242, 0.96)", true, "planned")' in render
+    assert "const executed = liveFrameCoordinate(scene)" in render
+    assert "state.timeline.selectedFrame = liveFrame" in selection
+    assert "state.timeline.selectedFrameCoordinate = liveCoordinate" in selection
+    assert "const liveFrame = liveFrameCoordinate(scene)" in executed_region
