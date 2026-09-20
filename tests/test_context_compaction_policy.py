@@ -721,28 +721,29 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertIn("agent-guide/07-droplets-reservoirs-injection.md", paths)
         self.assertIn("agent-guide/08-reservoir-extraction.md", paths)
         self.assertIn("agent-guide/09-execution-view-modes-diagnostics.md", paths)
+        self.assertIn("agent-guide/13-split-mix-merge-geometry.md", paths)
+        self.assertIn("agent-guide/14-routing-collisions-recovery.md", paths)
 
         expanded, metadata = build_guide_expansion_context(
             guide_root,
             [
-                "agent-guide/05-visualizers-cockpit-stage.md",
                 "agent-guide/06-planning-execution-rhythm.md",
                 "agent-guide/07-droplets-reservoirs-injection.md",
-                "agent-guide/08-reservoir-extraction.md",
-                "agent-guide/09-execution-view-modes-diagnostics.md",
+                "agent-guide/13-split-mix-merge-geometry.md",
+                "agent-guide/14-routing-collisions-recovery.md",
             ],
             max_chars=40_000,
         )
 
         self.assertGreater(len(metadata), 0)
         self.assertIn("## Planning And Execution Rhythm", expanded)
-        self.assertIn("target_validation.suggested_targets", expanded)
         self.assertIn("## Droplets, Reservoirs, And Injection", expanded)
         self.assertIn("intermediate parking position", expanded)
-        self.assertIn("## Reservoir Extraction", expanded)
-        self.assertIn("## Visualizers, Cockpit, And Stage", expanded)
-        self.assertIn("## Execution View Modes And Diagnostics", expanded)
-        self.assertIn("whole_chip_camera", expanded)
+        self.assertIn("## Split, Mix, And Merge Geometry", expanded)
+        self.assertIn("force_isometric=true", expanded)
+        self.assertIn("## Routing, Collisions, And Recovery", expanded)
+        self.assertIn("target_validation.ok=false", expanded)
+        self.assertIn("targets_reached", expanded)
 
     def test_guide_shard_selection_parser_filters_unknown_paths(self) -> None:
         selection = parse_guide_shard_selection(
