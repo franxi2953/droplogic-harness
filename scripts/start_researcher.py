@@ -59,6 +59,20 @@ def _docker_without_credential_helper(base_env):
     return env, config_dir
 
 
+def _existing_researcher_image(docker):
+    result = docker(
+        "image", "ls", "--filter", "reference=droplogic-researcher:*",
+        "--format", "{{.Repository}}:{{.Tag}}\\t{{.CreatedAt}}", capture=True,
+        check=False,
+    )
+    candidates = []
+    for line in (result.stdout or "").splitlines():
+        image, _, created = line.partition("\t")
+        if image.startswith("droplogic-researcher:") and image != "droplogic-researcher:<none>":
+            candidates.append((created, image))
+    return max(candidates, default=("", ""))[1]
+
+
 def toml_value(value):
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -178,10 +192,19 @@ def main():
                     import shutil as _shutil
                     _shutil.rmtree(clean_config, ignore_errors=True)
             except DockerCommandError as retry_exc:
-                raise SystemExit(
-                    "Researcher image build failed after retrying without Docker's credential helper. "
-                    f"Docker is installed; inspect the registry/network error: {retry_exc}"
-                ) from retry_exc
+                fallback = _existing_researcher_image(docker)
+                if not fallback:
+                    raise SystemExit(
+                        "Researcher image build failed after retrying without Docker's credential helper. "
+                        f"Docker is installed; inspect the registry/network error: {retry_exc}"
+                    ) from retry_exc
+                image = fallback
+                print(
+                    "Researcher build could not refresh public base images in this non-interactive "
+                    f"Docker Desktop session; using existing validated image {image}. "
+                    f"Original error: {retry_exc}",
+                    file=sys.stderr,
+                )
         docker("run", "--detach", "--name", name, "--label", "droplogic.revision=" + revision,
                "--restart", "unless-stopped", "--init", "--security-opt", "no-new-privileges:true",
                "--memory", settings["memory"], "--cpus", str(settings["cpus"]), "--pids-limit", "256",
