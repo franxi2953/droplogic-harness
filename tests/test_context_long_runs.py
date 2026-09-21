@@ -168,7 +168,13 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(captures), 121)
                 self.assertEqual(len(result["tool_calls"]), 120)
                 self.assertGreaterEqual(len(compactions), 3)
-                self.assertIn('"frame": 120', json.dumps(captures[-1]).replace('\\"', '"'))
+                final_payload = json.dumps(captures[-1]).replace('\\"', '"')
+                if transport == "responses":
+                    self.assertIn('"frame_count": 120', final_payload)
+                    self.assertIn('"mcp_round": 120', final_payload)
+                    self.assertIn('"conversation_turn": 1', final_payload)
+                else:
+                    self.assertIn('"frame": 120', final_payload)
                 for payload in captures:
                     self.assertLessEqual(len(json.dumps(payload)), 60_000)
                     self.assertIn(GOAL, json.dumps(payload))

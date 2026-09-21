@@ -210,6 +210,7 @@ class AnthropicTranscript:
         self.identity = identity
         self.path = path
         self.messages: list[dict[str, Any]] = []
+        self.turn_index = 0
         self.loaded_from_disk = False
         self.reset_reason: str | None = None
         self.persistence_error: str | None = None
@@ -217,6 +218,8 @@ class AnthropicTranscript:
             return
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                self.turn_index = max(0, int(record.get("turn_index") or 0))
             if not isinstance(record, dict) or record.get("version") != 1 or record.get("identity") != identity:
                 self.reset_reason = "session_identity_changed"
             elif not record.get("complete") or not complete_transcript(record.get("messages")):
@@ -242,7 +245,8 @@ class AnthropicTranscript:
                                              prefix=self.path.name + ".", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 json.dump({"version": 1, "identity": self.identity, "complete": valid,
-                           "messages": self.messages}, handle, ensure_ascii=True, separators=(",", ":"))
+                           "turn_index": self.turn_index, "messages": self.messages},
+                          handle, ensure_ascii=True, separators=(",", ":"))
             temporary.replace(self.path)
             self.persistence_error = None
         except OSError as exc:

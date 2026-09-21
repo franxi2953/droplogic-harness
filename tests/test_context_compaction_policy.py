@@ -740,7 +740,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertIn("## Droplets, Reservoirs, And Injection", expanded)
         self.assertIn("intermediate parking position", expanded)
         self.assertIn("## Split, Mix, And Merge Geometry", expanded)
-        self.assertIn("force_isometric=true", expanded)
+        self.assertIn("force_isometric_shape=true", expanded)
         self.assertIn("## Routing, Collisions, And Recovery", expanded)
         self.assertIn("target_validation.ok=false", expanded)
         self.assertIn("targets_reached", expanded)

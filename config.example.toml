@@ -29,6 +29,7 @@ external_files_enabled = false  # Do not load legacy separate API/key files.
 max_context_tokens = 122000     # Common input budget for ALL profiles.
 anthropic_cache_ttl = "1h"
 anthropic_cache_mode = "static_prefix"
+responses_prompt_cache_key_enabled = true  # Stable per-run routing identity for Responses caches.
 # max_tool_rounds is unlimited by default; omit it to keep that behavior.
 
 # Profiles share credentials through api_key_id. Alternatively, put

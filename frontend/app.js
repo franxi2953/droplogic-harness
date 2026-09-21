@@ -9519,6 +9519,7 @@ function timelineTargetTemperatureMarkers(scene = null) {
   const stopMarkers = timelineStopMarkers(scene);
   const markers = [];
   for (const event of state.events || []) {
+    if (temperatureRoutineEvent(event)) continue;
     const target = targetTemperatureFromEvent(event);
     const time = eventTimeSeconds(event);
     if (isValidTemperatureTarget(target) && Number.isFinite(time) && !timelineTimeIsStoppedWithMarkers(time, stopMarkers)) {
@@ -9532,9 +9533,10 @@ function timelineTargetTemperatureMarkers(scene = null) {
         lines: [`Set to ${target.toFixed(1)} C`, eventToolLine(event), eventTimeLabel(event)].filter(Boolean),
       });
     }
-    markers.push(...timelineRoutineTargetMarkersFromEvent(event, scene, stopMarkers));
   }
+  markers.push(...canonicalRoutineTargetMarkers(state.events || [], scene, stopMarkers));
   for (const sample of state.temperatureTargetSamples || []) {
+    if (sample?.source === "routine_plan") continue;
     const sampleTime = Number(sample?.t);
     const value = Number(sample?.value);
     if (!Number.isFinite(sampleTime) || !isValidTemperatureTarget(value)) continue;
@@ -9562,54 +9564,76 @@ function timelineTargetTemperatureMarkers(scene = null) {
   return changes;
 }
 
-function timelineRoutineTargetMarkersFromEvent(event, scene = null, stopMarkersArg = null) {
-  const eventTime = eventTimeSeconds(event);
-  if (!Number.isFinite(eventTime)) return [];
+function temperatureRoutineEvent(event) {
+  const tool = String(event?.tool || "");
+  const source = String(event?.source || "");
+  return source === "melting_curve"
+    || source === "temperature_routine"
+    || tool === "start_melting_curve_capture"
+    || tool === "melting_curve_capture_status"
+    || tool === "start_temperature_routine"
+    || tool === "temperature_routine_status";
+}
+
+function canonicalRoutineTargetMarkers(events, scene = null, stopMarkersArg = null) {
   const stopMarkers = stopMarkersArg || timelineStopMarkers(scene);
-  const markers = [];
-  for (const root of eventPayloadRoots(event)) {
+  const selected = new Map();
+  const consider = (event, root, step, fallbackIndex, time, priority) => {
+    const value = firstFiniteNumber(step?.target_c, step?.target_temperature, step?.target, step?.set_result?.actual_value);
+    const rawIndex = firstFiniteNumber(step?.index, fallbackIndex);
+    if (!isValidTemperatureTarget(value) || !Number.isFinite(rawIndex) || !Number.isFinite(time)) return;
+    if (timelineTimeIsStoppedWithMarkers(time, stopMarkers)) return;
+    const stepIndex = Math.trunc(rawIndex);
+    const routineId = String(
+      root?.routine_id
+      || event?.routine_id
+      || event?.operation_id
+      || `${event?.tool || event?.source || "temperature_routine"}:${event?.run_id || ""}`
+    );
+    const key = `${routineId}:${stepIndex}`;
+    const marker = {
+      kind: "target-temperature",
+      time,
+      value,
+      event,
+      source: "temperature_routine",
+      routineId,
+      stepIndex,
+      label: "Target temperature",
+      lines: [`Set to ${value.toFixed(1)} C`, `Routine step ${stepIndex + 1}`, eventTimeLabel({ t: time })],
+    };
+    const previous = selected.get(key);
+    if (!previous || priority > previous.priority || (priority === previous.priority && time < previous.marker.time)) {
+      selected.set(key, { priority, marker });
+    }
+  };
+
+  for (const event of events || []) {
+    if (!temperatureRoutineEvent(event)) continue;
+    const eventTime = eventTimeSeconds(event);
+    if (!Number.isFinite(eventTime)) continue;
+    for (const root of eventPayloadRoots(event)) {
     const startedAt = firstFiniteNumber(getPath(root, "started_at"), getPath(root, "routine.started_at"));
     const results = getPath(root, "results");
     let cursor = Number.isFinite(startedAt) ? startedAt : null;
     if (Array.isArray(results)) {
-      for (const result of results) {
-        const value = firstFiniteNumber(result?.target_c, result?.target_temperature, result?.target, result?.set_result?.actual_value);
+      results.forEach((result, index) => {
         const stepSamples = Array.isArray(result?.samples) ? result.samples : [];
         const maxElapsed = maxTemperatureSampleElapsed(stepSamples);
         const time = Number.isFinite(cursor) ? cursor : eventTime - maxElapsed;
-        if (isValidTemperatureTarget(value) && Number.isFinite(time) && !timelineTimeIsStoppedWithMarkers(time, stopMarkers)) {
-          markers.push({
-            kind: "target-temperature",
-            time,
-            value,
-            event,
-            source: "temperature_routine",
-            label: "Target temperature",
-            lines: [`Set to ${value.toFixed(1)} C`, `Routine step ${Number(result?.index ?? markers.length) + 1}`, eventTimeLabel({ t: time })],
-          });
-        }
+        consider(event, root, result, index, time, Number.isFinite(cursor) ? 2 : 1);
         if (Number.isFinite(cursor)) cursor += Math.max(maxElapsed, firstFiniteNumber(result?.hold_seconds, result?.duration_seconds, 0) || 0);
-      }
+      });
     }
     const activeStep = getPath(root, "active_step");
     if (activeStep && typeof activeStep === "object") {
-      const value = firstFiniteNumber(activeStep.target_c, activeStep.target_temperature, activeStep.target);
       const elapsed = firstFiniteNumber(getPath(root, "last_sample.elapsed_seconds"), getPath(root, "last_sample.elapsed"), 0);
-      const time = Number.isFinite(elapsed) ? eventTime - elapsed : eventTime;
-      if (isValidTemperatureTarget(value) && Number.isFinite(time) && !timelineTimeIsStoppedWithMarkers(time, stopMarkers)) {
-        markers.push({
-          kind: "target-temperature",
-          time,
-          value,
-          event,
-          source: "temperature_routine",
-          label: "Target temperature",
-          lines: [`Set to ${value.toFixed(1)} C`, `Routine step ${Number(activeStep.index ?? 0) + 1}`, eventTimeLabel({ t: time })],
-        });
-      }
+      const time = Number.isFinite(elapsed) ? eventTime - Math.max(0, elapsed) : eventTime;
+      consider(event, root, activeStep, firstFiniteNumber(root?.current_step_index, 0), time, 3);
+    }
     }
   }
-  return markers;
+  return Array.from(selected.values(), (item) => item.marker).sort((a, b) => a.time - b.time);
 }
 
 function timelineStageMarkers(scene = null) {
@@ -10764,6 +10788,7 @@ function eventPayloadRoots(event) {
   };
   push(event);
   push(event?.arguments);
+  push(event?.state);
   push(event?.result);
   push(event?.result?.structuredContent);
   push(event?.result?.structuredContent?.result);
@@ -16252,6 +16277,7 @@ function applyTemperatureHistory(history) {
   for (const sample of samples) {
     const seconds = Number(sample?.t);
     if (!Number.isFinite(seconds)) continue;
+    const projectedTarget = sample?.source === "routine_plan";
     const timeMs = seconds * 1000;
     const measuredValue = firstFiniteNumber(
       sample?.measured_c,
@@ -16272,7 +16298,7 @@ function applyTemperatureHistory(history) {
       sample?.target_temperature,
       sample?.tarjet_temperature,
     );
-    if (isValidTemperatureTarget(targetValue) && (lastTarget === null || Math.abs(targetValue - lastTarget) > 0.02)) {
+    if (!projectedTarget && isValidTemperatureTarget(targetValue) && (lastTarget === null || Math.abs(targetValue - lastTarget) > 0.02)) {
       targets.push({
         t: timeMs,
         value: targetValue,
@@ -16337,48 +16363,18 @@ function temperatureStorageSamplesFromEvents(events) {
         source: "event_samples",
       });
     }
-    for (const marker of timelineRoutineTargetMarkersFromEvent(event, null)) {
-      if (!Number.isFinite(Number(marker.time)) || !isValidTemperatureTarget(marker.value)) continue;
-      samples.push({
-        t: Number(marker.time),
-        target_c: Number(marker.value),
-        source: marker.source || "temperature_routine",
-      });
-    }
-    samples.push(...plannedTemperatureRoutineStorageSamples(event));
+  }
+  for (const marker of canonicalRoutineTargetMarkers(events || [], null)) {
+    if (!Number.isFinite(Number(marker.time)) || !isValidTemperatureTarget(marker.value)) continue;
+    samples.push({
+      t: Number(marker.time),
+      target_c: Number(marker.value),
+      source: marker.source || "temperature_routine",
+      routine_id: marker.routineId,
+      step_index: marker.stepIndex,
+    });
   }
   return compactTemperatureHistorySamplesForStorage(samples);
-}
-
-function plannedTemperatureRoutineStorageSamples(event) {
-  if (event?.type !== "mcp_tool_call" || event?.tool !== "start_temperature_routine") return [];
-  const eventTime = eventTimeSeconds(event);
-  const steps = getPath(event, "arguments.steps");
-  if (!Number.isFinite(eventTime) || !Array.isArray(steps)) return [];
-  let cursor = eventTime;
-  const samples = [];
-  steps.forEach((step, index) => {
-    if (!step || typeof step !== "object") return;
-    const target = firstFiniteNumber(
-      step.target_c,
-      step.target_temperature,
-      step.target,
-      step.tarjet_c,
-      step.tarjet_temperature,
-      step.tarjet,
-    );
-    if (isValidTemperatureTarget(target)) {
-      samples.push({
-        t: cursor,
-        target_c: target,
-        source: "routine_plan",
-        step_index: index,
-      });
-    }
-    const hold = firstFiniteNumber(step.hold_seconds, step.duration_seconds, step.seconds);
-    if (Number.isFinite(hold) && hold > 0) cursor += hold;
-  });
-  return samples;
 }
 
 function ingestTemperatureHistoryEvent(event) {
@@ -16525,6 +16521,9 @@ function normalizeTemperatureHistoryStorageSample(sample) {
   if (sample.ts) normalized.ts = String(sample.ts);
   if (isValidMeasuredTemperature(measured)) normalized.measured_c = Number(measured);
   if (isValidTemperatureTarget(target)) normalized.target_c = Number(target);
+  if (sample.routine_id) normalized.routine_id = String(sample.routine_id).slice(0, 160);
+  const stepIndex = firstFiniteNumber(sample.step_index);
+  if (Number.isFinite(stepIndex)) normalized.step_index = Math.trunc(stepIndex);
   return normalized;
 }
 
@@ -16851,7 +16850,18 @@ function formatVisualizerSummary(visualizers) {
       if (!item || typeof item !== "object") return `${name}: ${shortJson(item)}`;
       const mode = item.window_mode || (item.available === false ? "unavailable" : "ready");
       const source = item.source ? ` ${item.source}` : "";
-      return `${name}: ${mode}${source}`;
+      const metrics = item.frame_metrics;
+      const health = [];
+      const captureFps = Number(metrics?.capture_fps);
+      const processedFps = Number(metrics?.processed_fps);
+      const age = Number(metrics?.raw_frame_age_seconds);
+      const backlog = Number(metrics?.processing_backlog_frames);
+      if (Number.isFinite(captureFps) && Number.isFinite(processedFps)) {
+        health.push(`${captureFps.toFixed(1)}/${processedFps.toFixed(1)} fps`);
+      }
+      if (Number.isFinite(age)) health.push(`age ${age.toFixed(2)} s`);
+      if (Number.isFinite(backlog) && backlog > 0) health.push(`backlog ${Math.trunc(backlog)}`);
+      return `${name}: ${mode}${source}${health.length ? ` · ${health.join(" · ")}` : ""}`;
     })
     .join("\n");
 }

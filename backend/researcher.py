@@ -69,7 +69,7 @@ def resolve_settings(raw, base, config):
 
 
 def tools():
-    return [{"name": "researcher_submit", "description": "Delegate scientific results analysis to the Docker agent. Returns immediately with a task ID. Arm dashboard_wait_for_event using dashboard_operation, then end your turn. Original measurements are read-only. Permissions/model come from operator configuration.",
+    return [{"name": "researcher_submit", "description": "Delegate scientific results analysis, plots, QC calculations, and requested PDF/report artifacts to the Docker agent after acquisition is complete. Returns immediately with a task ID. Arm dashboard_wait_for_event using dashboard_operation, then end your turn; on wakeup verify terminal status and artifacts before completing the goal. Original measurements are read-only. Permissions/model come from operator configuration.",
              "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "session_id": {"type": "string"}}, "required": ["prompt"]}}]
 
 

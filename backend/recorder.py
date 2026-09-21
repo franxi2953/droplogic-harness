@@ -501,12 +501,11 @@ def read_one_byte(path: Path, index: int) -> bytes:
 
 
 def temperature_samples_from_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    samples: list[dict[str, Any]] = []
+    samples: list[dict[str, Any]] = canonical_routine_target_samples(events)
     for event in events or []:
         event_time = event_time_seconds(event)
         if event_time is None:
             continue
-        samples.extend(planned_temperature_routine_samples(event, event_time))
         for root in event_payload_roots(event):
             direct = direct_temperature_sample(root, event, event_time)
             if direct:
@@ -516,73 +515,96 @@ def temperature_samples_from_events(events: list[dict[str, Any]]) -> list[dict[s
     return compact_temperature_history_samples(samples)
 
 
-def planned_temperature_routine_samples(event: dict[str, Any], event_time: float) -> list[dict[str, Any]]:
-    if str(event.get("type") or "") != "mcp_tool_call":
-        return []
-    tool = str(event.get("tool") or "")
-    if tool not in {"start_temperature_routine", "start_melting_curve_capture"}:
-        return []
-    steps = get_path(event, "arguments.steps")
-    if not isinstance(steps, list) and tool == "start_melting_curve_capture":
-        steps = get_path(event, "arguments.temperature_steps")
-    if not isinstance(steps, list) and tool == "start_melting_curve_capture":
-        steps = melting_curve_steps_from_arguments(event.get("arguments") or {})
-    if not isinstance(steps, list):
-        return []
-    cursor = event_time
-    samples = []
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict):
-            continue
+def canonical_routine_target_samples(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one observed setpoint transition for each routine step.
+
+    Background observers emit many snapshots for the same active step and a
+    terminal status can repeat every completed result. Treating each copy as a
+    new setpoint makes a monotonic melting curve appear to move backwards.
+    """
+    selected: dict[tuple[str, int], tuple[int, dict[str, Any]]] = {}
+
+    def consider(
+        event: dict[str, Any],
+        root: dict[str, Any],
+        step: dict[str, Any],
+        fallback_index: int,
+        observed_at: float,
+        priority: int,
+    ) -> None:
         target = first_number(
             step.get("target_c"),
             step.get("target_temperature"),
             step.get("target"),
-            step.get("tarjet_c"),
-            step.get("tarjet_temperature"),
-            step.get("tarjet"),
+            get_path(step, "set_result.actual_value"),
         )
-        if target is not None:
-            samples.append({
-                "t": cursor,
-                "target_c": target,
-                "source": "routine_plan",
-                "ts": event.get("ts"),
-                "step_index": index,
-            })
-        hold = first_number(step.get("hold_seconds"), step.get("duration_seconds"), step.get("seconds"))
-        if hold is not None and hold > 0:
-            cursor += hold
-    return samples
+        if not is_valid_temperature_target(target):
+            return
+        index_value = first_number(step.get("index"), fallback_index)
+        if index_value is None:
+            return
+        step_index = int(index_value)
+        routine_id = str(
+            root.get("routine_id")
+            or event.get("routine_id")
+            or event.get("operation_id")
+            or f"{event.get('tool') or event.get('source') or 'temperature_routine'}:{event.get('run_id') or ''}"
+        )
+        sample = {
+            "t": observed_at,
+            "target_c": target,
+            "source": "temperature_routine",
+            "ts": event.get("ts"),
+            "routine_id": routine_id,
+            "step_index": step_index,
+        }
+        key = (routine_id, step_index)
+        previous = selected.get(key)
+        if previous is None or priority > previous[0] or (
+            priority == previous[0] and observed_at < float(previous[1]["t"])
+        ):
+            selected[key] = (priority, sample)
 
+    for event in events or []:
+        event_time = event_time_seconds(event)
+        if event_time is None:
+            continue
+        for root in event_payload_roots(event):
+            if not isinstance(root, dict):
+                continue
+            active_step = root.get("active_step")
+            if isinstance(active_step, dict):
+                elapsed = first_number(
+                    get_path(root, "last_sample.elapsed_seconds"),
+                    get_path(root, "last_sample.elapsed"),
+                    0,
+                ) or 0
+                consider(
+                    event,
+                    root,
+                    active_step,
+                    int(first_number(root.get("current_step_index"), 0) or 0),
+                    event_time - max(0.0, elapsed),
+                    3,
+                )
 
-def melting_curve_steps_from_arguments(arguments: dict[str, Any]) -> list[dict[str, Any]]:
-    if not isinstance(arguments, dict):
-        return []
-    start = first_number(arguments.get("start_c"), arguments.get("start"), arguments.get("from_c"))
-    end = first_number(arguments.get("end_c"), arguments.get("end"), arguments.get("to_c"))
-    step = first_number(arguments.get("step_c"), arguments.get("step"), arguments.get("increment_c"))
-    hold = first_number(arguments.get("hold_seconds"), arguments.get("duration_seconds"), arguments.get("hold"))
-    if start is None or end is None:
-        return []
-    step = abs(step if step is not None else 0.5)
-    if step <= 0:
-        return []
-    hold = hold if hold is not None else 0
-    direction = 1 if end >= start else -1
-    current = start
-    values: list[float] = []
-    epsilon = step / 1000
-    for _ in range(10000):
-        if direction > 0 and current > end + epsilon:
-            break
-        if direction < 0 and current < end - epsilon:
-            break
-        values.append(round(current, 6))
-        current += direction * step
-    if values and abs(values[-1] - end) > epsilon:
-        values.append(round(end, 6))
-    return [{"target_c": value, "hold_seconds": hold} for value in values]
+            results = root.get("results")
+            if not isinstance(results, list):
+                continue
+            started_at = first_number(root.get("started_at"), get_path(root, "routine.started_at"))
+            cursor = started_at
+            for index, result in enumerate(results):
+                if not isinstance(result, dict):
+                    continue
+                step_samples = result.get("samples") if isinstance(result.get("samples"), list) else []
+                max_elapsed = max_temperature_sample_elapsed(step_samples)
+                observed_at = cursor if cursor is not None else event_time - max_elapsed
+                consider(event, root, result, index, observed_at, 2 if cursor is not None else 1)
+                if cursor is not None:
+                    hold = first_number(result.get("hold_seconds"), result.get("duration_seconds"), 0) or 0
+                    cursor += max(max_elapsed, hold)
+
+    return [item[1] for item in sorted(selected.values(), key=lambda item: float(item[1]["t"]))]
 
 
 def routine_temperature_samples(root: Any, event: dict[str, Any], event_time: float) -> list[dict[str, Any]]:
@@ -605,14 +627,6 @@ def routine_temperature_samples(root: Any, event: dict[str, Any], event_time: fl
                 result.get("target"),
                 get_path(result, "set_result.actual_value"),
             )
-            if target is not None:
-                samples.append({
-                    "t": step_start,
-                    "target_c": target,
-                    "source": "temperature_routine",
-                    "ts": event.get("ts"),
-                    "step_index": first_number(result.get("index"), index),
-                })
             for step_sample in step_samples:
                 if not isinstance(step_sample, dict):
                     continue
@@ -629,7 +643,6 @@ def routine_temperature_samples(root: Any, event: dict[str, Any], event_time: fl
                 samples.append({
                     "t": step_start + elapsed if elapsed is not None else event_time,
                     "measured_c": measured,
-                    "target_c": target,
                     "source": "temperature_routine",
                     "ts": event.get("ts"),
                 })
@@ -642,14 +655,6 @@ def routine_temperature_samples(root: Any, event: dict[str, Any], event_time: fl
     if isinstance(active_step, dict):
         target = first_number(active_step.get("target_c"), active_step.get("target_temperature"), active_step.get("target"))
         elapsed = first_number(get_path(root, "last_sample.elapsed_seconds"), get_path(root, "last_sample.elapsed"), 0) or 0
-        if target is not None:
-            samples.append({
-                "t": event_time - elapsed,
-                "target_c": target,
-                "source": "temperature_routine",
-                "ts": event.get("ts"),
-                "step_index": active_step.get("index"),
-            })
         if isinstance(last_sample, dict):
             measured = first_number(
                 last_sample.get("temperature_c"),
@@ -662,7 +667,6 @@ def routine_temperature_samples(root: Any, event: dict[str, Any], event_time: fl
                 samples.append({
                     "t": event_time,
                     "measured_c": measured,
-                    "target_c": target,
                     "source": "temperature_routine",
                     "ts": event.get("ts"),
                 })
@@ -775,6 +779,7 @@ def event_payload_roots(event: dict[str, Any]) -> list[Any]:
 
     push(event)
     push(event.get("arguments"))
+    push(event.get("state"))
     result = event.get("result")
     push(result)
     push(get_path(result, "structuredContent"))
@@ -858,6 +863,12 @@ def normalize_temperature_sample(sample: dict[str, Any]) -> dict[str, Any] | Non
     state_updated_at = str(sample.get("state_updated_at") or "").strip()
     if state_updated_at:
         normalized["state_updated_at"] = state_updated_at
+    routine_id = str(sample.get("routine_id") or "").strip()
+    if routine_id:
+        normalized["routine_id"] = routine_id[:160]
+    step_index = number_or_none(sample.get("step_index"))
+    if step_index is not None:
+        normalized["step_index"] = int(step_index)
     return normalized
 
 

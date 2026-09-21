@@ -34,6 +34,14 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("Use such confirmation captures cautiously", instructions)
         self.assertIn("image attachments may add provider vision tokens or cost", instructions)
 
+    def test_scientific_pdf_objective_requires_researcher_completion(self) -> None:
+        instructions = DASHBOARD_AGENT_INSTRUCTIONS
+
+        self.assertIn("acquisition is not completion", instructions)
+        self.assertIn("call researcher_submit", instructions)
+        self.assertIn("researcher_task_finished", instructions)
+        self.assertIn("not a substitute for scientific result analysis", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

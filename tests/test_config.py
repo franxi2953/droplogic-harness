@@ -288,6 +288,32 @@ external_files_enabled = false
 
         self.assertFalse(config.ai.native_response_compaction_enabled)
         self.assertEqual(config.ai.native_response_compaction_threshold, 200_000)
+        self.assertTrue(config.ai.responses_prompt_cache_key_enabled)
+
+    def test_responses_prompt_cache_key_can_be_disabled_from_config_or_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "ai": {
+                            "external_files_enabled": False,
+                            "responses_prompt_cache_key_enabled": False,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {}, clear=True):
+                config = load_config(str(config_path))
+            self.assertFalse(config.ai.responses_prompt_cache_key_enabled)
+            with patch.dict(
+                "os.environ",
+                {"COCKPIT_AI_RESPONSES_PROMPT_CACHE_KEY_ENABLED": "true"},
+                clear=True,
+            ):
+                config = load_config(str(config_path))
+            self.assertTrue(config.ai.responses_prompt_cache_key_enabled)
 
 
     def test_native_response_compaction_can_be_enabled_from_config(self) -> None:

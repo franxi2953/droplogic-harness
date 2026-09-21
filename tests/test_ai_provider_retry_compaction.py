@@ -427,6 +427,30 @@ class RetryPayloadCompactionTests(unittest.TestCase):
                 item_key = "input" if transport == "responses" else "messages"
                 first_items = requests[0][item_key]
                 second_items = requests[1][item_key]
+                if transport == "responses":
+                    self.assertEqual(second_items[:len(first_items)], first_items)
+                    self.assertIn('"generation": 0', str(first_items[-1]))
+                    self.assertIn("Guide revision 1", str(second_items[-1]))
+                    self.assertTrue(
+                        second_items[-1]["content"].startswith("CONVERSATION_UPDATE")
+                    )
+                    self.assertEqual(
+                        sum(
+                            "CURRENT_STATE (authoritative" in str(item)
+                            for item in second_items
+                        ),
+                        1,
+                    )
+                    tool_result = next(
+                        item for item in second_items
+                        if item.get("type") == "function_call_output"
+                    )
+                    decoded = json.loads(tool_result["output"])
+                    self.assertEqual(
+                        decoded["_dashboard_temporal"]["conversation_turn"], 1
+                    )
+                    self.assertEqual(decoded["_dashboard_temporal"]["mcp_round"], 1)
+                    continue
                 stable_prefix = first_items[:-1]
                 self.assertEqual(second_items[:len(stable_prefix)], stable_prefix)
                 self.assertNotIn("Guide revision", str(stable_prefix))
@@ -1134,13 +1158,34 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 3)
         self.assertEqual(requests[0]["reasoning"]["context"], "all_turns")
+        self.assertEqual(requests[1]["input"][:len(requests[0]["input"])], requests[0]["input"])
+        self.assertEqual(requests[0]["prompt_cache_key"], requests[1]["prompt_cache_key"])
+        self.assertEqual(requests[1]["prompt_cache_key"], requests[2]["prompt_cache_key"])
+        first_state = next(
+            item for item in requests[0]["input"]
+            if str(item.get("content", "")).startswith("CURRENT_STATE")
+        )
+        second_turn_state = next(
+            item for item in requests[2]["input"]
+            if str(item.get("content", "")).startswith("CURRENT_STATE")
+        )
+        self.assertIn('"conversation_turn": 1', first_state["content"])
+        self.assertIn('"conversation_turn": 2', second_turn_state["content"])
+        first_tool_result = next(
+            item for item in requests[1]["input"]
+            if item.get("type") == "function_call_output"
+        )
+        first_tool_payload = json.loads(first_tool_result["output"])
+        self.assertEqual(first_tool_payload["_dashboard_temporal"]["conversation_turn"], 1)
+        self.assertEqual(first_tool_payload["_dashboard_temporal"]["mcp_round"], 1)
         replayed = requests[2]["input"]
         self.assertEqual(
             [item.get("type") or item.get("role") for item in replayed],
-            ["reasoning", "function_call", "function_call_output", "message", "user", "user", "user"],
+            ["user", "reasoning", "function_call", "function_call_output", "message", "user", "user", "user"],
         )
-        self.assertEqual(replayed[0]["encrypted_content"], "opaque-first")
-        self.assertEqual(replayed[3]["phase"], "final_answer")
+        self.assertEqual(replayed[0], {"role": "user", "content": "first"})
+        self.assertEqual(replayed[1]["encrypted_content"], "opaque-first")
+        self.assertEqual(replayed[4]["phase"], "final_answer")
         self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-2]["content"])
         self.assertNotIn("CURRENT_USER_REQUEST:\nfirst", replayed[-2]["content"])
         self.assertTrue(replayed[-1]["content"].startswith("CURRENT_STATE"))

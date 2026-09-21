@@ -133,6 +133,9 @@ class AiConfig:
     anthropic_prompt_cache_enabled: bool = True
     anthropic_cache_ttl: str = "1h"
     anthropic_cache_mode: str = "static_prefix"
+    # Responses API: group requests from one run/profile so compatible
+    # gateways can route an append-only conversation to the same prompt cache.
+    responses_prompt_cache_key_enabled: bool = True
     # Keep the dashboard compaction policy provider-neutral. Native Responses
     # compaction is an explicit opt-in because compatible gateways may reject it.
     native_response_compaction_enabled: bool = False
@@ -270,6 +273,9 @@ def load_config(path: str | None = None) -> CockpitConfig:
             anthropic_prompt_cache_enabled=bool(ai_raw.get("anthropic_prompt_cache_enabled", True)),
             anthropic_cache_ttl=str(ai_raw.get("anthropic_cache_ttl", "1h")),
             anthropic_cache_mode=str(ai_raw.get("anthropic_cache_mode", "static_prefix")),
+            responses_prompt_cache_key_enabled=bool(
+                ai_raw.get("responses_prompt_cache_key_enabled", True)
+            ),
             native_response_compaction_enabled=bool(ai_raw.get("native_response_compaction_enabled", False)),
             native_response_compaction_threshold=int(ai_raw.get("native_response_compaction_threshold", 200_000)),
             pinned_context_files=[
@@ -472,6 +478,12 @@ def apply_dashboard_ai_files(ai: AiConfig) -> None:
         )
         ai.anthropic_cache_ttl = str(raw_config.get("anthropic_cache_ttl", ai.anthropic_cache_ttl))
         ai.anthropic_cache_mode = str(raw_config.get("anthropic_cache_mode", ai.anthropic_cache_mode))
+        ai.responses_prompt_cache_key_enabled = bool(
+            raw_config.get(
+                "responses_prompt_cache_key_enabled",
+                ai.responses_prompt_cache_key_enabled,
+            )
+        )
         ai.native_response_compaction_threshold = int(
             raw_config.get("native_response_compaction_threshold", ai.native_response_compaction_threshold)
         )
@@ -580,6 +592,10 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     cfg.ai.anthropic_cache_mode = os.environ.get("COCKPIT_AI_ANTHROPIC_CACHE_MODE", cfg.ai.anthropic_cache_mode)
     if cfg.ai.anthropic_cache_mode not in {"static_prefix", "automatic", "explicit"}:
         raise ValueError("anthropic_cache_mode must be 'static_prefix', 'automatic' or 'explicit'")
+    cfg.ai.responses_prompt_cache_key_enabled = parse_bool(
+        os.environ.get("COCKPIT_AI_RESPONSES_PROMPT_CACHE_KEY_ENABLED"),
+        cfg.ai.responses_prompt_cache_key_enabled,
+    )
     cfg.ai.native_response_compaction_threshold = int(
         os.environ.get(
             "COCKPIT_AI_NATIVE_RESPONSE_COMPACTION_THRESHOLD",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from email.utils import parsedate_to_datetime
+import hashlib
 import re
 import json
 import time
@@ -60,6 +61,7 @@ DASHBOARD_CONTEXT_PREFIX = "Curated dashboard event log JSON for model context:\
 DASHBOARD_CURRENT_STATE_PREFIX = "CURRENT_STATE (authoritative, replaceable):\n"
 DASHBOARD_HISTORICAL_PREFIX = "HISTORICAL_TIMELINE (past events only, compactable):\n"
 DASHBOARD_REQUEST_PREFIX = "CURRENT_USER_REQUEST:\n"
+DASHBOARD_CONVERSATION_UPDATE_PREFIX = "CONVERSATION_UPDATE (append-only within this turn):\n"
 DASHBOARD_AGENT_INSTRUCTIONS = (
     "You are the DropLogic Dashboard agent controlling BoxMini through MCP tools. "
     "When the user asks for an action, call the appropriate MCP tools and execute it; "
@@ -76,7 +78,9 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "not as proof that this run performed an action objective. If the user repeats an action goal in a new "
     "run, execute it again unless the user explicitly asked only to verify or continue the inherited work. "
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
-    "CURRENT_STATE is replaced after tool results. HISTORICAL_TIMELINE contains timestamped past events only "
+    "CURRENT_STATE is replaced between dashboard conversation turns. Within one turn, read later "
+    "RECENT_TOOL_TRANSCRIPT results in order: they supersede snapshot facts only when they explicitly "
+    "report a newer value. HISTORICAL_TIMELINE contains timestamped past events only "
     "and must never override CURRENT_STATE. Narrative memory is orientation only. If a fact needed "
     "for a lifecycle or hardware action is unknown in CURRENT_STATE, query the relevant status tool "
     "instead of inferring it from history. Assistant tool calls and their paired results form the "
@@ -99,6 +103,12 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "failure or timeout; verify the outcome before continuing or completing the goal. "
     "Only when no dashboard observer is available, use execution_wait_status with its "
     "recommended wait interval or the appropriate MCP status tool. "
+    "If the objective requests scientific analysis, plots, SVG figures, QC calculations, or a PDF "
+    "from experimental results, acquisition is not completion. After the required data are final, "
+    "call researcher_submit with the analysis deliverables and acceptance criteria, arm its returned "
+    "researcher_task_finished dashboard operation, and end the turn. On wakeup, verify the task status "
+    "and produced artifacts before completing the goal. report_generate_run_report only summarizes the "
+    "dashboard event log and is not a substitute for scientific result analysis. "
     "A successful load_system or restart_system is initialization already completed: never initialize "
     "or clear state again in the same request unless a later tool result explicitly proves the runtime "
     "failed. Match every emitted tool call to the immediate next action stated in your reasoning. "
@@ -370,6 +380,7 @@ def is_dashboard_context_input(item: dict[str, Any]) -> bool:
             or item["content"].startswith(DASHBOARD_CURRENT_STATE_PREFIX)
             or item["content"].startswith(DASHBOARD_HISTORICAL_PREFIX)
             or item["content"].startswith(DASHBOARD_REQUEST_PREFIX)
+            or item["content"].startswith(DASHBOARD_CONVERSATION_UPDATE_PREFIX)
         )
     )
 
@@ -571,6 +582,9 @@ class AiProvider:
             "anthropic_prompt_cache_enabled": self.config.anthropic_prompt_cache_enabled,
             "anthropic_cache_ttl": self.config.anthropic_cache_ttl,
             "anthropic_cache_mode": self.config.anthropic_cache_mode,
+            "responses_prompt_cache_key_enabled": bool(
+                self.config.responses_prompt_cache_key_enabled
+            ),
             "has_api_key": bool(self.config.api_key),
             "active_profile": self.config.active_profile,
             "profile": active_ai_profile_public(self.config),
@@ -1009,9 +1023,6 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-            instructions, pinned_context, current
-        )
         response_tools = mcp_tools_to_response_tools(tools)
         context_input = [
             historical_context_message(history),
@@ -1022,16 +1033,45 @@ class AiProvider:
             response_session_path,
             response_session_profile_id,
         )
+        conversation_turn = (response_session.revision + 1) if response_session else 1
+        pinned_snapshot = pinned_context() if callable(pinned_context) else pinned_context
+        initial_stable_context, initial_guides, initial_guide_feedback = turn_scoped_context(
+            pinned_snapshot
+        )
+        last_turn_context = (
+            initial_stable_context,
+            initial_guides,
+            initial_guide_feedback,
+        )
+        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
+            instructions,
+            pinned_snapshot,
+            current,
+            conversation_turn=conversation_turn,
+        )
+        prompt_cache_key = (
+            responses_prompt_cache_key(
+                response_session_key,
+                response_session_profile_id or self.config.active_profile,
+                self.config.model,
+            )
+            if self.config.responses_prompt_cache_key_enabled
+            else None
+        )
         response_context_limit = response_context_char_limit(response_context_max_chars)
         response_context_meta: dict[str, Any] = {
             "enabled": response_session is not None,
             "profile_id": response_session.profile_id if response_session else None,
             "reasoning_context": self.config.reasoning_context,
-            "retains_prior_user_requests": self.config.reasoning_context != "all_turns",
+            # reasoning.context preserves compatible reasoning items; it does
+            # not replace the visible user-message history.
+            "retains_prior_user_requests": True,
             "loaded_from_disk": bool(response_session and response_session.loaded_from_disk),
             "prior_item_count": len(response_session.items) if response_session else 0,
             "prior_chars": encoded_json_length(response_session.items) if response_session else 0,
             "previous_response_id": response_session.last_response_id if response_session else None,
+            "conversation_turn": conversation_turn,
+            "prompt_cache_key": prompt_cache_key,
             "max_chars": response_context_limit,
             "reused": bool(response_session and response_session.items),
             "reset_reason": None,
@@ -1059,6 +1099,8 @@ class AiProvider:
             "tools": response_tools,
             "tool_choice": "auto",
         }
+        if prompt_cache_key:
+            payload["prompt_cache_key"] = prompt_cache_key
         apply_response_context_options(payload, self.config)
         if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
             apply_reasoning_options(payload, self.config)
@@ -1136,7 +1178,11 @@ class AiProvider:
                 )
                 result, attachments = pop_model_attachments(result)
                 compacted_result = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                    compact_chat_tool_result(result, round_tool_output_chars),
+                    current,
+                    name,
+                    conversation_turn=conversation_turn,
+                    mcp_round=round_index + 1,
                 )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 outputs.append(
@@ -1160,17 +1206,34 @@ class AiProvider:
             # Results are already compacted before their first submission.
             # Rewrite historical evidence only at the full-request budget gate.
             compacted_tool_history = compacted_tools = 0
-            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-                instructions, pinned_context, current
-            )
-            input_list = [item for item in input_list if not is_dashboard_current_state_message(item)]
-            input_list.append(volatile_message)
+            next_turn_context = turn_scoped_context(pinned_context)
+            if next_turn_context != last_turn_context:
+                previous_stable, previous_guides, previous_feedback = last_turn_context
+                stable_context, selected_guides, guide_feedback = next_turn_context
+                input_list.append(
+                    conversation_update_message(
+                        conversation_turn=conversation_turn,
+                        mcp_round=round_index + 1,
+                        stable_context=(
+                            stable_context if stable_context != previous_stable else None
+                        ),
+                        selected_guides=(
+                            selected_guides if selected_guides != previous_guides else None
+                        ),
+                        guide_feedback=(
+                            guide_feedback if guide_feedback != previous_feedback else None
+                        ),
+                    )
+                )
+                last_turn_context = next_turn_context
             followup = {
                 "model": self.config.model,
                 "instructions": effective_instructions,
                 "input": input_list,
                 "tools": response_tools,
             }
+            if prompt_cache_key:
+                followup["prompt_cache_key"] = prompt_cache_key
             apply_response_context_options(followup, self.config)
             if self.config.reasoning_effort or self.config.reasoning_summary or self.config.reasoning_context:
                 apply_reasoning_options(followup, self.config)
@@ -1706,10 +1769,14 @@ class AiProvider:
                     self._anthropic_transcripts.pop(next(iter(self._anthropic_transcripts)))
                 self._anthropic_transcripts[session_key] = session
         reused = bool(session and session.messages)
+        conversation_turn = (session.turn_index + 1) if session else 1
+        if session is not None:
+            session.turn_index = conversation_turn
         session_meta = {"enabled": session is not None, "reused": reused,
                         "loaded_from_disk": bool(session and session.loaded_from_disk),
                         "prior_message_count": len(session.messages) if session else 0,
-                        "reset_reason": session.reset_reason if session else None}
+                        "reset_reason": session.reset_reason if session else None,
+                        "conversation_turn": conversation_turn}
         messages = deepcopy(session.messages) if reused else initial_messages(history)
         session_meta["removed_historical_state_copies"] = remove_historical_state_copies(messages)
         # A completed turn ends with its assistant response. Its preceding user
@@ -1764,13 +1831,18 @@ class AiProvider:
             system = instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned)
             system += (
                 "\n\nClaude context layout: only the final user-message text block contains the "
-                "authoritative CURRENT_STATE and current guide-declaration feedback. Read that block "
+                "authoritative CURRENT_STATE and current guide-declaration feedback. Its "
+                "_dashboard_conversation field identifies this dashboard turn. Read that block "
                 "first on every round. CURRENT_OPERATING_GUIDES in that final block contains only "
                 "the currently selected detailed guides. Tool results, assistant reasoning and narrative "
-                "memory in the transcript are historical evidence, not current machine state. "
+                "memory in the transcript are ordered causal evidence. Later tool results in the same "
+                "conversation turn supersede snapshot facts only when they explicitly report a newer value. "
                 "The dashboard replaces current state and guide selection; it does not retain old copies."
             )
-            volatile = current_state_message(current)["content"]
+            volatile = current_state_message(
+                current,
+                conversation_turn=conversation_turn,
+            )["content"]
             if guide_feedback:
                 volatile += "\n\n" + guide_feedback
 
@@ -1866,7 +1938,10 @@ class AiProvider:
             metrics["cache_prefix"] = cache_prefix_metrics(payload)
             metrics["cache_prefix"]["previous_boundary_message_index"] = previous_boundary
             metrics["context_layout"] = {"policy": CACHE_POLICY,
-                                         "current_state_chars": len(current_state_message(current)["content"]),
+                                         "current_state_chars": len(current_state_message(
+                                             current,
+                                             conversation_turn=conversation_turn,
+                                         )["content"]),
                                          "selected_guide_chars": len(selected_guides),
                                          "guide_feedback_chars": len(guide_feedback),
                                          "transcript_chars": encoded_json_length(messages),
@@ -1908,7 +1983,13 @@ class AiProvider:
                 current = (current_state_provider() if current_state_provider is not None
                            else build_authoritative_current_state(state_events))
                 result, _attachments = pop_model_attachments(result)
-                compacted = annotate_recent_tool_result(compact_chat_tool_result(result, output_limit), current, name)
+                compacted = annotate_recent_tool_result(
+                    compact_chat_tool_result(result, output_limit),
+                    current,
+                    name,
+                    conversation_turn=conversation_turn,
+                    mcp_round=round_index + 1,
+                )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted})
                 # Compact once, before first submission, and never rewrite this
                 # tool_result while extending the cached transcript.
@@ -2894,6 +2975,8 @@ def stable_instructions_and_volatile_message(
     instructions: str,
     pinned_context: str | Callable[[], str] | None,
     current: dict[str, Any],
+    *,
+    conversation_turn: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Separate reusable rules from state and turn-scoped guide material."""
 
@@ -2901,7 +2984,10 @@ def stable_instructions_and_volatile_message(
     stable_pinned, turn_guides = split_pinned_context(pinned.strip())
     selected_guides, guide_feedback = split_turn_guides(turn_guides)
     stable_instructions = instructions_with_pinned_context(instructions, stable_pinned)
-    volatile = current_state_message(current)["content"]
+    volatile = current_state_message(
+        current,
+        conversation_turn=conversation_turn,
+    )["content"]
     if selected_guides:
         volatile += "\n\nCURRENT_OPERATING_GUIDES (turn-scoped, replaceable):\n" + selected_guides
     if guide_feedback:
@@ -2925,10 +3011,22 @@ def current_state_message(
     current: dict[str, Any],
     *,
     role: str = "user",
+    conversation_turn: int | None = None,
 ) -> dict[str, Any]:
+    snapshot = deepcopy(current)
+    if conversation_turn is not None:
+        snapshot["_dashboard_conversation"] = {
+            "conversation_turn": conversation_turn,
+            "snapshot_scope": "authoritative_at_turn_start",
+            "supersession": (
+                "Later RECENT_TOOL_TRANSCRIPT results in this turn supersede only "
+                "the facts they explicitly report."
+            ),
+        }
     return {
         "role": role,
-        "content": DASHBOARD_CURRENT_STATE_PREFIX + json.dumps(current, ensure_ascii=True, default=str),
+        "content": DASHBOARD_CURRENT_STATE_PREFIX
+        + json.dumps(snapshot, ensure_ascii=True, default=str),
     }
 
 
@@ -2946,7 +3044,14 @@ def request_context_message(prompt: str) -> dict[str, Any]:
     }
 
 
-def annotate_recent_tool_result(result: Any, current_state: dict[str, Any], tool: str) -> Any:
+def annotate_recent_tool_result(
+    result: Any,
+    current_state: dict[str, Any],
+    tool: str,
+    *,
+    conversation_turn: int | None = None,
+    mcp_round: int | None = None,
+) -> Any:
     """Timestamp tool output without changing its existing top-level fields."""
 
     if not isinstance(result, dict):
@@ -2961,8 +3066,73 @@ def annotate_recent_tool_result(result: Any, current_state: dict[str, Any], tool
         "section": "RECENT_TOOL_TRANSCRIPT",
         "temporal_semantics": "tool_result_observed_in_current_run",
         "observed_at": observed_at,
+        "conversation_turn": conversation_turn,
+        "mcp_round": mcp_round,
     }
     return annotated
+
+
+def turn_scoped_context(
+    pinned_context: str | Callable[[], str] | None,
+) -> tuple[str, str, str]:
+    """Return stable rules, selected guides and declaration feedback."""
+
+    pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
+    stable_pinned, turn_guides = split_pinned_context(pinned.strip())
+    selected_guides, guide_feedback = split_turn_guides(turn_guides)
+    return stable_pinned, selected_guides, guide_feedback
+
+
+def conversation_update_message(
+    *,
+    conversation_turn: int,
+    mcp_round: int,
+    stable_context: str | None,
+    selected_guides: str | None,
+    guide_feedback: str | None,
+) -> dict[str, Any]:
+    """Append changed dashboard context without rewriting a Responses prefix."""
+
+    sections = [
+        DASHBOARD_CONVERSATION_UPDATE_PREFIX
+        + json.dumps(
+            {
+                "conversation_turn": conversation_turn,
+                "after_mcp_round": mcp_round,
+                "scope": "context_changes_only",
+            },
+            ensure_ascii=True,
+        )
+    ]
+    if stable_context is not None:
+        sections.append(
+            "PINNED_CONTEXT_UPDATE (supersedes prior pinned context):\n"
+            + (stable_context or "(none)")
+        )
+    if selected_guides is not None:
+        sections.append(
+            "CURRENT_OPERATING_GUIDES (current selection, supersedes prior selection):\n"
+            + (selected_guides or "(none)")
+        )
+    if guide_feedback is not None:
+        sections.append(
+            "GUIDE_DECLARATION_FEEDBACK (current, supersedes prior feedback):\n"
+            + (guide_feedback or "(none)")
+        )
+    return {"role": "user", "content": "\n\n".join(sections)}
+
+
+def responses_prompt_cache_key(
+    session_key: str | None,
+    profile_id: str | None,
+    model: str | None,
+) -> str | None:
+    """Return a bounded, non-identifying routing key for one Responses session."""
+
+    if not session_key:
+        return None
+    identity = "\x1f".join((str(profile_id or ""), str(model or ""), session_key))
+    return "droplogic:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:40]
 
 
 def is_dashboard_current_state_message(item: dict[str, Any]) -> bool:

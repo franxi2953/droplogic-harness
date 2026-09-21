@@ -88,6 +88,35 @@ def test_timeline_exposes_distinct_frame_and_time_axes() -> None:
     assert "const time = timelineTimeForX(layout, x)" in time_axis
 
 
+def test_temperature_timeline_excludes_projected_routine_setpoints() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert 'if (sample?.source === "routine_plan") continue;' in source
+    assert 'const projectedTarget = sample?.source === "routine_plan";' in source
+    assert "!projectedTarget && isValidTemperatureTarget(targetValue)" in source
+    assert "function plannedTemperatureRoutineStorageSamples" not in source
+
+
+def test_temperature_timeline_canonicalizes_observed_routine_steps() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "function canonicalRoutineTargetMarkers(" in source
+    assert 'const key = `${routineId}:${stepIndex}`' in source
+    assert "markers.push(...canonicalRoutineTargetMarkers(state.events || [], scene, stopMarkers))" in source
+    assert "for (const marker of canonicalRoutineTargetMarkers(events || [], null))" in source
+    assert "timelineRoutineTargetMarkersFromEvent" not in source
+
+
+def test_state_summary_exposes_streamer_production_health() -> None:
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "item.frame_metrics" in source
+    assert "metrics?.capture_fps" in source
+    assert "metrics?.processed_fps" in source
+    assert "metrics?.raw_frame_age_seconds" in source
+    assert "metrics?.processing_backlog_frames" in source
+
+
 def test_timeline_tool_hover_uses_time_while_plan_hover_uses_frame_duration() -> None:
     source = APP_JS.read_text(encoding="utf-8")
 

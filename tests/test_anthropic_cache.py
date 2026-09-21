@@ -139,7 +139,17 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                                        current_state_provider=lambda: {"generation": 1}, **options)
             stored = json.loads(path.with_suffix(".anthropic.json").read_text())
             self.assertTrue(stored["complete"])
+            self.assertEqual(stored["turn_index"], 1)
             self.assertEqual(stored["messages"][:-1], stable_transcript(requests[-1]))
+            stored_tool_block = next(
+                block
+                for message in stored["messages"]
+                for block in message["content"]
+                if block.get("type") == "tool_result"
+            )
+            stored_tool_result = json.loads(stored_tool_block["content"])
+            self.assertEqual(stored_tool_result["_dashboard_temporal"]["conversation_turn"], 1)
+            self.assertEqual(stored_tool_result["_dashboard_temporal"]["mcp_round"], 1)
             second = self.provider(anthropic_cache_mode="explicit")  # restart/new provider instance
             second._post_anthropic_message = post
             result = await second.ask_with_tools("Wake: execution_finished for operation-1", [], [], tool,
@@ -150,9 +160,11 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Waiting for the event", str(wake["messages"]))
             self.assertEqual(wake["messages"][1]["content"][0]["signature"], "signed-1")
             self.assertIn('"generation": 2', wake["messages"][-1]["content"][-1]["text"])
+            self.assertIn('"conversation_turn": 2', wake["messages"][-1]["content"][-1]["text"])
             self.assertIn("execution_finished", wake["messages"][-1]["content"][0]["text"])
             self.assertTrue(result["anthropic_context"]["reused"])
             self.assertTrue(result["anthropic_context"]["loaded_from_disk"])
+            self.assertEqual(result["anthropic_context"]["conversation_turn"], 2)
             self.assertEqual(wake["system"][0]["cache_control"]["ttl"], "1h")
             self.assertNotIn("CURRENT_STATE (", json.dumps(stored["messages"]))
             self.assertLessEqual(cache_count(wake), 4)
@@ -177,6 +189,10 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                         response_session_key="same-run", on_model_response=record,
                         current_state_provider=lambda: {"generation": index})
                     payload = requests[-1]
+                    self.assertIn(
+                        f'"conversation_turn": {index + 1}',
+                        payload["messages"][-1]["content"][-1]["text"],
+                    )
                     self.assertLessEqual(cache_count(payload), 4)
                     self.assertNotIn("cache_control", payload["messages"][-1]["content"][-1])
                     if mode == "static_prefix":

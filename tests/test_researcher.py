@@ -19,7 +19,7 @@ from backend.config import CockpitConfig, AiProfile, load_config
 from backend.researcher import ResearcherBridge, resolve_settings
 from researcher.service import Runtime, handler
 from researcher.harness import Harness, NativeEvents
-from scripts.start_researcher import exported_config, mount_args
+from scripts.start_researcher import DockerCommandError, _credential_session_failure, exported_config, mount_args
 
 
 class ResearcherTests(unittest.TestCase):
@@ -33,6 +33,14 @@ class ResearcherTests(unittest.TestCase):
 
     def body(self, tid="task-a", **kwargs):
         return {"task_id": tid, "session_id": self.sid, "run_id": "run-a", "profile_id": "model", "permission": "read", "prompt": "Inspect results", **kwargs}
+
+    def test_docker_diagnostics_distinguish_credential_session_failure(self):
+        error = DockerCommandError(
+            ["build", "--tag", "researcher", "."], 1,
+            stderr="error getting credentials - exit status 1: A specified logon session does not exist.",
+        )
+        self.assertTrue(_credential_session_failure(error))
+        self.assertFalse(_credential_session_failure(DockerCommandError(["info"], 1, stderr="daemon is not running")))
 
     def test_persistence_idempotence_and_cross_run_isolation(self):
         self.runtime.submit(self.body())

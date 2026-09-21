@@ -5,14 +5,58 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.config import COCKPIT_ROOT, load_config
 from backend.researcher import ResearcherBridge
 from researcher.profiles import supported_profiles
+
+
+class DockerCommandError(RuntimeError):
+    """A Docker CLI command failed with actionable diagnostics."""
+
+    def __init__(self, args, returncode, stdout="", stderr=""):
+        self.args_list = list(args)
+        self.returncode = returncode
+        self.stdout = stdout or ""
+        self.stderr = stderr or ""
+        detail = (self.stderr.strip() or self.stdout.strip() or "no diagnostic output")
+        super().__init__(f"docker {' '.join(self.args_list)} failed with exit code {returncode}: {detail}")
+
+
+def _credential_session_failure(error: DockerCommandError) -> bool:
+    text = f"{error.stdout}\n{error.stderr}".lower()
+    return "error getting credentials" in text or "logon session does not exist" in text
+
+
+def _docker_without_credential_helper(base_env):
+    """Return an env using the active Linux Desktop daemon without desktop.exe creds."""
+    env = dict(base_env)
+    context = subprocess.run(
+        ["docker", "context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}"],
+        check=False,
+        text=True,
+        capture_output=True,
+        env=base_env,
+    )
+    endpoint = context.stdout.strip()
+    if context.returncode != 0 or not endpoint:
+        raise DockerCommandError(
+            ["context", "inspect", "desktop-linux"], context.returncode,
+            context.stdout, context.stderr,
+        )
+    config_dir = Path(tempfile.mkdtemp(prefix="droplogic-docker-config-"))
+    (config_dir / "config.json").write_text(
+        json.dumps({"auths": {}, "currentContext": "desktop-linux"}), encoding="utf-8"
+    )
+    env["DOCKER_CONFIG"] = str(config_dir)
+    env["DOCKER_HOST"] = endpoint
+    return env, config_dir
 
 
 def toml_value(value):
@@ -71,12 +115,30 @@ def main():
             digest.update(path.read_bytes())
     revision = digest.hexdigest()
     name = "droplogic-researcher-" + hashlib.sha256(str(COCKPIT_ROOT).encode()).hexdigest()[:10]
-    def docker(*args, capture=False, check=True):
-        return subprocess.run(["docker", *args], check=check, text=True, capture_output=capture)
+    if shutil.which("docker") is None:
+        raise SystemExit("Results Analysis requires the Docker CLI, but `docker` is not on PATH for this process.")
+
+    docker_env = os.environ.copy()
+
+    def docker(*args, capture=False, check=True, env=None):
+        try:
+            result = subprocess.run(
+                ["docker", *args], check=False, text=True, capture_output=capture,
+                env=env or docker_env,
+            )
+        except OSError as exc:
+            raise SystemExit(f"Docker CLI could not be started: {exc}") from exc
+        if check and result.returncode:
+            raise DockerCommandError(args, result.returncode, result.stdout, result.stderr)
+        return result
+
     try:
-        docker("info", "--format", "{{.ServerVersion}}", capture=True)
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        raise SystemExit("Results Analysis requires Docker Desktop with Linux containers. Start Docker Desktop and rerun start.ps1.")
+        docker("info", "--format", "{{.ServerVersion}} {{.OSType}}", capture=True)
+    except DockerCommandError as exc:
+        raise SystemExit(
+            "Docker CLI is installed but the Linux daemon/context is unavailable. "
+            f"Check Docker Desktop and `docker context ls`. Details: {exc}"
+        ) from exc
     existing = docker("inspect", "--format", '{{index .Config.Labels "droplogic.revision"}}', name, capture=True, check=False)
     bridge = ResearcherBridge(config, Path(config.runs_dir))
     if existing.returncode == 0 and existing.stdout.strip() != revision:
@@ -101,7 +163,25 @@ def main():
         config_file.write_text(content, encoding="utf-8")
         config_file.chmod(0o600)
         image = "droplogic-researcher:" + revision[:12]
-        docker("build", "--tag", image, str(context))
+        try:
+            docker("build", "--tag", image, str(context), capture=True)
+        except DockerCommandError as exc:
+            if not _credential_session_failure(exc):
+                raise SystemExit(f"Researcher image build failed. Docker is installed, but the build failed: {exc}") from exc
+            # Docker Desktop's credential helper can require an interactive Windows
+            # logon session. Public base images do not need it, so retry without it.
+            try:
+                clean_env, clean_config = _docker_without_credential_helper(docker_env)
+                try:
+                    docker("build", "--tag", image, str(context), capture=True, env=clean_env)
+                finally:
+                    import shutil as _shutil
+                    _shutil.rmtree(clean_config, ignore_errors=True)
+            except DockerCommandError as retry_exc:
+                raise SystemExit(
+                    "Researcher image build failed after retrying without Docker's credential helper. "
+                    f"Docker is installed; inspect the registry/network error: {retry_exc}"
+                ) from retry_exc
         docker("run", "--detach", "--name", name, "--label", "droplogic.revision=" + revision,
                "--restart", "unless-stopped", "--init", "--security-opt", "no-new-privileges:true",
                "--memory", settings["memory"], "--cpus", str(settings["cpus"]), "--pids-limit", "256",
