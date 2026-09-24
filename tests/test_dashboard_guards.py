@@ -203,6 +203,70 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
+    def test_large_mcp_stderr_is_rotated_before_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            path = Path(temp_name) / "mcp.stderr.log"
+            path.write_bytes(b"x" * 32)
+            McpStdioClient._rotate_log(path, max_bytes=16, backups=2)
+            self.assertFalse(path.exists())
+            self.assertEqual((Path(temp_name) / "mcp.stderr.log.1").read_bytes(), b"x" * 32)
+
+    def test_mcp_lifecycle_is_written_to_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            client = McpStdioClient("py", [], errlog_path=str(Path(temp_name) / "mcp.stderr.log"))
+            client._record_lifecycle("session_ended", reason="failed", error_type="Example")
+            record = json.loads((Path(temp_name) / "mcp.lifecycle.jsonl").read_text().strip())
+            self.assertEqual(record["event"], "session_ended")
+            self.assertEqual(record["reason"], "failed")
+            self.assertEqual(client.lifecycle_status["error_type"], "Example")
+
+    async def test_mcp_calls_are_serialized_to_protect_stdio_and_hardware(self) -> None:
+        class FakeSession:
+            active = 0
+            max_active = 0
+
+            async def call_tool(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                await asyncio.sleep(0)
+                self.active -= 1
+                return {"ok": True}
+
+        client = McpStdioClient("py", [])
+        session = FakeSession()
+        client._session = session
+        await asyncio.gather(
+            client.call_tool("runtime_status"),
+            client.call_tool("visualizer_frame"),
+            client.call_tool("executor_status"),
+        )
+        self.assertEqual(session.max_active, 1)
+
+    async def test_stale_transport_requires_explicit_restart(self) -> None:
+        client = McpStdioClient("py", [])
+        client._restart_requires_explicit = True
+
+        with self.assertRaisesRegex(RuntimeError, "Automatic restart is blocked"):
+            await client.start()
+
+        self.assertTrue(client.restart_requires_explicit)
+
+    async def test_explicit_restart_clears_stale_transport_latch(self) -> None:
+        client = McpStdioClient("py", [])
+        client._restart_requires_explicit = True
+
+        async def fake_session(ready: asyncio.Future) -> None:
+            client._session = object()
+            ready.set_result(None)
+            await client._stop_requested.wait()
+            client._session = None
+
+        with patch.object(client, "_run_session", new=fake_session):
+            await client.start(explicit=True)
+            self.assertTrue(client.running)
+            self.assertFalse(client.restart_requires_explicit)
+            await client.stop()
+
     async def test_start_uses_persistent_stderr_file_instead_of_process_stream(self) -> None:
         captured: dict[str, object] = {}
 

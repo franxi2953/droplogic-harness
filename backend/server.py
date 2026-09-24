@@ -476,6 +476,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             stale_transport_count = self.mcp.stale_transport_count
         except Exception:
             stale_transport_count = 0
+        try:
+            restart_requires_explicit = self.mcp.restart_requires_explicit
+        except Exception:
+            restart_requires_explicit = False
         return {
             "run_id": recorder.run_id,
             "runs": recorder.list_runs(),
@@ -487,6 +491,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "command": self.mcp.command_line(),
                 "connection_generation": connection_generation,
                 "stale_transport_count": stale_transport_count,
+                "restart_requires_explicit": restart_requires_explicit,
+                "lifecycle": self.mcp.lifecycle_status,
             },
             "ai": self.ai.status(),
             "speech": {
@@ -2473,7 +2479,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "start_mcp":
-            await self.mcp.start()
+            await self.mcp.start(explicit=True)
             self.ensure_live_polling()
             self.now = "MCP server running"
             event = await self.record("mcp_started", command=self.mcp.command_line())

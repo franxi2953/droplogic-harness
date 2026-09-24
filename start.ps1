@@ -1,11 +1,38 @@
 param(
     [switch]$Open,
-    [switch]$Proxy
+    [switch]$Proxy,
+    [switch]$Restart
 )
 
 Set-Location $PSScriptRoot
 
 $url = "http://127.0.0.1:8787"
+$logDirectory = Join-Path $PSScriptRoot "logs"
+$launcherLog = Join-Path $logDirectory "start.log"
+New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+
+function Write-LauncherLog {
+    param([string]$Message)
+    $line = "{0} pid={1} {2}" -f ([DateTime]::UtcNow.ToString("o")), $PID, $Message
+    Add-Content -Path $launcherLog -Value $line -Encoding UTF8
+}
+
+function Get-DashboardProcessIds {
+    return @(
+        Get-NetTCPConnection -LocalPort 8787,8788,8789 -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty OwningProcess -Unique |
+            Where-Object { $_ -and $_ -ne 0 }
+    )
+}
+
+function Test-DashboardHealthy {
+    try {
+        $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
+        return $response.StatusCode -eq 200
+    } catch {
+        return $false
+    }
+}
 
 function Stop-ProcessTree {
     param([int]$ProcessId)
@@ -42,6 +69,7 @@ function Stop-ExistingDashboardProcesses {
 
     foreach ($processId in $processIds) {
         try {
+            Write-LauncherLog "stopping dashboard process tree process_id=$processId restart=$Restart"
             Stop-ProcessTree -ProcessId $processId
         } catch {
             Write-Warning "Could not stop dashboard/MCP process $processId. Run PowerShell as Administrator if it is still running."
@@ -58,12 +86,50 @@ function Stop-ExistingDashboardProcesses {
     }
 }
 
-Stop-ExistingDashboardProcesses
+Write-LauncherLog "launcher invoked restart=$Restart proxy=$Proxy open=$Open"
+$existingProcessIds = @(Get-DashboardProcessIds)
+$dashboardHealthy = Test-DashboardHealthy
+
+if ($existingProcessIds.Count -gt 0 -and -not $Restart) {
+    if (-not $dashboardHealthy) {
+        Write-LauncherLog "refusing implicit restart; dashboard ports occupied owners=$($existingProcessIds -join ',')"
+        throw "Dashboard ports are occupied but its health check failed. Inspect the process, then use ./start.ps1 -Restart only when no hardware run is active."
+    }
+    Write-LauncherLog "preserving healthy dashboard and MCP owners=$($existingProcessIds -join ',')"
+    py -3.13 scripts\start_researcher.py
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Results Analysis could not start. Existing Dashboard and MCP were preserved; see the error above."
+        Write-LauncherLog "researcher start failed exit_code=$LASTEXITCODE; dashboard preserved"
+    } else {
+        Write-LauncherLog "researcher ready; dashboard preserved"
+    }
+    if ($Open) {
+        Start-Process $url
+    }
+    Write-Host "Dashboard is already running. Existing MCP and hardware state were preserved."
+    return
+}
+
+if ($Restart) {
+    Write-Warning "-Restart explicitly stops the Dashboard and its MCP process. Do not use it during an active hardware run."
+    Stop-ExistingDashboardProcesses
+} else {
+    $orphanedMcp = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { [string]$_.CommandLine -match '(?i)(droplogic\.mcp\.server|droplogic-mcp)' }
+    if ($orphanedMcp) {
+        $ids = @($orphanedMcp | Select-Object -ExpandProperty ProcessId)
+        Write-LauncherLog "refusing to kill orphaned MCP process ids=$($ids -join ',')"
+        throw "An MCP process is running without a healthy Dashboard (PID(s): $($ids -join ',')). It may own live hardware state. Inspect it before using ./start.ps1 -Restart."
+    }
+}
 
 # The researcher is a detached container: restarting Dashboard preserves jobs.
 py -3.13 scripts\start_researcher.py
 if ($LASTEXITCODE -ne 0) {
     Write-Warning "Results Analysis could not start. Dashboard will open with analysis offline; see the error above."
+    Write-LauncherLog "researcher start failed exit_code=$LASTEXITCODE"
+} else {
+    Write-LauncherLog "researcher ready"
 }
 
 if ($Open) {
@@ -71,7 +137,11 @@ if ($Open) {
 }
 
 if ($Proxy) {
+    Write-LauncherLog "starting dashboard MCP proxy"
     py -3.13 backend\mcp_proxy.py
+    Write-LauncherLog "dashboard MCP proxy exited exit_code=$LASTEXITCODE"
 } else {
+    Write-LauncherLog "starting dashboard server"
     py -3.13 backend\server.py
+    Write-LauncherLog "dashboard server exited exit_code=$LASTEXITCODE"
 }

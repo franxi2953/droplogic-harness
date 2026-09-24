@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
-from datetime import timedelta
+import traceback
 from contextlib import AsyncExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +35,14 @@ class McpStdioClient:
         self._stop_requested: asyncio.Event | None = None
         self._lock = asyncio.Lock()
         self._exclusive_call_lock = asyncio.Lock()
-        self._call_semaphore = asyncio.Semaphore(8)
         # A stdio ClientSession can remain non-None after its transport has
         # been closed.  Keep a small amount of connection telemetry so the
         # dashboard can distinguish a real start from stale-channel recovery.
         self._connection_generation = 0
         self._stale_transport_count = 0
         self._last_connection_event: dict[str, Any] | None = None
+        self._last_lifecycle_event: dict[str, Any] | None = None
+        self._restart_requires_explicit = False
 
     @property
     def running(self) -> bool:
@@ -57,6 +60,51 @@ class McpStdioClient:
         event = self._last_connection_event
         self._last_connection_event = None
         return event
+
+    @property
+    def lifecycle_status(self) -> dict[str, Any] | None:
+        return dict(self._last_lifecycle_event) if self._last_lifecycle_event else None
+
+    @property
+    def restart_requires_explicit(self) -> bool:
+        return self._restart_requires_explicit
+
+    def _record_lifecycle(self, event: str, **fields: Any) -> None:
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "command": self.command_line(),
+            "connection_generation": self._connection_generation,
+            **fields,
+        }
+        self._last_lifecycle_event = record
+        if not self.errlog_path:
+            return
+        path = Path(self.errlog_path).with_name("mcp.lifecycle.jsonl")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=True, default=str) + "\n")
+        except OSError:
+            # Diagnostics must never prevent hardware access.
+            pass
+
+    @staticmethod
+    def _rotate_log(path: Path, *, max_bytes: int = 32 * 1024 * 1024, backups: int = 3) -> None:
+        try:
+            if not path.is_file() or path.stat().st_size <= max_bytes:
+                return
+            oldest = path.with_name(f"{path.name}.{backups}")
+            if oldest.exists():
+                oldest.unlink()
+            for index in range(backups - 1, 0, -1):
+                source = path.with_name(f"{path.name}.{index}")
+                if source.exists():
+                    source.replace(path.with_name(f"{path.name}.{index + 1}"))
+            path.replace(path.with_name(f"{path.name}.1"))
+        except OSError:
+            # Rotation failure is not a reason to stop MCP.
+            pass
 
     @staticmethod
     def _is_closed_resource_error(error: BaseException) -> bool:
@@ -87,6 +135,7 @@ class McpStdioClient:
         stops at recording the stale channel; the caller must explicitly
         decide how to restore/reinitialize hardware.
         """
+        self._restart_requires_explicit = True
         close_error: BaseException | None = None
         try:
             await self.stop()
@@ -107,20 +156,35 @@ class McpStdioClient:
     def command_line(self) -> str:
         return " ".join([self.command, *self.args])
 
-    async def start(self) -> None:
+    async def start(self, *, explicit: bool = False) -> None:
         async with self._lock:
             if self._session is not None:
                 return
+            if self._restart_requires_explicit and not explicit:
+                raise RuntimeError(
+                    "MCP transport ended unexpectedly. Automatic restart is blocked because a "
+                    "new process would lose the in-memory hardware state. Use the dashboard "
+                    "Start MCP control to acknowledge and recover explicitly."
+                )
             if self._lifecycle_task is not None and not self._lifecycle_task.done():
                 raise RuntimeError("MCP lifecycle is still starting/stopping; wait for it before retrying.")
             ready = asyncio.get_running_loop().create_future()
             self._stop_requested = asyncio.Event()
+            self._record_lifecycle("start_requested")
             self._lifecycle_task = asyncio.create_task(self._run_session(ready), name="dashboard-mcp-session")
             # Agent-turn cancellation must not cancel or inherit ownership of
             # the long-lived stdio task group.
             await asyncio.shield(ready)
+            if (
+                explicit
+                and self._session is not None
+                and self._lifecycle_task is not None
+                and not self._lifecycle_task.done()
+            ):
+                self._restart_requires_explicit = False
 
     async def _run_session(self, ready: asyncio.Future) -> None:
+        failure: BaseException | None = None
         try:
             env = os.environ.copy()
             env.update(self.env)
@@ -135,6 +199,7 @@ class McpStdioClient:
             if self.errlog_path:
                 path = Path(self.errlog_path)
                 path.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_log(path)
                 errlog = path.open("a", encoding="utf-8", buffering=1)
                 stack.callback(errlog.close)
             async with stack:
@@ -144,15 +209,38 @@ class McpStdioClient:
                 self._stack = stack
                 self._session = session
                 self._connection_generation += 1
+                self._record_lifecycle("session_ready")
                 ready.set_result(None)
                 await self._stop_requested.wait()
         except BaseException as exc:
+            failure = exc
             if not ready.done():
                 ready.set_exception(exc)
             elif not isinstance(exc, asyncio.CancelledError):
                 import logging
                 logging.getLogger(__name__).exception("MCP session lifecycle failed")
         finally:
+            requested = bool(self._stop_requested and self._stop_requested.is_set())
+            if failure is None:
+                reason = "requested" if requested else "transport_closed"
+            elif isinstance(failure, asyncio.CancelledError):
+                reason = "cancelled"
+            else:
+                reason = "failed"
+            self._record_lifecycle(
+                "session_ended",
+                reason=reason,
+                stop_requested=requested,
+                error_type=type(failure).__name__ if failure else None,
+                error=str(failure) if failure else None,
+                traceback=(
+                    "".join(traceback.format_exception(type(failure), failure, failure.__traceback__))[-12000:]
+                    if failure and not isinstance(failure, asyncio.CancelledError)
+                    else None
+                ),
+            )
+            if not requested:
+                self._restart_requires_explicit = True
             self._session = None
             self._stack = None
 
@@ -192,7 +280,10 @@ class McpStdioClient:
         if self._session is None:
             raise RuntimeError("MCP server is not running.")
         started = time.perf_counter()
-        lock = self._exclusive_call_lock if exclusive else self._call_semaphore
+        # Runtime tools redirect process-global stdout and access vendor
+        # hardware libraries. Overlapping calls can corrupt the JSON-RPC
+        # stream even when each individual tool is read-only.
+        lock = self._exclusive_call_lock
         async with lock:
             acquired = time.perf_counter()
             timeout = (
