@@ -47,6 +47,7 @@ from backend.agent_tools import (
 from backend.mcp_client import McpStdioClient
 from backend.recorder import RunRecorder
 from backend.runtime_utils import websocket_closed_ok
+from backend.ai_provider import MODEL_ATTACHMENTS_KEY
 from backend.server import CockpitApp, exception_diagnostic, parse_next_guide_declaration
 
 
@@ -958,6 +959,76 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(arguments["capture_source"], "pause_streamer")
         self.assertIn("capture_source", overrides)
+
+    def test_agent_streamer_frame_uses_managed_compact_image_transport(self) -> None:
+        app = object.__new__(CockpitApp)
+
+        arguments, overrides = app.agent_tool_arguments(
+            "visualizer_frame",
+            {
+                "visualizer": "streamer",
+                "image_format": "png",
+                "include_base64": True,
+                "output_path": "inspection/frame.png",
+            },
+        )
+
+        self.assertFalse(arguments["include_base64"])
+        self.assertEqual(arguments["image_format"], "jpg")
+        self.assertEqual(arguments["image_quality"], 82)
+        self.assertEqual(arguments["max_width"], 1280)
+        self.assertEqual(arguments["max_height"], 1280)
+        self.assertEqual(arguments["output_path"], "inspection/frame.jpg")
+        self.assertIn("include_base64", overrides)
+
+    def test_visualizer_capture_path_becomes_one_shot_model_image(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            captures = root / "captures"
+            captures.mkdir()
+            source = captures / "frame.jpg"
+            source.write_bytes(b"jpeg-bytes")
+            app = object.__new__(CockpitApp)
+            app.recorder = RunRecorder(root / "runs")
+            app.config = SimpleNamespace(captures_dir=str(captures))
+            result = {
+                "content": [{"type": "text", "text": json.dumps({
+                    "ok": True,
+                    "frame_available": True,
+                    "visualizer": "streamer",
+                    "frame_source": "snapshot",
+                    "format": "jpg",
+                    "mime_type": "image/jpeg",
+                    "shape": [100, 120, 3],
+                    "path": str(source),
+                })}],
+            }
+
+            event_result, model_result, attachments = app.prepare_visual_tool_result_for_model(
+                "visualizer_frame", {}, result
+            )
+
+            self.assertNotIn("base64", json.dumps(event_result))
+            self.assertEqual(len(attachments), 1)
+            self.assertEqual(attachments[0]["bytes"], len(b"jpeg-bytes"))
+            self.assertIn(MODEL_ATTACHMENTS_KEY, model_result)
+            self.assertTrue((app.recorder.run_dir / attachments[0]["artifact"]["path"]).is_file())
+
+    def test_unavailable_visualizer_frame_is_not_treated_as_attachment_failure(self) -> None:
+        app = object.__new__(CockpitApp)
+        result = {
+            "ok": False,
+            "frame_available": False,
+            "reason": "No current streamer frame.",
+        }
+
+        event_result, model_result, attachments = app.prepare_visual_tool_result_for_model(
+            "visualizer_frame", {}, result
+        )
+
+        self.assertIs(event_result, result)
+        self.assertIs(model_result, result)
+        self.assertEqual(attachments, [])
 
     def test_melting_goal_rejects_temperature_only_substitute(self) -> None:
         app = object.__new__(CockpitApp)

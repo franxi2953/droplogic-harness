@@ -35,6 +35,8 @@ from backend.ai_provider import (
     decode_response_event_stream,
     enforce_chat_payload_budget,
     enforce_model_payload_budget,
+    image_wire_chars,
+    model_context_budget_chars,
     extract_chat_reasoning,
     is_retryable_provider_stream_error,
     normalized_provider_attempt_limit,
@@ -324,6 +326,35 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
         self.assertEqual(provider.context_chars_per_token(), 2.0)
         self.assertEqual(metrics["context_estimator_calibration_skipped"], "image_input")
+
+    def test_image_bytes_are_not_counted_as_text_context(self) -> None:
+        payload = {
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "inspect this frame"},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64," + "x" * 200_000},
+                ],
+            }],
+        }
+
+        self.assertGreater(image_wire_chars(payload), 200_000)
+        self.assertLess(model_context_budget_chars(payload, 4.0), 25_000)
+
+    def test_context_budget_keeps_compact_one_shot_image(self) -> None:
+        config = AiConfig(active_profile="codex", max_context_tokens=20_000)
+        payload = {
+            "model": "gpt-5.6-sol",
+            "instructions": "x" * 2_000,
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "data:image/jpeg;base64," + "x" * 200_000}],
+            }],
+            "tools": [],
+        }
+
+        self.assertIsNone(enforce_model_payload_budget(payload, config, chars_per_token=4.0))
+        self.assertIn("data:image/jpeg;base64,", payload["input"][0]["content"][0]["image_url"])
 
     def test_calibrated_budget_avoids_early_compaction_but_keeps_hard_limit(self) -> None:
         provider = AiProvider(AiConfig(active_profile="codex", max_context_tokens=122_000))

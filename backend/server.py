@@ -22,6 +22,9 @@ from typing import Any
 
 import websockets
 
+AGENT_VISUALIZER_MAX_DIMENSION = 1280
+AGENT_VISUALIZER_JPEG_QUALITY = 82
+
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
@@ -480,6 +483,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             restart_requires_explicit = self.mcp.restart_requires_explicit
         except Exception:
             restart_requires_explicit = False
+        try:
+            lifecycle_status = self.mcp.lifecycle_status
+        except Exception:
+            lifecycle_status = None
         return {
             "run_id": recorder.run_id,
             "runs": recorder.list_runs(),
@@ -492,7 +499,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "connection_generation": connection_generation,
                 "stale_transport_count": stale_transport_count,
                 "restart_requires_explicit": restart_requires_explicit,
-                "lifecycle": self.mcp.lifecycle_status,
+                "lifecycle": lifecycle_status,
             },
             "ai": self.ai.status(),
             "speech": {
@@ -5634,12 +5641,60 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         call_arguments = dict(arguments or {})
         overrides: dict[str, Any] = {}
         if tool == "visualizer_frame":
-            if call_arguments.get("include_base64") is not True:
-                call_arguments["include_base64"] = True
-                overrides["include_base64"] = True
-            if not call_arguments.get("image_format"):
-                call_arguments["image_format"] = "png"
-                overrides["image_format"] = "png"
+            requested_base64 = call_arguments.get("include_base64")
+            call_arguments["include_base64"] = False
+            if requested_base64 is not False:
+                overrides["include_base64"] = {
+                    "from": requested_base64,
+                    "to": False,
+                    "reason": "The dashboard reads the managed capture path instead of carrying image bytes through MCP JSON.",
+                }
+            visualizer = str(call_arguments.get("visualizer") or "matrix").strip().lower()
+            image_format = str(call_arguments.get("image_format") or "png").strip().lower().lstrip(".")
+            if visualizer == "streamer" and image_format not in {"jpg", "jpeg"}:
+                overrides["image_format"] = {
+                    "from": image_format,
+                    "to": "jpg",
+                    "reason": "Microscope frames compress far more efficiently as JPEG for model vision.",
+                }
+                image_format = "jpg"
+            call_arguments["image_format"] = image_format
+            for dimension in ("max_width", "max_height"):
+                requested = parse_optional_float(call_arguments.get(dimension))
+                if requested is None or requested > AGENT_VISUALIZER_MAX_DIMENSION:
+                    call_arguments[dimension] = AGENT_VISUALIZER_MAX_DIMENSION
+                    overrides[dimension] = {
+                        "from": requested,
+                        "to": AGENT_VISUALIZER_MAX_DIMENSION,
+                        "reason": "Bound model-vision transfer size while retaining inspection detail.",
+                    }
+            if image_format in {"jpg", "jpeg"}:
+                requested_quality = parse_optional_float(call_arguments.get("image_quality"))
+                if requested_quality is None or requested_quality > AGENT_VISUALIZER_JPEG_QUALITY:
+                    call_arguments["image_quality"] = AGENT_VISUALIZER_JPEG_QUALITY
+                    overrides["image_quality"] = {
+                        "from": requested_quality,
+                        "to": AGENT_VISUALIZER_JPEG_QUALITY,
+                        "reason": "Use a visually faithful but compact model attachment.",
+                    }
+            output_path = str(call_arguments.get("output_path") or "").strip()
+            suffix = ".jpg" if image_format in {"jpg", "jpeg"} else f".{image_format}"
+            if output_path:
+                normalized_path = str(Path(output_path).with_suffix(suffix)).replace("\\", "/")
+                if normalized_path != output_path:
+                    overrides["output_path"] = {
+                        "from": output_path,
+                        "to": normalized_path,
+                        "reason": "Keep the saved filename extension consistent with the encoded image.",
+                    }
+                output_path = normalized_path
+            else:
+                output_path = f"dashboard_model_frames/{uuid.uuid4().hex}{suffix}"
+                overrides["output_path"] = {
+                    "to": output_path,
+                    "reason": "Provide a managed file path so MCP does not return inline base64.",
+                }
+            call_arguments["output_path"] = output_path
         if tool == "plan_move":
             if call_arguments.get("background") is not True:
                 call_arguments["background"] = True
@@ -5751,7 +5806,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if tool != "visualizer_frame":
             return result, result, []
         frame = compact_tool_payload(result)
-        if not isinstance(frame, dict) or not isinstance(frame.get("base64"), str):
+        if not isinstance(frame, dict):
+            return result, result, []
+        if frame.get("ok") is False or frame.get("frame_available") is False:
+            return result, result, []
+        if not frame.get("base64") and not frame.get("path"):
             return result, result, []
 
         artifact, image_bytes = self.write_visualizer_artifact(frame, arguments)
@@ -5779,7 +5838,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "type": "input_image",
                     "label": visualizer_attachment_label(frame, artifact),
                     "mime_type": frame.get("mime_type") or "image/png",
-                    "base64": frame["base64"],
+                    "base64": base64.b64encode(image_bytes).decode("ascii"),
                     "artifact": artifact,
                 }
             ]
@@ -5795,10 +5854,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return event_result, model_result, attachment_details
 
     def write_visualizer_artifact(self, frame: dict[str, Any], arguments: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
-        try:
-            image_bytes = base64.b64decode(str(frame.get("base64") or ""), validate=True)
-        except Exception as exc:
-            raise ValueError("visualizer_frame returned invalid base64") from exc
+        inline_base64 = frame.get("base64")
+        if isinstance(inline_base64, str) and inline_base64:
+            try:
+                image_bytes = base64.b64decode(inline_base64, validate=True)
+            except Exception as exc:
+                raise ValueError("visualizer_frame returned invalid base64") from exc
+        else:
+            source_path = Path(str(frame.get("path") or "")).expanduser()
+            if not source_path.is_absolute():
+                raise ValueError("visualizer_frame returned neither inline image bytes nor an absolute managed capture path")
+            source_path = source_path.resolve()
+            allowed_roots = allowed_artifact_roots(
+                self.recorder.runs_dir.resolve(),
+                self.recorder.run_dir.resolve(),
+                getattr(self.config, "captures_dir", None),
+            )
+            if not any(path_is_relative_to(source_path, root) for root in allowed_roots):
+                raise ValueError("visualizer_frame capture path is outside configured artifact roots")
+            if not source_path.is_file():
+                raise ValueError("visualizer_frame capture path does not exist")
+            image_bytes = source_path.read_bytes()
         digest = hashlib.sha256(image_bytes).hexdigest()
         visualizer = safe_filename(str(frame.get("visualizer") or arguments.get("visualizer") or "visualizer"))
         source = safe_filename(str(frame.get("frame_source") or arguments.get("frame_source") or "snapshot"))

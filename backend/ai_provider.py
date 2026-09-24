@@ -49,6 +49,7 @@ CHAT_TRANSCRIPT_RECENT_MESSAGES = 10
 DEFAULT_CONTEXT_CHARS_PER_TOKEN = 2.0
 MIN_CONTEXT_CHARS_PER_TOKEN = 1.0
 MAX_CONTEXT_CHARS_PER_TOKEN = 6.0
+IMAGE_CONTEXT_TOKEN_BUDGET = 4_096
 CONTEXT_CALIBRATION_SAFETY_FACTOR = 0.95
 CONTEXT_CALIBRATION_WINDOW = 7
 CONTEXT_CALIBRATION_MIN_UPWARD_SAMPLES = 3
@@ -290,13 +291,14 @@ def enforce_model_payload_budget(
         return None
     chars_per_token = normalized_context_chars_per_token(chars_per_token)
     request_limit = max(1, int(token_limit * chars_per_token))
-    before = encoded_json_length(payload)
+    before_wire = encoded_json_length(payload)
+    before = model_context_budget_chars(payload, chars_per_token)
     if before <= request_limit:
         return None
 
     fixed_payload = dict(payload)
     fixed_payload[items_key] = []
-    fixed_chars = encoded_json_length(fixed_payload)
+    fixed_chars = model_context_budget_chars(fixed_payload, chars_per_token)
     item_limit = request_limit - fixed_chars
     if item_limit < 4_000:
         raise RuntimeError(
@@ -316,7 +318,8 @@ def enforce_model_payload_budget(
     # the ceiling and compacting again on the very next round.
     target_item_limit = max(4_000, int(request_limit * 0.70) - fixed_chars)
     removed_messages = compact_chat_transcript(items, max_chars=target_item_limit)
-    after = encoded_json_length(payload)
+    after_wire = encoded_json_length(payload)
+    after = model_context_budget_chars(payload, chars_per_token)
     if after > request_limit:
         raise RuntimeError(
             "Dashboard could not fit the request within the configured AI context budget. "
@@ -333,6 +336,8 @@ def enforce_model_payload_budget(
         "estimated_tokens_after": estimate_tokens_from_chars(after, chars_per_token),
         "estimated_chars_before": before,
         "estimated_chars_after": after,
+        "wire_chars_before": before_wire,
+        "wire_chars_after": after_wire,
         "request_char_limit": request_limit,
         "message_char_limit": item_limit,
         "target_request_chars": int(request_limit * 0.70),
@@ -515,9 +520,12 @@ class AiProvider:
         """Use one estimator for preflight, UI telemetry and later requests."""
         request_chars = encoded_json_length(payload)
         chars_per_token = self.context_chars_per_token()
-        estimated_tokens = estimate_tokens_from_chars(request_chars, chars_per_token)
+        context_budget_chars = model_context_budget_chars(payload, chars_per_token)
+        estimated_tokens = estimate_tokens_from_chars(context_budget_chars, chars_per_token)
         measured_tokens = measured_context_tokens(metrics)
         metrics["request_chars"] = request_chars
+        metrics["context_budget_chars"] = context_budget_chars
+        metrics["image_wire_chars"] = image_wire_chars(payload)
         metrics["estimated_context_tokens"] = estimated_tokens
         metrics["context_estimator_chars_per_token"] = round(chars_per_token, 4)
         metrics["context_token_limit"] = effective_context_token_limit(self.config)
@@ -3354,6 +3362,46 @@ def count_input_images(payload: Any) -> int:
     if isinstance(payload, list):
         return sum(count_input_images(item) for item in payload)
     return 0
+
+
+def image_wire_chars(payload: Any) -> int:
+    """Return encoded image payload characters carried on the provider wire."""
+    if isinstance(payload, dict):
+        total = 0
+        if payload.get("type") == "input_image":
+            image_url = payload.get("image_url")
+            if isinstance(image_url, str) and image_url.startswith("data:image/"):
+                total += len(image_url)
+        return total + sum(image_wire_chars(value) for value in payload.values())
+    if isinstance(payload, list):
+        return sum(image_wire_chars(item) for item in payload)
+    return 0
+
+
+def redact_image_wire_payload(payload: Any) -> Any:
+    """Copy a payload while replacing inline image bytes with compact metadata."""
+    if isinstance(payload, dict):
+        copy = {key: redact_image_wire_payload(value) for key, value in payload.items()}
+        if copy.get("type") == "input_image":
+            image_url = copy.get("image_url")
+            if isinstance(image_url, str) and image_url.startswith("data:image/"):
+                mime = image_url.partition(";")[0].removeprefix("data:") or "image"
+                copy["image_url"] = f"[{mime} bytes delivered as image input]"
+        return copy
+    if isinstance(payload, list):
+        return [redact_image_wire_payload(item) for item in payload]
+    return payload
+
+
+def model_context_budget_chars(
+    payload: Any,
+    chars_per_token: float = DEFAULT_CONTEXT_CHARS_PER_TOKEN,
+) -> int:
+    """Estimate multimodal context without treating base64 as natural-language text."""
+    ratio = normalized_context_chars_per_token(chars_per_token)
+    image_count = count_input_images(payload)
+    text_and_structure = encoded_json_length(redact_image_wire_payload(payload))
+    return text_and_structure + int(image_count * IMAGE_CONTEXT_TOKEN_BUDGET * ratio)
 
 
 def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
