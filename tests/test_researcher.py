@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import time
@@ -19,7 +20,14 @@ from backend.config import CockpitConfig, AiProfile, load_config
 from backend.researcher import ResearcherBridge, resolve_settings
 from researcher.service import Runtime, handler
 from researcher.harness import Harness, NativeEvents
-from scripts.start_researcher import DockerCommandError, _credential_session_failure, exported_config, mount_args
+from scripts.start_researcher import (
+    DockerCommandError,
+    _credential_session_failure,
+    _docker_without_credential_helper,
+    exported_config,
+    mount_args,
+    resolve_docker_executable,
+)
 
 
 class ResearcherTests(unittest.TestCase):
@@ -41,6 +49,35 @@ class ResearcherTests(unittest.TestCase):
         )
         self.assertTrue(_credential_session_failure(error))
         self.assertFalse(_credential_session_failure(DockerCommandError(["info"], 1, stderr="daemon is not running")))
+
+    def test_docker_executable_prefers_path(self):
+        with patch("scripts.start_researcher.shutil.which", return_value="/usr/local/bin/docker"):
+            self.assertEqual(resolve_docker_executable(), "/usr/local/bin/docker")
+
+    def test_docker_executable_finds_standard_windows_install(self):
+        expected = Path(r"C:\Program Files") / "Docker" / "Docker" / "resources" / "bin" / "docker.exe"
+        with (
+            patch("scripts.start_researcher.shutil.which", return_value=None),
+            patch("scripts.start_researcher.sys.platform", "win32"),
+            patch.dict("scripts.start_researcher.os.environ", {"ProgramFiles": r"C:\Program Files"}, clear=True),
+            patch("scripts.start_researcher.Path.is_file", autospec=True, side_effect=lambda path: path == expected),
+        ):
+            self.assertEqual(resolve_docker_executable(), str(expected))
+
+    def test_docker_executable_returns_none_when_absent(self):
+        with (
+            patch("scripts.start_researcher.shutil.which", return_value=None),
+            patch("scripts.start_researcher.sys.platform", "darwin"),
+        ):
+            self.assertIsNone(resolve_docker_executable())
+
+    def test_clean_docker_environment_uses_resolved_executable(self):
+        result = SimpleNamespace(returncode=0, stdout="npipe:////./pipe/dockerDesktopLinuxEngine\n", stderr="")
+        with patch("scripts.start_researcher.subprocess.run", return_value=result) as run:
+            env, config_dir = _docker_without_credential_helper({}, r"C:\Docker\docker.exe")
+        self.addCleanup(shutil.rmtree, config_dir, True)
+        self.assertEqual(run.call_args.args[0][0], r"C:\Docker\docker.exe")
+        self.assertEqual(env["DOCKER_HOST"], "npipe:////./pipe/dockerDesktopLinuxEngine")
 
     def test_persistence_idempotence_and_cross_run_isolation(self):
         self.runtime.submit(self.body())

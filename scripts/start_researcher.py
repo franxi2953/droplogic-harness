@@ -34,11 +34,34 @@ def _credential_session_failure(error: DockerCommandError) -> bool:
     return "error getting credentials" in text or "logon session does not exist" in text
 
 
-def _docker_without_credential_helper(base_env):
+def resolve_docker_executable():
+    """Find Docker without requiring a newly opened Windows shell."""
+    executable = shutil.which("docker")
+    if executable:
+        return executable
+
+    if sys.platform == "win32":
+        candidates = []
+        for variable in ("ProgramFiles", "ProgramW6432"):
+            root = os.environ.get(variable)
+            if root:
+                candidates.append(
+                    Path(root) / "Docker" / "Docker" / "resources" / "bin" / "docker.exe"
+                )
+        candidates.append(
+            Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _docker_without_credential_helper(base_env, docker_executable="docker"):
     """Return an env using the active Linux Desktop daemon without desktop.exe creds."""
     env = dict(base_env)
     context = subprocess.run(
-        ["docker", "context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}"],
+        [docker_executable, "context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}"],
         check=False,
         text=True,
         capture_output=True,
@@ -129,15 +152,20 @@ def main():
             digest.update(path.read_bytes())
     revision = digest.hexdigest()
     name = "droplogic-researcher-" + hashlib.sha256(str(COCKPIT_ROOT).encode()).hexdigest()[:10]
-    if shutil.which("docker") is None:
-        raise SystemExit("Results Analysis requires the Docker CLI, but `docker` is not on PATH for this process.")
+    docker_executable = resolve_docker_executable()
+    if docker_executable is None:
+        raise SystemExit(
+            "Results Analysis requires the Docker CLI. It was not found on PATH or in "
+            "Docker Desktop's standard installation directory. Start Docker Desktop, "
+            "then reopen PowerShell or add Docker's resources\\bin directory to PATH."
+        )
 
     docker_env = os.environ.copy()
 
     def docker(*args, capture=False, check=True, env=None):
         try:
             result = subprocess.run(
-                ["docker", *args], check=False, text=True, capture_output=capture,
+                [docker_executable, *args], check=False, text=True, capture_output=capture,
                 env=env or docker_env,
             )
         except OSError as exc:
@@ -185,7 +213,9 @@ def main():
             # Docker Desktop's credential helper can require an interactive Windows
             # logon session. Public base images do not need it, so retry without it.
             try:
-                clean_env, clean_config = _docker_without_credential_helper(docker_env)
+                clean_env, clean_config = _docker_without_credential_helper(
+                    docker_env, docker_executable
+                )
                 try:
                     docker("build", "--tag", image, str(context), capture=True, env=clean_env)
                 finally:
