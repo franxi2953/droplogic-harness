@@ -1466,7 +1466,7 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, run_id: str) -> None:
                 self.run_id = run_id
 
-            def open_run(self, run_id: str) -> "Recorder":
+            def open_run(self, run_id: str, remember_active: bool = True) -> "Recorder":
                 return Recorder(run_id)
 
             def append(self, event_type: str, **fields: object) -> dict[str, object]:
@@ -1488,6 +1488,24 @@ class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(appended["new-run"], [])
         self.assertEqual(appended["old-run"][0]["run_id"], "old-run")
         self.assertEqual(broadcasts, [])
+
+    async def test_background_event_does_not_change_remembered_active_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            old_run = RunRecorder(runs_dir)
+            active_run = RunRecorder(runs_dir)
+            app = object.__new__(CockpitApp)
+            app.recorder = active_run
+            app._event_wakeups = {}
+
+            async def broadcast(_event: dict[str, object]) -> None:
+                return None
+
+            app.broadcast_event = broadcast
+            await app.record_for_run(old_run.run_id, "researcher_task_finished", status="completed")
+
+            self.assertEqual(RunRecorder.remembered_run_id(runs_dir), active_run.run_id)
+            self.assertEqual(old_run.events_for_run(old_run.run_id)[-1]["type"], "researcher_task_finished")
 
 
 class EventWakeupGuideContinuityTests(unittest.TestCase):

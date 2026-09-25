@@ -1007,7 +1007,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         target_recorder = (
             self.recorder
             if target_run_id == self.recorder.run_id
-            else self.recorder.open_run(target_run_id)
+            else self.recorder.open_run(target_run_id, remember_active=False)
         )
         fields.setdefault("run_id", target_run_id)
         event = target_recorder.append(event_type, **fields)
@@ -4518,7 +4518,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         agent_recorder = (
             self._selected_recorder
             if target_run_id == self._selected_recorder.run_id
-            else self._selected_recorder.open_run(target_run_id)
+            else self._selected_recorder.open_run(target_run_id, remember_active=False)
         )
         recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
@@ -5128,7 +5128,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.broadcast_json({"type": "status", "status": self.status()})
 
     def _auxiliary_values(self, run_id: str) -> dict[str, str]:
-        run_dir = self._selected_recorder.open_run(run_id).run_dir
+        run_dir = self._selected_recorder.open_run(run_id, remember_active=False).run_dir
         report_dir = run_dir / "artifacts" / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
         return {

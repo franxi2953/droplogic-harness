@@ -20,7 +20,7 @@ def utc_now() -> str:
 
 
 class RunRecorder:
-    def __init__(self, runs_dir: Path, run_id: str | None = None):
+    def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True):
         self.runs_dir = runs_dir
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or self.new_run_id()
@@ -38,7 +38,8 @@ class RunRecorder:
         self._last_temperature_history_sample: dict[str, Any] | None = None
         if not run_id:
             self.write_run_metadata()
-        self.remember_active_run(self.run_id)
+        if remember_active:
+            self.remember_active_run(self.run_id)
 
     @staticmethod
     def new_run_id() -> str:
@@ -400,8 +401,8 @@ class RunRecorder:
         metadata["name"] = name.strip()
         self.write_metadata(metadata, run_dir)
 
-    def open_run(self, run_id: str) -> "RunRecorder":
-        return RunRecorder(self.runs_dir, run_id=run_id)
+    def open_run(self, run_id: str, remember_active: bool = True) -> "RunRecorder":
+        return RunRecorder(self.runs_dir, run_id=run_id, remember_active=remember_active)
 
     def _assert_safe_run_path(self, path: Path) -> None:
         root = self.runs_dir.resolve()
