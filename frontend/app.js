@@ -1481,6 +1481,7 @@ function syncSpeechConfig(speech) {
 }
 
 function render() {
+  window.ResultsAnalysis?.setDashboardModel(state.status?.ai?.active_profile || "");
   window.ResultsAnalysis?.setRun(state.selectedRunId || state.status?.run_id || "");
   setText("runId", state.status?.run_id || "-");
   setText("runIdAdvanced", state.status?.run_id || "-");
@@ -2279,7 +2280,7 @@ function renderAiProfilePicker() {
   const select = $("aiProfileSelect");
   if (!select) return;
   const ai = state.status?.ai || {};
-  const profiles = Array.isArray(ai.profiles) ? ai.profiles : [];
+  const profiles = Array.isArray(ai.profiles) ? [...ai.profiles].reverse() : [];
   const active = ai.active_profile || ai.profile?.id || "";
   const key = JSON.stringify(
     profiles.map((profile) => [

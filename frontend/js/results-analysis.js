@@ -5,6 +5,7 @@
   let source = 'run', folder = '', after = 0, online = false, polling = false;
   let fileGeneration = 0, previewGeneration = 0, pending = null;
   let models = [], lastFiles = '', lastJobs = '', lastModelSignature = '';
+  let dashboardModel = '', modelOverridden = false;
   let runningTask = null, pendingTasks = 0;
   let goal = {text: '', status: 'none', updated: null};
   const drafts = new Map();
@@ -56,6 +57,21 @@
     if (active) { loadFiles(); poll(); }
   }
   function setActive(value) { active = value; if (value) { loadFiles(); poll(); } }
+  function preferredModel(defaultProfile) {
+    const current = $('analysisModel').value;
+    if (modelOverridden && models.some(p => p.id === current && p.configured)) return current;
+    return models.find(p => p.id === dashboardModel && p.configured)?.id
+      || models.find(p => p.configured)?.id
+      || defaultProfile;
+  }
+  function setDashboardModel(id) {
+    if (id === dashboardModel) return;
+    dashboardModel = id || '';
+    modelOverridden = false;
+    const preferred = preferredModel('');
+    if (preferred) $('analysisModel').value = preferred;
+    controls();
+  }
   function controls() {
     const configured = models.some(p => p.id === $('analysisModel').value && p.configured);
     const hasPrompt = Boolean($('analysisPrompt').value.trim());
@@ -85,11 +101,11 @@
       online = true;
       $('analysisConnection').textContent = 'Researcher online';
       $('analysisConnection').classList.add('online');
-      models = status.profiles;
+      models = [...status.profiles].reverse();
       const signature = JSON.stringify([models, status.permissions]);
       if (signature !== lastModelSignature) {
         lastModelSignature = signature;
-        const model = $('analysisModel').value || saved('model') || status.default_profile;
+        const model = preferredModel(status.default_profile);
         $('analysisModel').replaceChildren(...models.map(p => {
           const harness = p.harness === 'claude' ? 'Claude Code' : p.harness === 'codex' ? 'Codex' : '';
           const option = new Option(p.label + (harness ? ' · ' + harness : '') + (p.configured ? '' : ' · unconfigured'), p.id);
@@ -350,7 +366,7 @@
   $('analysisRefresh').onclick = () => { lastFiles = ''; loadFiles(); poll(); };
   $('analysisNewSession').onclick = async () => { await newSession(); poll(); };
   $('analysisSession').onchange = () => { session = $('analysisSession').value; generation++; persist('session.' + run, session); conversationReset(); poll(); };
-  $('analysisModel').onchange = () => { persist('model', $('analysisModel').value); controls(); };
+  $('analysisModel').onchange = () => { modelOverridden = true; controls(); };
   $('analysisPermission').onchange = () => { persist('permission', $('analysisPermission').value); controls(); };
   $('analysisSetGoal').onclick = () => updateGoal('set');
   $('analysisToggleGoal').onclick = () => updateGoal(goal.status === 'paused' ? 'resume' : 'pause');
@@ -363,6 +379,6 @@
   document.addEventListener('click', e => document.querySelectorAll('.menu-category[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('button')) d.open = false; }));
   document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('.menu-category[open]').forEach(d => d.open = false); });
   setInterval(() => { if (active && !document.hidden) poll(); }, 2000);
-  window.ResultsAnalysis = {setRun, setActive, notification};
+  window.ResultsAnalysis = {setRun, setActive, setDashboardModel, notification};
   renderGoal(); controls();
 })();
