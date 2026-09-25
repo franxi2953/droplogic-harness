@@ -60,6 +60,7 @@ if __package__ in {None, ""}:
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.reporting import generate_run_report
     from backend.researcher import ResearcherBridge, tools as researcher_tools
+    from backend.run_notes import execute as execute_run_note, tools as run_note_tools
     from backend.tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -103,6 +104,7 @@ else:
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .reporting import generate_run_report
     from .researcher import ResearcherBridge, tools as researcher_tools
+    from .run_notes import execute as execute_run_note, tools as run_note_tools
     from .tool_payloads import (
         compact_tool_payload,
         mark_failed_mcp_payload,
@@ -4545,6 +4547,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="agent",
                 )
             tools.extend(report_tools())
+            tools.extend(run_note_tools())
             if self.config.researcher.get("enabled"):
                 tools.extend(researcher_tools())
             # These are dashboard orchestration tools, deliberately kept
@@ -4576,6 +4579,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             agent_continuity_state: dict[str, Any] = {}
 
             async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+                if tool in {"run_note_list", "run_note_read", "run_note_write"}:
+                    call_event = await self.record("dashboard_tool_call", tool=tool, arguments=arguments, via="agent")
+                    try:
+                        result = await asyncio.to_thread(execute_run_note, agent_recorder.run_dir, target_run_id, tool, arguments)
+                    except (ValueError, OSError, UnicodeError) as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    await self.record("dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
+                                      call_event_id=call_event.get("t"), via="agent")
+                    return result
                 if tool == "researcher_submit":
                     call_event = await self.record("dashboard_tool_call", tool=tool, arguments=arguments, via="agent")
                     try:

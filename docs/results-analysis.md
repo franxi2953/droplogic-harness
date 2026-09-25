@@ -44,6 +44,13 @@ the container: these permissions do not provide secret isolation from agent code
 | `/runs` | `researcher.runs_dir` | Read/write, shared across analysis sessions |
 | `/config/config.toml` | Generated private AI configuration | Read-only |
 
+The Dashboard control agent can create and revise Markdown notes with
+`run_note_list`, `run_note_read`, and `run_note_write`. Notes are scoped to the
+current experiment at `runs/<run_id>/notes/` on the host and available to the
+researcher at `/sources/dashboard/<run_id>/notes/`. Updates require the revision
+from `run_note_read`, so a later correction does not silently overwrite an
+intervening change. Notes are context for analysis, not measurement data.
+
 Each analysis session has `session.json`, `workspace/`, and `artifacts/` beneath
 `/runs/<session_id>`. Conversations, tool events, model metadata and accepted
 requests live in `/runs/.researcher.sqlite3` with SQLite WAL persistence. These
