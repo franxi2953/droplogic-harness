@@ -23,6 +23,129 @@ LIVE_DASHBOARD_SCENE_TIMEOUT_SECONDS = 2.0
 
 
 class LiveSnapshotMixin:
+    _BOXMINI_INITIALIZATION_PHASES = (
+        ("BOXMini initialization started", 5, "Starting BoxMini initialization"),
+        ("Initializing serial connections", 18, "Initializing serial connections"),
+        ("Serial connections initialized successfully", 28, "Serial connections ready"),
+        ("Electrode matrix initialized", 42, "Initializing electrode matrix"),
+        ("XY Stage initialized", 54, "Initializing XY stage"),
+        ("Camera initialized", 64, "Initializing camera"),
+        ("Microscope initialized", 73, "Initializing microscope"),
+        ("Light initialized", 81, "Initializing lights"),
+        ("Front panel initialized", 86, "Initializing front panel"),
+        ("MatrixVisualizer initialized", 91, "Initializing matrix visualizer"),
+        ("StreamerVisualizer initialized", 95, "Initializing live streamer"),
+        ("BOXMini initialized successfully", 100, "BoxMini initialized successfully"),
+    )
+
+    async def _broadcast_initialization_progress(self, *, tool: str, status: str, percent: int, phase: str, message: str | None = None) -> None:
+        """Send ephemeral hardware initialization progress to connected dashboards.
+
+        DropLogic emits the authoritative phase messages through its logger.  The
+        dashboard tails the MCP stderr log while the synchronous MCP call is in
+        flight, so the progress bar reflects real initialization work without
+        adding a second hardware protocol or persisting noisy log lines.
+        """
+        try:
+            await self.broadcast_json({
+                "type": "initialization_progress",
+                "tool": tool,
+                "status": status,
+                "percent": int(max(0, min(100, percent))),
+                "phase": phase,
+                "message": message or phase,
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            # Progress is observational only and must never turn a successful
+            # hardware call into a failed tool result.
+            return
+
+    async def _tail_initialization_progress(self, tool: str) -> None:
+        path_value = getattr(self.mcp, "errlog_path", None)
+        if not path_value:
+            return
+        path = Path(path_value)
+        try:
+            offset = path.stat().st_size if path.exists() else 0
+        except OSError:
+            offset = 0
+        seen: set[str] = set()
+        await self._broadcast_initialization_progress(
+            tool=tool, status="starting", percent=2,
+            phase="Starting BoxMini initialization…",
+        )
+        try:
+            while True:
+                try:
+                    with path.open("rb") as handle:
+                        handle.seek(offset)
+                        payload = handle.read()
+                        offset = handle.tell()
+                except OSError:
+                    payload = b""
+                if payload:
+                    for raw_line in payload.decode("utf-8", errors="replace").splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        for marker, percent, phase in self._BOXMINI_INITIALIZATION_PHASES:
+                            if marker in line and marker not in seen:
+                                seen.add(marker)
+                                await self._broadcast_initialization_progress(
+                                    tool=tool, status="loading", percent=percent,
+                                    phase=phase, message=line,
+                                )
+                                break
+                await asyncio.sleep(0.08)
+        except asyncio.CancelledError:
+            raise
+
+    async def _finish_initialization_progress(self, tool: str, result: Any) -> None:
+        nested = result.get("result") if isinstance(result, dict) else None
+        failed = isinstance(result, dict) and (
+            result.get("ok") is False or result.get("error")
+            or (isinstance(nested, dict) and (nested.get("ok") is False or nested.get("error")))
+        )
+        if failed:
+            phase = str(
+                result.get("error")
+                or (nested.get("error") if isinstance(nested, dict) else None)
+                or "BoxMini initialization failed"
+            )
+            await self._broadcast_initialization_progress(
+                tool=tool, status="error", percent=0, phase=phase,
+            )
+        else:
+            await self._broadcast_initialization_progress(
+                tool=tool, status="success", percent=100,
+                phase="BoxMini initialized successfully",
+            )
+
+    async def _call_mcp_timed_with_initialization_progress(
+        self, tool: str, arguments: dict[str, Any], *, timeout_seconds: float | None = None
+    ) -> tuple[Any, dict[str, float]]:
+        progress_task = None
+        if tool in {"load_system", "restart_system"}:
+            progress_task = asyncio.create_task(self._tail_initialization_progress(tool))
+        try:
+            result, timing = await self.mcp.call_tool_timed(
+                tool, arguments, read_timeout_seconds=timeout_seconds,
+            )
+            if progress_task is not None:
+                await self._finish_initialization_progress(tool, {"ok": True, "result": result})
+            return result, timing
+        except Exception as exc:
+            if progress_task is not None:
+                await self._finish_initialization_progress(tool, {"ok": False, "error": str(exc)})
+            raise
+        finally:
+            if progress_task is not None:
+                progress_task.cancel()
+                try:
+                    await progress_task
+                except asyncio.CancelledError:
+                    pass
     def streamer_snapshots_requested(self) -> bool:
         clients = getattr(self, "_streamer_snapshot_clients", None)
         if clients is not None:
@@ -490,20 +613,20 @@ class LiveSnapshotMixin:
         via: str = "automatic",
     ) -> dict[str, Any]:
         try:
-            result, timing = await self.mcp.call_tool_timed(
-                tool,
-                arguments or {},
-                read_timeout_seconds=timeout_seconds,
+            result, timing = await self._call_mcp_timed_with_initialization_progress(
+                tool, arguments or {}, timeout_seconds=timeout_seconds,
             )
-            return {
+            payload = {
                 "ok": True,
                 "result": result,
                 "dashboard_timing": timing,
                 "provenance": tool_provenance({"via": via}),
             }
+            return payload
         except Exception as exc:
-            return {"ok": False, "error": str(exc),
-                    "provenance": tool_provenance({"via": via})}
+            payload = {"ok": False, "error": str(exc),
+                       "provenance": tool_provenance({"via": via})}
+            return payload
 
     async def safe_dashboard_scene(
         self,

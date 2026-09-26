@@ -2620,10 +2620,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                 call_event_id=event.get("t"),
                             )
                         else:
-                            result, mcp_timing = await self.mcp.call_tool_timed(
+                            result, mcp_timing = await self._call_mcp_timed_with_initialization_progress(
                                 actual_tool,
                                 actual_arguments,
-                                read_timeout_seconds=self.dashboard_user_tool_timeout_seconds(
+                                timeout_seconds=self.dashboard_user_tool_timeout_seconds(
                                     actual_tool,
                                     actual_arguments,
                                 ),
@@ -5281,6 +5281,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         if tool == "planning_job_status":
             return await self.call_agent_planning_job_status(call_arguments)
+
+        if tool in {"load_system", "restart_system"}:
+            result, _timing = await self._call_mcp_timed_with_initialization_progress(
+                tool, call_arguments,
+                timeout_seconds=self.dashboard_user_tool_timeout_seconds(tool, call_arguments),
+            )
+            return result
 
         if tool != "execution_wait_status":
             return await self.mcp.call_tool(tool, call_arguments)
