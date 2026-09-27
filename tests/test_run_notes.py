@@ -55,8 +55,11 @@ class RunNoteTests(unittest.TestCase):
         self.assertEqual(external.read_text(encoding="utf-8"), "private")
 
     def test_tools_expose_list_read_write(self):
-        self.assertEqual({tool["name"] for tool in tools()},
+        catalog = tools()
+        self.assertEqual({tool["name"] for tool in catalog},
                          {"run_note_list", "run_note_read", "run_note_write"})
+        write = next(tool for tool in catalog if tool["name"] == "run_note_write")
+        self.assertIn("Exceptional handoff note", write["description"])
 
 
 if __name__ == "__main__":

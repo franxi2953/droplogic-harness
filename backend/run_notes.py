@@ -19,7 +19,7 @@ def tools():
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run_note_read", "description": "Read a note and its revision before editing it.",
          "inputSchema": {"type": "object", "properties": {"name": name}, "required": ["name"]}},
-        {"name": "run_note_write", "description": "Save a brief, optional handoff note for later analysis, not a tool log or progress diary. Only record material facts or corrections that are hard to recover from the run record. For an existing note, read it first and pass its revision.",
+        {"name": "run_note_write", "description": "Exceptional handoff note, not routine logging. Use only when the user asks or essential information cannot be recovered from the saved run request, tools, and events. Keep it to a few factual lines; never use as a plan, progress diary, or debug log. Read an existing note before updating it.",
          "inputSchema": {"type": "object", "properties": {"name": name, "content": {"type": "string", "description": "Complete concise Markdown note; a few factual lines, with units and planned/actual status where relevant."},
                                                    "expected_revision": {"type": "string", "description": "For a new note, omit or use an empty string. To update an existing note, use the exact revision from run_note_read."}},
                          "required": ["name", "content"]}},

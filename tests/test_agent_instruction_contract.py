@@ -45,10 +45,19 @@ class AgentInstructionContractTests(unittest.TestCase):
     def test_run_notes_are_optional_brief_handoffs(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
 
-        self.assertIn("Run notes are optional short handoffs", instructions)
-        self.assertIn("the dashboard already saves the full event trace", instructions)
+        self.assertIn("Run notes are exceptional", instructions)
+        self.assertIn("By default do not list, read, or write notes", instructions)
+        self.assertIn("if the user explicitly asks", instructions)
         self.assertIn("Do not delay the protocol", instructions)
         self.assertIn("do not restate the plan, status, or tool result every round", instructions)
+
+    def test_dashboard_guide_matches_exceptional_notes_policy(self) -> None:
+        from pathlib import Path
+
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        self.assertIn("notes are **exceptional**", guide)
+        self.assertIn("Default to no note calls", guide)
+        self.assertIn("user explicitly asks", guide)
 
 
 if __name__ == "__main__":
