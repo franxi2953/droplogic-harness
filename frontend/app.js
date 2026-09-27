@@ -3754,7 +3754,7 @@ function renderInitializationState() {
   setText("matrixInitializationTitle", loaded === false && !pending ? "Initialize BoxMini to proceed with the plan" : title);
   setText("matrixInitializationDetail", detail);
   const panel = $("systemInitializationState");
-  if (panel) panel.hidden = loaded === true && !preview && !needsRestore;
+  if (panel) panel.hidden = loaded === true && !pending && !restoring && !needsRestore;
   setText("systemInitializationTitle", title);
   setText("systemInitializationDetail", detail);
   for (const prefix of ["matrixInitialization", "systemInitialization"]) {

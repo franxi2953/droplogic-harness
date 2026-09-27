@@ -69,6 +69,16 @@ try {
     const steady = results.timings.slice(1).sort((a,b) => a-b);
     assert.ok(steady[Math.floor(steady.length / 2)] < 50, 'median live redraw blocks >50ms');
   }
+  await page.evaluate(() => {
+    state.status = { ...(state.status || {}), mcp: { running: true } };
+    state.live = { runtime: { system: { loaded: true }, experiment_state: { restore_required: false } },
+      scene: { available: true, recovery_preview: true } };
+    state.initializationPending = false;
+    state.restorationPending = false;
+    renderInitializationState();
+  });
+  assert.equal(await page.locator('#systemInitializationState').isVisible(), false,
+    'saved preview must not add a row below the loaded hardware state');
   if (scene) {
     await page.evaluate(scene => {
       state.status = { ...(state.status || {}), mcp: { running: true } };
