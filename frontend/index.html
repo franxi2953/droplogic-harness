@@ -155,6 +155,10 @@
                       <div class="initialization-message">
                         <strong id="matrixInitializationTitle">Initialize BoxMini to proceed with the plan</strong>
                         <span id="matrixInitializationDetail">Saved plan preview. Hardware is not initialized.</span>
+                        <div id="matrixInitializationProgress" class="initialization-progress" hidden aria-live="polite">
+                          <div class="initialization-progress-track"><span id="matrixInitializationProgressBar"></span></div>
+                          <small id="matrixInitializationProgressPhase"></small>
+                        </div>
                         <button id="initializeBoxMiniOverlay" type="button">Initialize BoxMini</button>
                         <button id="restoreExperimentOverlay" type="button" hidden>Retry restoration</button>
                       </div>
@@ -254,6 +258,10 @@
                       <div class="initialization-message">
                         <strong id="systemInitializationTitle">BoxMini is not initialized</strong>
                         <p id="systemInitializationDetail">Initialize the hardware to continue. The saved plan remains available for review.</p>
+                        <div id="systemInitializationProgress" class="initialization-progress" hidden aria-live="polite">
+                          <div class="initialization-progress-track"><span id="systemInitializationProgressBar"></span></div>
+                          <small id="systemInitializationProgressPhase"></small>
+                        </div>
                         <button id="initializeBoxMiniState" type="button">Initialize BoxMini</button>
                         <button id="restoreExperimentState" type="button" hidden>Retry restoration</button>
                       </div>

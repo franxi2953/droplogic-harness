@@ -53,6 +53,7 @@ const state = {
   },
   status: null,
   initializationPending: false,
+  initializationProgress: null,
   restorationPending: false,
   live: null,
   liveFrameFreshness: {},
@@ -3711,6 +3712,7 @@ function restoreLatestExperiment() {
 function initializeBoxMini() {
   if (state.initializationPending || systemInitializationState() !== false) return;
   state.initializationPending = true;
+  state.initializationProgress = { status: "loading", percent: 3, phase: "Starting BoxMini initialization…" };
   try {
     send({ type: "mcp_tool", tool: "load_system", arguments: { system: "boxmini", reset_matrix: false } });
   } catch (error) {
@@ -3727,6 +3729,13 @@ function renderInitializationState() {
   const experiment = experimentStateFromLive();
   const restoring = state.restorationPending;
   const needsRestore = Boolean(experiment.restore_required);
+  const progress = state.initializationProgress;
+  const scene = state.live?.scene?.result || state.live?.scene || {};
+  const hasSavedPlan = Boolean(
+    preview && (experiment.available || experiment.can_restore || needsRestore
+      || Number(experiment.frame_count || 0) > 0 || Number(experiment.droplet_count || 0) > 0
+      || scene.plan_available === true || Number(scene.frame_count || 0) > 0),
+  );
   const title = pending ? "Initializing and restoring…" : restoring ? "Restoring experiment…"
     : loaded === false ? "BoxMini is not initialized"
     : loaded === null ? "Checking BoxMini connection…"
@@ -3737,13 +3746,26 @@ function renderInitializationState() {
     : loaded === null ? "Waiting for the hardware connection."
     : "Your last experiment will be restored automatically, with execution paused.";
   const overlay = $("matrixInitializationOverlay");
-  if (overlay) overlay.hidden = loaded === true && !preview && !needsRestore;
+  // A missing checkpoint is not a hardware fault.  Never cover the matrix
+  // canvas merely because there is no saved plan; stage controls must remain
+  // usable for a fresh run.  Keep the overlay only for an actual saved
+  // preview, restoration, or an active initialization request.
+  if (overlay) overlay.hidden = !pending && !(loaded === false && hasSavedPlan) && !(loaded === true && hasSavedPlan && needsRestore);
   setText("matrixInitializationTitle", loaded === false && !pending ? "Initialize BoxMini to proceed with the plan" : title);
   setText("matrixInitializationDetail", detail);
   const panel = $("systemInitializationState");
   if (panel) panel.hidden = loaded === true && !preview && !needsRestore;
   setText("systemInitializationTitle", title);
   setText("systemInitializationDetail", detail);
+  for (const prefix of ["matrixInitialization", "systemInitialization"]) {
+    const progressPanel = $(prefix + "Progress");
+    const progressBar = $(prefix + "ProgressBar");
+    const progressPhase = $(prefix + "ProgressPhase");
+    const visible = Boolean(progress && progress.status === "loading");
+    if (progressPanel) progressPanel.hidden = !visible;
+    if (progressBar) progressBar.style.width = `${Math.max(2, Math.min(100, Number(progress?.percent || 0)))}%`;
+    if (progressPhase) progressPhase.textContent = progress?.phase || "";
+  }
   const grid = $("stateGrid");
   if (grid) grid.hidden = loaded !== true;
   for (const id of ["initializeBoxMiniOverlay", "initializeBoxMiniState"]) {
@@ -4000,7 +4022,17 @@ function connect() {
       window.ResultsAnalysis?.notification(data);
       return;
     }
-    if (data.type === "status") {
+    if (data.type === "initialization_progress") {
+      if (data.tool === "load_system" || data.tool === "restart_system") {
+        state.initializationPending = data.status === "loading" || data.status === "starting";
+        state.initializationProgress = {
+          status: data.status || "loading",
+          percent: Number(data.percent || 0),
+          phase: data.phase || data.message || "Initializing BoxMini…",
+        };
+        renderInitializationState();
+      }
+    } else if (data.type === "status") {
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
       if (data.status?.run_id) state.selectedRunId = data.status.run_id;
@@ -4208,6 +4240,21 @@ function connect() {
       if (["load_system", "restore_latest_experiment", "restore_runtime_checkpoint"].includes(data.event?.tool)) {
         state.initializationPending = false;
         state.restorationPending = false;
+        if (data.event?.tool === "load_system") {
+          const nestedResult = data.result?.result;
+          const failed = data.event?.ok === false || data.result?.error || data.result?.ok === false
+            || nestedResult?.error || nestedResult?.ok === false;
+          const failureMessage = data.result?.error || nestedResult?.error || "BoxMini initialization failed";
+          state.initializationProgress = {
+            status: failed ? "error" : "success",
+            percent: failed ? (state.initializationProgress?.percent || 3) : 100,
+            phase: failed ? failureMessage : "BoxMini initialized successfully",
+          };
+          if (!failed) window.setTimeout(() => {
+            state.initializationProgress = null;
+            renderInitializationState();
+          }, 1400);
+        }
         requestLiveFallbackSnapshot(true);
         renderInitializationState();
       }
