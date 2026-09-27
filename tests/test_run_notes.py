@@ -28,6 +28,13 @@ class RunNoteTests(unittest.TestCase):
             self.call("run_note_write", name="concentrations", content="stale", expected_revision=first["revision"])
         self.assertNotEqual(updated["revision"], first["revision"])
 
+    def test_empty_revision_can_create_but_cannot_overwrite(self):
+        first = self.call("run_note_write", name="brief", content="Actual: 8 mM\n", expected_revision="")
+        self.assertEqual(self.call("run_note_read", name="brief")["revision"], first["revision"])
+        with self.assertRaisesRegex(ValueError, "read it again"):
+            self.call("run_note_write", name="brief", content="Actual: 9 mM\n", expected_revision="")
+        self.assertEqual(self.call("run_note_read", name="brief")["content"], "Actual: 8 mM\n")
+
     def test_rejects_outside_paths_and_oversized_content(self):
         for name in ("../outside", "nested/note", ".hidden", "note.md", "", "a" * 65):
             with self.subTest(name=name), self.assertRaises(ValueError):

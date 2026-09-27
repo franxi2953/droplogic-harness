@@ -19,9 +19,9 @@ def tools():
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run_note_read", "description": "Read a note and its revision before editing it.",
          "inputSchema": {"type": "object", "properties": {"name": name}, "required": ["name"]}},
-        {"name": "run_note_write", "description": "Create or replace a run note. For an existing note, first read it and pass its revision to avoid losing corrections. Record planned and actual values, units, reasons for changes, and timestamps when known; never claim unobserved measurements.",
-         "inputSchema": {"type": "object", "properties": {"name": name, "content": {"type": "string", "description": "Complete Markdown document."},
-                                                   "expected_revision": {"type": "string", "description": "Revision returned by run_note_read; required to update an existing note."}},
+        {"name": "run_note_write", "description": "Save a brief, optional handoff note for later analysis, not a tool log or progress diary. Only record material facts or corrections that are hard to recover from the run record. For an existing note, read it first and pass its revision.",
+         "inputSchema": {"type": "object", "properties": {"name": name, "content": {"type": "string", "description": "Complete concise Markdown note; a few factual lines, with units and planned/actual status where relevant."},
+                                                   "expected_revision": {"type": "string", "description": "For a new note, omit or use an empty string. To update an existing note, use the exact revision from run_note_read."}},
                          "required": ["name", "content"]}},
     ]
 
@@ -79,8 +79,8 @@ def execute(run_dir: Path, run_id: str, tool: str, arguments: dict) -> dict:
     if path.exists():
         if not isinstance(expected, str) or _revision(path.read_bytes()) != expected:
             raise ValueError("Note changed; read it again before updating")
-    elif expected is not None:
-        raise ValueError("Note does not exist; omit expected_revision to create it")
+    elif expected not in (None, ""):
+        raise ValueError("Note does not exist; omit expected_revision or send an empty string to create it")
     else:
         existing = sum(1 for item in directory.glob("*.md") if item.is_file()) if directory.exists() else 0
         if existing >= MAX_NOTES:
