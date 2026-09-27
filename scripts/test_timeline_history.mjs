@@ -42,6 +42,22 @@ try {
     if (timelineRunPlanEventFrameCount() !== 5) throw Error('reset extent');
     resetRunEvents([]);
     if (timelineRunPlanEventFrameCount() !== 0) throw Error('run leak');
+    state.selectedRunId = 'long-run';
+    state.runs = [{ run_id: 'long-run', created_at: '2026-09-27T03:29:00Z' }];
+    const pagedTime = Date.parse('2026-09-27T15:17:55Z') / 1000;
+    const executedTime = Date.parse('2026-09-27T04:00:22Z') / 1000;
+    resetRunEvents([{ type: 'agent_response', t: pagedTime, text: 'Protocol complete' }]);
+    resetTimelinePhotoEvents([{ type: 'melting_curve_capture_photo', t: executedTime, tool: 'start_melting_curve_capture',
+      capture: { path: 'images/first.png', mime_type: 'image/png' } }]);
+    const historicalScene = { timeline: { available: true, frame_count: 997, events: [] },
+      executor: { frames_executed: 997, last_applied_frame: { index: 996, applied_at: executedTime } } };
+    if (timelineRunStartTime() !== Date.parse('2026-09-27T03:29:00Z') / 1000) throw Error('paged event became run start');
+    if (timelineFrameCount(historicalScene) !== 997) throw Error('plan was hidden by paged event time');
+    if (timelinePhotoMarkers(historicalScene).length !== 1) throw Error('photo history was lost');
+    state.events = [];
+    state.runs = [];
+    if (timelineRunStartTime() !== null) throw Error('paged event fallback should not determine run start');
+    resetTimelinePhotoEvents([]);
     state.temperatureSamples = Array.from({ length: 40000 }, (_, i) => ({ t: i * 1000, value: i === 12000 ? 95 : 25 }));
     boundLiveTemperatureHistory();
     if (state.temperatureSamples.length > 6000 || !state.temperatureSamples.some(p => p.value === 95)) throw Error('temperature extrema lost');

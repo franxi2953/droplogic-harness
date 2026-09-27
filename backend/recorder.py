@@ -254,6 +254,35 @@ class RunRecorder:
                 continue
         return events
 
+    def timeline_photo_events_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        run_dir = self.runs_dir / run_id
+        self._assert_safe_run_path(run_dir)
+        events_path = run_dir / "events.jsonl"
+        if not events_path.exists():
+            return []
+        photos = []
+        with events_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "melting_curve_capture_photo":
+                    continue
+                capture = event.get("capture")
+                if not isinstance(capture, dict):
+                    continue
+                photos.append({
+                    "type": "melting_curve_capture_photo",
+                    "t": event.get("t"),
+                    "ts": event.get("ts"),
+                    "tool": event.get("tool"),
+                    "capture": {key: capture.get(key) for key in (
+                        "path", "absolute_path", "mime_type", "source", "channel", "droplet_id",
+                    ) if capture.get(key) is not None},
+                })
+        return photos
+
     def event_window_for_run(
         self,
         run_id: str,

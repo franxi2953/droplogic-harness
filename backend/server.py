@@ -227,6 +227,8 @@ FRONTEND_OMITTED_EVENT_TYPES = {
     "live_poll_error",
     "live_scene_error",
     "live_stream_error",
+    "state_changed",
+    "melting_curve_capture_photo",
 }
 MODEL_CONTEXT_ARTIFACT_RE = re.compile(
     r"^(?P<stamp>\d{8}T\d{12}Z)_(?P<round>\d{3})_(?P<transport>.+)_[0-9a-fA-F]{8}\.json$"
@@ -6009,6 +6011,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "status": self.status(),
             "events": window["events"],
             "event_window": window["meta"],
+            "timeline_photo_events": self.recorder.timeline_photo_events_for_run(self.recorder.run_id),
             "temperature_history": temperature_history,
             "historical_scene": historical_scene,
             "runs": self.recorder.list_runs(),
