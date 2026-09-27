@@ -6031,12 +6031,43 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return None
         path = run_dir / "artifacts" / "historical_scene.json"
         if not path.is_file():
-            return None
+            # The live MCP snapshot can remain after a dashboard restart. It is
+            # only a preview for the newest run, never evidence of live hardware.
+            if getattr(getattr(self, "mcp", None), "running", False):
+                return None
+            newest = max(
+                (item for item in self.recorder.runs_dir.iterdir() if item.is_dir()),
+                key=lambda item: str(self.recorder.read_metadata(item).get("created_at") or ""),
+                default=None,
+            )
+            if newest is None or run_id != newest.name:
+                return None
+            configured = getattr(getattr(self, "config", None), "mcp", None)
+            scene_path = (getattr(configured, "env", {}) or {}).get("DROPLOGIC_DASHBOARD_SCENE_PATH")
+            if not scene_path:
+                return None
+            path = Path(scene_path)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        return payload if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or not payload.get("available"):
+            return None
+        if path.name != "historical_scene.json":
+            metadata = self.recorder.read_metadata(run_dir)
+            try:
+                created_at = datetime.fromisoformat(str(metadata["created_at"])).timestamp()
+                plan_time = payload.get("plan", {}).get("updated_at")
+                executed_at = payload.get("executor", {}).get("last_applied_frame", {}).get("applied_at")
+                observed_at = max(
+                    (float(value) for value in (plan_time, executed_at) if value is not None),
+                    default=0.0,
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+            if observed_at < created_at - 0.5:
+                return None
+        return payload
 
     async def run(self) -> None:
         await self.record("cockpit_started", host=self.config.host, port=self.config.port)
