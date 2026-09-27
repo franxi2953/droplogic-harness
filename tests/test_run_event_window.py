@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import tempfile
+import json
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.recorder import RunRecorder
@@ -59,3 +62,32 @@ def test_older_event_pages_skip_background_observations() -> None:
         assert latest["meta"]["has_more"] is True
         assert len(older["events"]) == 30
         assert all(event["type"] == "agent_message" for event in older["events"])
+
+
+def test_stopped_mcp_exposes_only_current_runs_saved_scene_as_preview() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        recorder = RunRecorder(root / "runs")
+        created_at = datetime.fromisoformat(recorder.read_metadata()["created_at"]).timestamp()
+        scene_path = root / "dashboard_scene.json"
+        scene_path.write_text(json.dumps({
+            "available": True,
+            "plan": {"frame_count": 997, "updated_at": created_at + 10},
+            "executor": {"last_applied_frame": {"applied_at": created_at + 20}},
+        }), encoding="utf-8")
+        app = object.__new__(CockpitApp)
+        app.recorder = recorder
+        app.mcp = SimpleNamespace(running=False)
+        app.config = SimpleNamespace(mcp=SimpleNamespace(env={
+            "DROPLOGIC_DASHBOARD_SCENE_PATH": str(scene_path),
+        }))
+
+        assert app.historical_scene_for_run(recorder.run_id)["plan"]["frame_count"] == 997
+        older_id = recorder.run_id
+        app.recorder = RunRecorder(root / "runs")
+        assert app.historical_scene_for_run(older_id) is None
+        scene_path.write_text(json.dumps({
+            "available": True,
+            "plan": {"frame_count": 997, "updated_at": created_at - 100},
+        }), encoding="utf-8")
+        assert app.historical_scene_for_run(app.recorder.run_id) is None

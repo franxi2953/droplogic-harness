@@ -627,7 +627,7 @@ function mergeLiveWithMatrixCache(live, options = {}) {
   const experiment = experimentStateFromLive(nextLive);
   const authoritativeState = experiment.available && experiment.restore_required === false;
   if (scene?.recovery_preview) return nextLive;
-  if (!authoritativeState && cachedPreview?.available
+  if (!authoritativeState && state.matrixSceneCache?.run_id === currentRun && cachedPreview?.available
       && (!scene?.available || !matrixSceneMatchesRuntimeSession(cachedPreview, nextLive))
       && (!scene?.available || Number(scene?.plan?.frame_count || 0) <= 1)) {
     return { ...nextLive, scene: { ...cachedPreview, recovery_preview: true },
@@ -658,7 +658,8 @@ function mergeLiveWithMatrixCache(live, options = {}) {
     };
   }
   const cachedScene = state.matrixSceneCache?.scene?.result || state.matrixSceneCache?.scene;
-  if (state.matrixSceneCache?.scene && matrixSceneMatchesRuntimeSession(cachedScene, nextLive)) {
+  if (state.matrixSceneCache?.run_id === currentRun && state.matrixSceneCache?.scene
+      && matrixSceneMatchesRuntimeSession(cachedScene, nextLive)) {
     return {
       ...nextLive,
       updated_at: nextLive.updated_at || state.matrixSceneCache.updated_at,
@@ -4247,6 +4248,10 @@ function connect() {
       resetTimelineLiveState();
       resetRunEvents(data.events || [], data.event_window || {});
       resetTimelinePhotoEvents(data.timeline_photo_events || []);
+      if (data.status?.mcp?.running === false && data.historical_scene?.available) {
+        state.matrixSceneCache = { run_id: state.selectedRunId, scene: data.historical_scene };
+        state.live = mergeLiveWithMatrixCache(state.live || {});
+      }
       state.audio.transcribing = audioTranscriptionPending(state.events);
       applyTemperatureHistory(data.temperature_history);
       state.temperatureHover = null;
