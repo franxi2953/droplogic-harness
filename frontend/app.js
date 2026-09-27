@@ -44,6 +44,8 @@ const state = {
   lastLiveFallbackRequestAt: 0,
   events: [],
   eventKeys: new Set(),
+  timelinePhotoEvents: [],
+  timelinePhotoKeys: new Set(),
   eventWindow: {
     hasMore: false,
     loading: false,
@@ -1157,6 +1159,11 @@ function appendEvent(event, options = {}) {
     ingestFrontendTelemetryEvent(event);
     return;
   }
+  if (event?.type === "melting_curve_capture_photo") {
+    appendTimelinePhotoEvent(event);
+    schedulePlanTimelineRender();
+    return;
+  }
   const key = eventKey(event);
   if (state.eventKeys.has(key)) return;
   state.eventKeys.add(key);
@@ -1211,6 +1218,19 @@ function renderConversationStreamUpdate() {
 
 function isFrontendTelemetryOnlyEvent(event) {
   return event?.type === "temperature_sample";
+}
+
+function appendTimelinePhotoEvent(event) {
+  const key = eventKey(event);
+  if (state.timelinePhotoKeys.has(key)) return;
+  state.timelinePhotoKeys.add(key);
+  state.timelinePhotoEvents.push(event);
+}
+
+function resetTimelinePhotoEvents(events = []) {
+  state.timelinePhotoEvents = [];
+  state.timelinePhotoKeys = new Set();
+  for (const event of events) appendTimelinePhotoEvent(event);
 }
 
 function ingestFrontendTelemetryEvent(event) {
@@ -4225,6 +4245,7 @@ function connect() {
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
       resetRunEvents(data.events || [], data.event_window || {});
+      resetTimelinePhotoEvents(data.timeline_photo_events || []);
       state.audio.transcribing = audioTranscriptionPending(state.events);
       applyTemperatureHistory(data.temperature_history);
       state.temperatureHover = null;
@@ -8129,10 +8150,13 @@ function timelineExecutedFrameIndex(scene, count = timelineFrameCount(scene)) {
 }
 
 function timelineRunStartTime() {
+  const runId = state.selectedRunId || state.status?.run_id;
+  const run = (state.runs || []).find((item) => item.run_id === runId);
+  const createdAt = timelineSecondsFromValue(run?.created_at);
+  if (Number.isFinite(createdAt)) return createdAt;
   const events = state.events || [];
   const explicit = events.find((event) => event?.type === "cockpit_run_created" || event?.type === "cockpit_started");
-  const first = explicit || events[0];
-  const time = eventTimeSeconds(first);
+  const time = eventTimeSeconds(explicit);
   return Number.isFinite(time) ? time : null;
 }
 
@@ -9259,6 +9283,7 @@ function timelineOverlayCacheKey(scene, count) {
 
 function timelineDataCacheKey(scene = null) {
   const events = state.events || [];
+  const photos = state.timelinePhotoEvents || [];
   const firstEvent = events[0] || {};
   const lastEvent = events[events.length - 1] || {};
   const samples = state.temperatureSamples || [];
@@ -9286,6 +9311,8 @@ function timelineDataCacheKey(scene = null) {
     lastEvent.ts || "",
     lastEvent.type || "",
     lastEvent.tool || "",
+    photos.length,
+    photos[photos.length - 1]?.t || "",
     state.temperatureRevision || 0,
     samples.length || 0,
     firstSample.t ? Math.floor(Number(firstSample.t) / 1000) : "",
@@ -9308,6 +9335,9 @@ function timelineOverlayTimeRange(scene = null, markerData = null) {
   for (const stop of markers.timelineStops) {
     if (Number.isFinite(Number(stop.startTime))) times.push(Number(stop.startTime));
     if (!stop.active && Number.isFinite(Number(stop.endTime))) times.push(Number(stop.endTime));
+  }
+  for (const photo of markers.photos) {
+    if (Number.isFinite(photo.time)) times.push(photo.time);
   }
   for (const event of state.events || []) {
     const eventTime = eventTimeSeconds(event);
@@ -9710,7 +9740,7 @@ function timelineStageMarkers(scene = null) {
 
 function timelinePhotoMarkers(scene = null) {
   const markers = [];
-  for (const event of state.events || []) {
+  for (const event of [...(state.timelinePhotoEvents || []), ...(state.events || [])]) {
     const photo = photoInfoFromEvent(event);
     if (!photo) continue;
     const time = eventTimeSeconds(event);
