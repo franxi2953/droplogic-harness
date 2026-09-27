@@ -42,6 +42,14 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("researcher_task_finished", instructions)
         self.assertIn("not a substitute for scientific result analysis", instructions)
 
+    def test_run_notes_are_optional_brief_handoffs(self) -> None:
+        instructions = DASHBOARD_AGENT_INSTRUCTIONS
+
+        self.assertIn("Run notes are optional short handoffs", instructions)
+        self.assertIn("the dashboard already saves the full event trace", instructions)
+        self.assertIn("Do not delay the protocol", instructions)
+        self.assertIn("do not restate the plan, status, or tool result every round", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()
