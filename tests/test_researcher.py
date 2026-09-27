@@ -42,6 +42,22 @@ class ResearcherTests(unittest.TestCase):
     def body(self, tid="task-a", **kwargs):
         return {"task_id": tid, "session_id": self.sid, "run_id": "run-a", "profile_id": "model", "permission": "read", "prompt": "Inspect results", **kwargs}
 
+    def test_dashboard_delegation_includes_existing_protocol_notes(self):
+        from backend.run_notes import execute
+
+        run_dir = self.root / "dashboard" / "run-a"
+        run_dir.mkdir(parents=True)
+        execute(run_dir, "run-a", "run_note_write", {"name": "concentrations", "content": "Actual: 8 mM"})
+        bridge = ResearcherBridge(SimpleNamespace(researcher={"active_profile": "model", "default_permission": "read"}), run_dir.parent)
+        bridge.request = MagicMock(return_value={"session_id": self.sid, "items": []})
+        bridge.api = MagicMock(return_value={"task_id": "task-a", "session_id": self.sid})
+        app = SimpleNamespace(record_for_run=MagicMock(side_effect=lambda *args, **kwargs: asyncio.sleep(0)))
+        asyncio.run(bridge.submit(app, "run-a", "Analyze results", self.sid))
+        prompt = bridge.api.call_args.args[3]["prompt"]
+        self.assertIn("/sources/dashboard/run-a/notes/", prompt)
+        self.assertIn("concentrations.md", prompt)
+        self.assertIn("verify measurements against original data", prompt)
+
     def test_docker_diagnostics_distinguish_credential_session_failure(self):
         error = DockerCommandError(
             ["build", "--tag", "researcher", "."], 1,

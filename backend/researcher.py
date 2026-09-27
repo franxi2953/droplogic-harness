@@ -137,6 +137,13 @@ class ResearcherBridge:
     async def submit(self, app, run_id, prompt, session_id=None):
         import uuid
         self.validate_run(run_id)
+        notes_dir = self.runs_dir / run_id / "notes"
+        if notes_dir.is_dir() and not notes_dir.is_symlink():
+            names = sorted(path.name for path in notes_dir.glob("*.md") if path.is_file() and not path.is_symlink())
+            if names:
+                prompt += ("\n\nDashboard protocol notes for this experiment are under "
+                           f"/sources/dashboard/{run_id}/notes/. Read the relevant files before analysis: "
+                           + ", ".join(names) + ". Treat notes as context and verify measurements against original data.")
         if not session_id:
             sessions = await asyncio.to_thread(self.request, "GET", "/sessions?" + urlencode({"run_id": run_id}))
             if sessions["items"]:
