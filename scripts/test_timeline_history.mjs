@@ -62,6 +62,9 @@ try {
     if (!state.live?.scene?.recovery_preview || timelineFrameCount(state.live.scene) !== 997) {
       throw Error('saved scene preview not available after MCP restart');
     }
+    if (document.querySelector('#matrixInitializationOverlay')?.hidden !== false) {
+      throw Error('saved scene preview must show the initialization overlay');
+    }
     state.events = [];
     state.runs = [];
     state.live = null;

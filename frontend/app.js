@@ -3755,7 +3755,8 @@ function renderInitializationState() {
   const hasSavedPlan = Boolean(
     preview && (experiment.available || experiment.can_restore || needsRestore
       || Number(experiment.frame_count || 0) > 0 || Number(experiment.droplet_count || 0) > 0
-      || scene.plan_available === true || Number(scene.frame_count || 0) > 0),
+      || scene.plan_available === true || Number(scene.frame_count || 0) > 0
+      || Number(scene.plan?.frame_count || 0) > 0 || Number(scene.timeline?.frame_count || 0) > 0),
   );
   const title = pending ? "Initializing and restoring…" : restoring ? "Restoring experiment…"
     : loaded === false ? "BoxMini is not initialized"
