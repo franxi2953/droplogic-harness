@@ -281,7 +281,7 @@ would increase SQLite/HTTP churn.
 | Container path | Host source | Access | Meaning |
 | --- | --- | --- | --- |
 | `/sources/dashboard` | Dashboard runs directory | Read-only | Experiment run data |
-| `/sources/captures` | DropLogic captures directory | Read-only | Camera/capture data |
+| `/sources/captures` | Legacy separate captures directory, if configured | Read-only | Camera/capture data |
 | `/sources/<id>` | Explicit configured source | Read-only | Additional scientific inputs |
 | `/runs` | `researcher.runs_dir` | Read/write | Sessions, workspaces, artifacts and SQLite |
 | `/config/config.toml` | Generated private config | Read-only | Profiles, keys, policy and service token |
@@ -305,6 +305,14 @@ Persistent service state is stored in:
 SQLite contains accepted tasks, events, goals and native Claude/Codex session
 bindings. WAL mode allows the service worker and HTTP requests to use the store
 concurrently.
+
+With the shared `[paths].root`, `/sources/dashboard` is
+`Documents/DropLogic/Experiments`, while `/runs` defaults to
+`Documents/DropLogic/.researcher/runs`. The Researcher writes there during a
+task. After a terminal task, Dashboard copies finished artifacts into
+`Experiments/<run-id>/analysis/<session-id>/artifacts/` before recording its
+completion event. The per-run file browser reads those published copies, never
+another experiment's workspace. Legacy data is not automatically migrated.
 
 The Researcher is not given the Dashboard repository, host home directory,
 Docker socket, MCP connection or BoxMini hardware tools. Consequently, this
@@ -342,4 +350,3 @@ hidden reasoning or estimate usage from visible text.
 - Official CLI supervision: `researcher/harness.py`
 - Container lifecycle and bind mounts: `scripts/start_researcher.py`
 - Browser client: `frontend/js/results-analysis.js`
-

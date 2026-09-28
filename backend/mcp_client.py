@@ -29,6 +29,8 @@ class McpStdioClient:
         self.env = env or {}
         self.cwd = cwd
         self.errlog_path = errlog_path
+        self.run_output_provider = None
+        self._configured_run_output: tuple[str, str] | None = None
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
         self._lifecycle_task: asyncio.Task | None = None
@@ -208,6 +210,7 @@ class McpStdioClient:
                 await session.initialize()
                 self._stack = stack
                 self._session = session
+                self._configured_run_output = None
                 self._connection_generation += 1
                 self._record_lifecycle("session_ready")
                 ready.set_result(None)
@@ -242,6 +245,7 @@ class McpStdioClient:
             if not requested:
                 self._restart_requires_explicit = True
             self._session = None
+            self._configured_run_output = None
             self._stack = None
 
     async def stop(self) -> None:
@@ -292,6 +296,17 @@ class McpStdioClient:
                 else None
             )
             try:
+                if self.run_output_provider is not None and name != "configure_run_output":
+                    destinations = tuple(self.run_output_provider())
+                    if destinations != self._configured_run_output:
+                        configured = await self._session.call_tool(
+                            "configure_run_output",
+                            {"captures": destinations[0], "logs": destinations[1]},
+                            read_timeout_seconds=timedelta(seconds=15),
+                        )
+                        if getattr(configured, "isError", False):
+                            raise RuntimeError(f"MCP rejected run output routing: {mcp_result_to_json(configured)}")
+                        self._configured_run_output = destinations
                 result = await self._session.call_tool(
                     name,
                     arguments or {},

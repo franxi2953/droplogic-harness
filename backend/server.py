@@ -6,6 +6,7 @@ import base64
 import contextvars
 import hashlib
 import http.server
+import http.client
 import json
 import mimetypes
 import os
@@ -17,7 +18,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlencode, unquote, urlparse
 from typing import Any
 
 import websockets
@@ -57,6 +58,7 @@ if __package__ in {None, ""}:
         guide_shard_catalog,
     )
     from backend.recorder import RunRecorder
+    from backend.output_layout import run_capture_dir, run_log_dir
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.reporting import generate_run_report
     from backend.researcher import ResearcherBridge, tools as researcher_tools
@@ -101,6 +103,7 @@ else:
         guide_shard_catalog,
     )
     from .recorder import RunRecorder
+    from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .reporting import generate_run_report
     from .researcher import ResearcherBridge, tools as researcher_tools
@@ -339,13 +342,23 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
         self.researcher = ResearcherBridge(config, runs_dir)
         self.ai = AiProvider(config.ai)
+        mcp_env = dict(config.mcp.env)
+        if config.unified_output:
+            mcp_env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(runs_dir, self.recorder.run_id))
+            mcp_env["DROPLOGIC_LOG_DIR"] = str(run_log_dir(runs_dir, self.recorder.run_id))
+            mcp_env["DROPLOGIC_LOG_FILE"] = str(run_log_dir(runs_dir, self.recorder.run_id) / "droplogic_debug.log")
         self.mcp = McpStdioClient(
             command=config.mcp.command,
             args=config.mcp.args,
-            env=config.mcp.env,
+            env=mcp_env,
             cwd=str(DROPLOGIC_ROOT),
             errlog_path=str(Path(config.logs_dir or runs_dir) / "mcp.stderr.log"),
         )
+        if config.unified_output:
+            self.mcp.run_output_provider = lambda: (
+                str(run_capture_dir(runs_dir, self.recorder.run_id)),
+                str(run_log_dir(runs_dir, self.recorder.run_id)),
+            )
         self.clients: set[Any] = set()
         self.live_clients: set[Any] = set()
         self._client_send_locks: dict[Any, asyncio.Lock] = {}
@@ -1064,6 +1077,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def _switch_run(self, recorder: Any) -> None:
         """Switch the active run without discarding other live subscriptions."""
         self.recorder = recorder
+        if getattr(getattr(self, "config", None), "unified_output", False):
+            self.mcp.env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(recorder.runs_dir, recorder.run_id))
+            log_dir = run_log_dir(recorder.runs_dir, recorder.run_id)
+            self.mcp.env["DROPLOGIC_LOG_DIR"] = str(log_dir)
+            self.mcp.env["DROPLOGIC_LOG_FILE"] = str(log_dir / "droplogic_debug.log")
         self._restore_event_wakeups()
 
     def active_event_wakeup_summaries(self, run_id: str | None = None) -> list[dict[str, Any]]:
@@ -2324,7 +2342,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "new_run":
-            self._switch_run(RunRecorder(self.recorder.runs_dir))
+            self._switch_run(RunRecorder(self.recorder.runs_dir, name=str(message.get("name") or "BoxMini experiment").strip()[:150]))
             self.context_capture_enabled = True
             self.now = "New run"
             await self.record("cockpit_run_created")
@@ -6077,7 +6095,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self._audio_preload_task = asyncio.create_task(self.preload_audio_transcriber_background())
         httpd = None
         try:
-            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir, researcher=self.researcher)
+            httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir, researcher=self.researcher, mjpeg_port=int(self.config.mcp.env.get("DROPLOGIC_MJPEG_PORT", os.environ.get("DROPLOGIC_MJPEG_PORT", "8791"))))
             ws_port = self.config.port + 1
             live_ws_port = self.config.port + 2
             async with (
@@ -6315,7 +6333,7 @@ def reveal_path_in_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(resolved.parent)])
 
 
-def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None, researcher=None) -> http.server.ThreadingHTTPServer:
+def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None, researcher=None, mjpeg_port: int = 8791) -> http.server.ThreadingHTTPServer:
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -6327,10 +6345,49 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             if researcher is not None and researcher.handle_http(self, "GET"):
                 return
             parsed = urlparse(self.path)
+            if parsed.path == "/stream/streamer.mjpg":
+                self.serve_streamer(parsed.query)
+                return
             if parsed.path == "/run-artifact":
                 self.serve_run_artifact(parsed.query)
                 return
             super().do_GET()
+
+        def serve_streamer(self, query: str) -> None:
+            params = parse_qs(query)
+            options = {"source": "latest", "fresh": "true"}
+            for key, low, high, default in (
+                ("fps", 1, 60, 24),
+                ("quality", 30, 95, 84),
+                ("max_width", 1, 4096, None),
+                ("max_height", 1, 4096, None),
+            ):
+                try:
+                    value = int((params.get(key) or [default])[0])
+                except (TypeError, ValueError):
+                    value = default
+                if value is not None:
+                    options[key] = str(min(high, max(low, value)))
+            upstream = http.client.HTTPConnection("127.0.0.1", mjpeg_port, timeout=5)
+            headers_sent = False
+            try:
+                upstream.request("GET", "/stream/streamer.mjpg?" + urlencode(options))
+                response = upstream.getresponse()
+                if response.status != 200:
+                    self.send_error(502, "Camera stream unavailable")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                headers_sent = True
+                while chunk := response.read1(65536):
+                    self.wfile.write(chunk)
+            except (OSError, http.client.HTTPException):
+                if not headers_sent:
+                    self.send_error(502, "Camera stream unavailable")
+            finally:
+                upstream.close()
 
         def do_POST(self) -> None:
             if researcher is not None and researcher.handle_http(self, "POST"):
@@ -6364,7 +6421,10 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             self.send_header("Cache-Control", "no-store")
             super().end_headers()
 
-    httpd = http.server.ThreadingHTTPServer((host, port), Handler)
+    class StreamHTTPServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    httpd = StreamHTTPServer((host, port), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="CockpitHTTP")
     thread.start()
     return httpd

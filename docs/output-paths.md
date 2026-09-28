@@ -6,6 +6,41 @@ supported. Discovery order: explicit `--config`/`COCKPIT_CONFIG`, `config.toml`,
 Copy `config.example.toml` for a new installation. Existing installations must
 preserve their model profiles/keys and choose the existing data paths when migrating.
 
+For new installations, set one shared root:
+
+```toml
+[paths]
+root = '~/Documents/DropLogic'
+```
+
+`~` expands to the user's home directory on Windows, macOS and Linux. The
+default layout is:
+
+```text
+Documents/DropLogic/
+  Experiments/
+    20000101_000000_example_00000000/
+      run.json
+      events.jsonl
+      captures/                  # images, plans, recordings and exports
+      logs/                      # DropLogic logs for this run
+      analysis/<session-id>/artifacts/  # completed Researcher deliverables
+  .researcher/runs/              # Docker workspaces and task database
+  .runtime/                      # shared state, credentials and service logs
+```
+
+The Runs panel accepts an experiment name. Its folder name combines a timestamp,
+a short title and a random suffix, so repeated titles stay unique. The full
+name and creation time are also stored in `run.json`. Dashboard events, contexts,
+state and reports live in that run folder. Before each MCP tool call, the
+Dashboard routes generated captures and logs to the originating run without
+reinitializing BoxMini. Agent turns stay bound to that run even if the operator
+selects another run. Researcher mounts `Experiments` read-only and publishes
+finished artifacts back into the originating run; its writable workspace stays
+outside that tree.
+
+Older installations can keep separate destinations:
+
 ```toml
 [paths.dashboard]
 root = 'D:\Experiments\dashboard'
@@ -19,8 +54,11 @@ Roots supply subdirectories; optional per-directory keys override them.
 Dashboard accepts `runs`, `logs`, `runtime`. DropLogic accepts `captures`, `logs`,
 `runtime`. Relative values resolve beside the TOML/JSON file, including individual
 overrides (not relative to `root`). Explicit path-table settings override legacy
-output environment variables. Existing configurations without path tables retain
-their dashboard runs and DropLogic capture/log/runtime locations.
+output environment variables. Existing configurations without `[paths].root`
+retain their dashboard runs and DropLogic capture/log/runtime locations. Activating
+the shared root does not move historical runs or import their hardware state;
+back up and migrate those separately. Explicit absolute output filenames can
+still write outside an experiment folder.
 
 | Destination | Contents |
 | --- | --- |

@@ -4387,7 +4387,10 @@ window.addEventListener("DOMContentLoaded", () => {
   const streamerFrame = $("streamerFrame");
   const streamerViewer = streamerFrame?.closest(".viewer.streamer");
   streamerFrame?.addEventListener("load", () => {
+    if (state.streamerView.firstFrameTimer) window.clearTimeout(state.streamerView.firstFrameTimer);
+    state.streamerView.firstFrameTimer = null;
     if (state.streamerView.directActive) state.streamerView.directLoaded = true;
+    syncStreamerSnapshotDemand();
     applyStreamerView();
     requestStreamerResolutionUpdate();
     if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
@@ -4397,12 +4400,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   streamerFrame?.addEventListener("error", () => {
     if (!state.streamerView.directActive) return;
-    state.streamerView.directFailedAt = Date.now();
-    state.streamerView.directActive = false;
-    state.streamerView.directLoaded = false;
-    state.streamerView.directSrc = "";
-    ensureStreamerLevelsLiveLoop();
-    renderFrame("streamer", state.streamerLevels.snapshotFrame || state.live?.frames?.streamer);
+    failDirectStreamer();
   });
   if (streamerViewer) {
     streamerViewer.addEventListener("wheel", (event) => {
@@ -5066,7 +5064,8 @@ function createAndJoinNewRun() {
     resetTimelineLiveBootstrap();
     resetTimelineLiveState();
     renderRuns();
-    send({ type: "new_run" });
+    send({ type: "new_run", name: $("newRunName")?.value.trim() || "BoxMini experiment" });
+    if ($("newRunName")) $("newRunName").value = "";
   } catch (error) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -6281,17 +6280,34 @@ function configureDirectStreamer(live) {
   const url = directStreamerUrlFromLive(live);
   const view = state.streamerView;
   if (!url) {
+    if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
+    view.firstFrameTimer = null;
     view.directUrl = "";
     view.directSrc = "";
     view.directActive = false;
     view.directLoaded = false;
+    syncStreamerSnapshotDemand();
     return false;
   }
   if (Date.now() - Number(view.directFailedAt || 0) < 4000) return false;
   view.directUrl = url;
   view.directActive = true;
   refreshDirectStreamerSrc();
+  syncStreamerSnapshotDemand();
   return true;
+}
+
+function failDirectStreamer() {
+  const view = state.streamerView;
+  if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
+  view.firstFrameTimer = null;
+  view.directFailedAt = Date.now();
+  view.directActive = false;
+  view.directLoaded = false;
+  view.directSrc = "";
+  syncStreamerSnapshotDemand();
+  ensureStreamerLevelsLiveLoop();
+  renderFrame("streamer", state.streamerLevels.snapshotFrame || state.live?.frames?.streamer);
 }
 
 function directStreamerUrlFromLive(live) {
@@ -6303,7 +6319,9 @@ function directStreamerUrlFromLive(live) {
   ];
   for (const candidate of candidates) {
     const value = String(candidate || "").trim();
-    if (value) return value;
+    if (value && getPath(visualizers, "streamer.stream.available") !== false) {
+      return "/stream/streamer.mjpg";
+    }
   }
   return "";
 }
@@ -6318,6 +6336,11 @@ function refreshDirectStreamerSrc() {
     view.directSrc = url;
     view.directLoaded = false;
     img.src = url;
+    if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
+    view.firstFrameTimer = window.setTimeout(() => {
+      if (view.directActive && !view.directLoaded) failDirectStreamer();
+    }, 10000);
+    syncStreamerSnapshotDemand();
     const calibrationImg = $("calibrationStreamerFrame");
     if (calibrationImg) {
       calibrationImg.src = url;
@@ -12104,8 +12127,8 @@ function resetStreamerLevels() {
 
 function streamerSnapshotDemanded() {
   return Boolean(
-    state.streamerView.directActive
-    && (state.streamerLevels.panelOpen || state.streamerLevels.autoLive || streamerLevelsHasAdjustment())
+    state.streamerView.directUrl
+    && (!state.streamerView.directLoaded || state.streamerLevels.panelOpen || state.streamerLevels.autoLive || streamerLevelsHasAdjustment())
   );
 }
 
