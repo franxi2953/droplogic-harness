@@ -46,9 +46,13 @@ def resolve_settings(raw, base, config):
     runs = absolute(raw.get("runs_dir", default_runs))
     private = absolute(raw.get("private_dir", default_private))
     # The credential/control directory must not be inside an agent data mount.
+    try:
+        home = Path.home().resolve()
+    except RuntimeError:
+        home = None
     for mount in [runs, *[s["path"] for s in sources]]:
         p = Path(mount)
-        if p == p.parent or p == Path.home().resolve() or p == base.resolve():
+        if p == p.parent or (home is not None and p == home) or p == base.resolve():
             raise ValueError("Researcher mounts must be specific output folders, not a drive, home or repository")
         if Path(private).is_relative_to(p) or p.is_relative_to(Path(private)):
             raise ValueError("researcher.private_dir must be outside all data mounts")
