@@ -92,6 +92,21 @@ external_files_enabled = false
             self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]), root / "data/droplogic/logs")
             self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "data/droplogic/runtime")
 
+    def test_shared_root_places_new_experiments_and_private_runtime_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config_path = root / "config.toml"
+            config_path.write_text('[paths]\nroot = "lab-data"\n[ai]\nexternal_files_enabled = false\n')
+            with patch.dict("os.environ", {}, clear=True):
+                cfg = load_config(str(config_path))
+            self.assertTrue(cfg.unified_output)
+            self.assertEqual(Path(cfg.data_root), root / "lab-data")
+            self.assertEqual(Path(cfg.runs_dir), root / "lab-data/Experiments")
+            self.assertEqual(Path(cfg.logs_dir), root / "lab-data/.runtime/dashboard/logs")
+            self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "lab-data/.runtime/droplogic/runtime")
+            self.assertEqual(Path(cfg.researcher["runs_dir"]), root / "lab-data/.researcher/runs")
+            self.assertEqual(Path(cfg.researcher["private_dir"]), root / "lab-data/.runtime/researcher")
+
     def test_example_is_self_contained_and_has_no_filesystem_servers(self):
         with patch.dict("os.environ", {}, clear=True):
             cfg = load_config("config.example.toml")

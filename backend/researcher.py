@@ -8,6 +8,8 @@ import json
 import mimetypes
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -31,14 +33,18 @@ def resolve_settings(raw, base, config):
     dashboard_runs = Path(config.runs_dir)
     if not dashboard_runs.is_absolute():
         dashboard_runs = COCKPIT_ROOT / dashboard_runs
-    sources = [{"id": "dashboard", "path": str(dashboard_runs.resolve())}, {"id": "captures", "path": absolute(config.captures_dir)}]
+    sources = [{"id": "dashboard", "path": str(dashboard_runs.resolve())}]
+    if not config.unified_output:
+        sources.append({"id": "captures", "path": absolute(config.captures_dir)})
     for source in raw.get("sources", []):
         name = source.get("id", "")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in {"run", "research", "recorded", *[s["id"] for s in sources]}:
             raise ValueError("Researcher sources need unique alphanumeric IDs")
         sources.append({"id": name, "path": absolute(source["path"])})
-    runs = absolute(raw.get("runs_dir", "output/researcher/runs"))
-    private = absolute(raw.get("private_dir", "runtime/researcher"))
+    default_runs = Path(config.data_root) / ".researcher" / "runs" if config.unified_output else "output/researcher/runs"
+    default_private = Path(config.data_root) / ".runtime" / "researcher" if config.unified_output else "runtime/researcher"
+    runs = absolute(raw.get("runs_dir", default_runs))
+    private = absolute(raw.get("private_dir", default_private))
     # The credential/control directory must not be inside an agent data mount.
     for mount in [runs, *[s["path"] for s in sources]]:
         p = Path(mount)
@@ -79,6 +85,7 @@ class ResearcherBridge:
     def __init__(self, config, runs_dir):
         self.settings = config.researcher
         self.runs_dir = Path(runs_dir)
+        self.unified_output = bool(getattr(config, "unified_output", False))
         self.task = None
 
     def request(self, method, path, body=None):
@@ -175,6 +182,51 @@ class ResearcherBridge:
         if self.settings.get("enabled") and self.task is None:
             self.task = asyncio.create_task(self.observe(app))
 
+    def publish_artifacts(self, run_id: str, session_id: str) -> list[dict]:
+        """Copy finished Docker outputs into the immutable experiment record."""
+        run_id = self.validate_run(run_id)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", session_id):
+            raise ValueError("Invalid analysis session ID")
+        source_session = Path(self.settings["runs_dir"]) / session_id
+        source = source_session / "artifacts"
+        if (not source.is_dir() or source.is_symlink() or source_session.is_symlink()
+                or not source.resolve().is_relative_to(Path(self.settings["runs_dir"]).resolve())):
+            return []
+        target_session = self.runs_dir / run_id / "analysis" / session_id
+        target = target_session / "artifacts"
+        if target_session.is_symlink() or target.is_symlink() or not target.resolve().is_relative_to((self.runs_dir / run_id).resolve()):
+            raise ValueError("Analysis output destination escapes the experiment")
+        published = []
+        for item in sorted(source.rglob("*")):
+            if item.is_symlink() or not item.is_file() or not item.resolve().is_relative_to(source.resolve()):
+                continue
+            relative = item.relative_to(source)
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink() or not destination.parent.resolve().is_relative_to(target.resolve()):
+                raise ValueError("Analysis output destination escapes the experiment")
+            if not destination.is_file() or destination.stat().st_size != item.stat().st_size or destination.stat().st_mtime_ns != item.stat().st_mtime_ns:
+                with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".publish-", delete=False) as temporary:
+                    temp_path = Path(temporary.name)
+                    try:
+                        with item.open("rb") as source_file:
+                            shutil.copyfileobj(source_file, temporary, length=1024 * 1024)
+                    except BaseException:
+                        temp_path.unlink(missing_ok=True)
+                        raise
+                shutil.copystat(item, temp_path)
+                temp_path.replace(destination)
+            published.append({"path": (Path("analysis") / session_id / "artifacts" / relative).as_posix(),
+                              "bytes": item.stat().st_size})
+        metadata = source_session / "session.json"
+        if metadata.is_file() and not metadata.is_symlink() and metadata.stat().st_size < 8192:
+            target_session.mkdir(parents=True, exist_ok=True)
+            metadata_target = target_session / "session.json"
+            if metadata_target.is_symlink():
+                raise ValueError("Analysis session metadata destination is a symlink")
+            shutil.copy2(metadata, metadata_target)
+        return published
+
     async def observe(self, app):
         # Scan persisted terminal tasks on every connection, independent of the visible run.
         seen = {}
@@ -193,8 +245,11 @@ class ResearcherBridge:
                     recorded = seen[rid]
                     for task in tasks:
                         if task["id"] not in recorded:
+                            published = (await asyncio.to_thread(self.publish_artifacts, rid, task["session_id"])
+                                         if self.unified_output else [])
                             await app.record_for_run(rid, "researcher_task_finished", task_id=task["id"], session_id=task["session_id"],
-                                                      status=task["status"], ok=task["status"] == "completed", summary=(task["result"] or "")[:12000])
+                                                      status=task["status"], ok=task["status"] == "completed", summary=(task["result"] or "")[:12000],
+                                                      published_artifacts=published)
                             recorded.add(task["id"])
                             await app.broadcast_json({"type": "researcher_notification", "run_id": rid, "task": task})
             except (ValueError, OSError):
@@ -203,9 +258,12 @@ class ResearcherBridge:
 
     def file_path(self, query):
         rid = self.validate_run(query.get("run_id", [""])[0])
-        roots = {"run": self.runs_dir / rid, "research": Path(self.settings["runs_dir"])}
+        published = self.runs_dir / rid / "analysis"
+        roots = {"run": self.runs_dir / rid,
+                 "research": published if self.unified_output else Path(self.settings["runs_dir"])}
         roots.update({s["id"]: Path(s["path"]) for s in self.settings["sources"] if s["id"] != "dashboard"})
-        roots["recorded"] = roots["captures"]
+        per_run_captures = self.runs_dir / rid / "captures"
+        roots["recorded"] = per_run_captures if self.unified_output else roots["captures"]
         root = roots.get(query.get("root", ["run"])[0])
         if root is None:
             raise ValueError("Unknown source")

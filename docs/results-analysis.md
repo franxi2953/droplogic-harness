@@ -30,7 +30,9 @@ The launcher writes a private, AI-only TOML under `researcher.private_dir` and
 mounts that file at `/config/config.toml`. It contains resolved profiles/keys and
 a generated local service token. The full Dashboard configuration, hardware
 settings, repositories, home directories and Docker socket are not mounted.
-Never commit the generated private directory. The default `runtime/` is ignored.
+Never commit the generated private directory. With `[paths].root`, it defaults
+to `Documents/DropLogic/.runtime/researcher`; legacy installations keep their
+prior defaults.
 The browser receives only public model metadata. The agent and its shell share
 the container: these permissions do not provide secret isolation from agent code.
 
@@ -39,7 +41,7 @@ the container: these permissions do not provide secret isolation from agent code
 | Container path | Host source | Access |
 | --- | --- | --- |
 | `/sources/dashboard` | Resolved Dashboard runs directory | Read-only |
-| `/sources/captures` | Resolved DropLogic captures directory | Read-only |
+| `/sources/captures` | Legacy separate DropLogic captures directory, when configured | Read-only |
 | `/sources/<id>` | Explicit additional results directory | Read-only |
 | `/runs` | `researcher.runs_dir` | Read/write, shared across analysis sessions |
 | `/config/config.toml` | Generated private AI configuration | Read-only |
@@ -52,7 +54,11 @@ from `run_note_read`, so a later correction does not silently overwrite an
 intervening change. Notes are context for analysis, not measurement data.
 
 Each analysis session has `session.json`, `workspace/`, and `artifacts/` beneath
-`/runs/<session_id>`. Conversations, tool events, model metadata and accepted
+`/runs/<session_id>`. With `[paths].root`, `/runs` maps to
+`Documents/DropLogic/.researcher/runs`; completed artifacts are copied to
+`Experiments/<run-id>/analysis/<session-id>/artifacts/`. The Docker workspace
+and credentials remain outside the experiment folder. Conversations, tool
+events, model metadata and accepted
 requests live in `/runs/.researcher.sqlite3` with SQLite WAL persistence. These
 files survive Dashboard/container restarts. Sessions are associated with the
 originating Dashboard run. The agent may inspect and modify other analysis
@@ -115,7 +121,9 @@ Keep Dashboard itself local or behind its existing trusted access boundary.
 ## Using the workspace
 
 The file browser offers this experiment's directory, captures actually referenced
-in its event log, all configured capture sources, and all analysis sessions.
+in its event log, configured legacy capture sources, and this experiment's
+published analysis sessions. In legacy layouts the existing global analysis
+workspace remains available.
 **Session outputs** opens the selected conversation's `artifacts/`. Files remain
 accessible from Windows because `/runs` is a host bind mount. Reports open in the
 PDF viewer, images/SVG in the figure viewer, and text/code/CSV in bounded previews.

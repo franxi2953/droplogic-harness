@@ -21,6 +21,39 @@ class FakeLiveSnapshot(LiveSnapshotMixin):
 
 
 class StreamerSnapshotLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_stream_does_not_repeat_base64_in_live_state(self) -> None:
+        class RunningOnce:
+            checks = 0
+
+            @property
+            def running(self) -> bool:
+                self.checks += 1
+                return self.checks == 1
+
+        app = FakeLiveSnapshot()
+        app.mcp = RunningOnce()
+        app.config = SimpleNamespace(live_state_interval_seconds=1.0, live_frame_interval_seconds=0.05)
+        app.live = {}
+        app._direct_stream_available = True
+        app._streamer_snapshot_clients = set()
+        sent = []
+
+        async def collect_live_snapshot(**_kwargs):
+            return {"frames": {"streamer": {"base64": "encoded-frame"}, "matrix": {"index": 4}}}
+
+        async def broadcast(message):
+            sent.append(message)
+
+        app.collect_live_snapshot = collect_live_snapshot
+        app.merge_newer_live_frames = lambda live, _previous: live
+        app.record_live_temperature_sample = lambda _live: collect_live_snapshot()
+        app.broadcast_live_json = broadcast
+        await app.live_poll_loop()
+
+        self.assertEqual(app.live["frames"]["streamer"]["base64"], "encoded-frame")
+        self.assertNotIn("streamer", sent[0]["live"]["frames"])
+        self.assertEqual(sent[0]["live"]["frames"]["matrix"], {"index": 4})
+
     async def test_direct_stream_skips_unrequested_snapshots(self) -> None:
         class RunningOnce:
             checks = 0

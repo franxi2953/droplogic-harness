@@ -198,7 +198,12 @@ class LiveSnapshotMixin:
                 self.live = live
                 if include_state:
                     await self.record_live_temperature_sample(live)
-                await self.broadcast_live_json({"type": "live", "live": live})
+                outbound = live
+                if getattr(self, "_direct_stream_available", False) and not self.streamer_snapshots_requested():
+                    frames = dict(live.get("frames") or {})
+                    frames.pop("streamer", None)
+                    outbound = {**live, "frames": frames}
+                await self.broadcast_live_json({"type": "live", "live": outbound})
             except Exception as exc:
                 await self.record_live_loop_error("live_poll_error", exc)
             await asyncio.sleep(max(0.05, self.config.live_frame_interval_seconds))

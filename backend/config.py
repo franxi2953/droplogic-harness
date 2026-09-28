@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .output_layout import data_root
+
 
 COCKPIT_ROOT = Path(__file__).resolve().parents[1]
 GITHUB_ROOT = COCKPIT_ROOT.parent
@@ -188,10 +190,12 @@ class SpeechConfig:
 class CockpitConfig:
     host: str = "127.0.0.1"
     port: int = 8787
-    runs_dir: str = "runs"
-    logs_dir: str | None = None
-    runtime_dir: str = "runtime"
-    captures_dir: str = field(default_factory=lambda: str(Path.home() / "Documents" / "DropLogic" / "captures"))
+    data_root: str = field(default_factory=lambda: str(data_root()))
+    unified_output: bool = False
+    runs_dir: str = field(default_factory=lambda: str(data_root() / "Experiments"))
+    logs_dir: str | None = field(default_factory=lambda: str(data_root() / ".runtime" / "dashboard" / "logs"))
+    runtime_dir: str = field(default_factory=lambda: str(data_root() / ".runtime" / "dashboard"))
+    captures_dir: str = field(default_factory=lambda: str(data_root() / "UnassignedCaptures"))
     live_frame_interval_seconds: float = 0.33
     live_scene_interval_seconds: float = 0.1
     live_streamer_interval_seconds: float = 0.12
@@ -222,7 +226,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
     cfg = CockpitConfig(
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8787)),
-        runs_dir=str(raw.get("runs_dir", "runs")),
+        runs_dir=str(raw.get("runs_dir", CockpitConfig().runs_dir)),
         live_frame_interval_seconds=float(raw.get("live_frame_interval_seconds", 0.33)),
         live_scene_interval_seconds=float(raw.get("live_scene_interval_seconds", 0.1)),
         live_streamer_interval_seconds=float(raw.get("live_streamer_interval_seconds", 0.12)),
@@ -338,6 +342,11 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         path = Path(expand_path(str(value)) or str(value))
         return str((path if path.is_absolute() else base / path).resolve())
 
+    shared_root = paths.get("root")
+    if shared_root is not None:
+        cfg.data_root = absolute(shared_root)
+        cfg.unified_output = True
+    shared = Path(cfg.data_root)
     dashboard = paths.get("dashboard", {})
     droplogic = paths.get("droplogic", {})
     for name, values, allowed in (
@@ -347,56 +356,20 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         if not isinstance(values, dict) or set(values) - allowed:
             raise ValueError(f"Invalid paths.{name}; allowed keys: {sorted(allowed)}")
     dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
+    if shared_root is not None and not dash_root:
+        cfg.runs_dir = str(shared / "Experiments")
+        cfg.logs_dir = str(shared / ".runtime" / "dashboard" / "logs")
+        cfg.runtime_dir = str(shared / ".runtime" / "dashboard")
     for key in ("runs", "logs", "runtime"):
         value = dashboard.get(key)
         if value is not None or dash_root:
             setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
     # Scene producer and consumer must share the very same path.
-    if dashboard.get("runtime") is not None or dash_root:
+    if dashboard.get("runtime") is not None or dash_root or shared_root is not None:
         cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
     env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
                  "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
-    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else None
-    for key, env_name in env_names.items():
-        if key in droplogic:
-            cfg.mcp.env[env_name] = absolute(droplogic[key])
-        elif drop_root and key != "root":
-            cfg.mcp.env[env_name] = str(Path(drop_root) / key)
-    # An explicit logs directory supersedes an inherited per-file override.
-    if drop_root or "logs" in droplogic:
-        cfg.mcp.env["DROPLOGIC_LOG_FILE"] = str(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]) / "droplogic_debug.log")
-    cfg.captures_dir = cfg.mcp.env.get("DROPLOGIC_CAPTURE_ROOT") or os.environ.get("DROPLOGIC_CAPTURE_ROOT") or cfg.captures_dir
-
-
-def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) -> None:
-    """Resolve operator output destinations once, before starting any process.
-
-    TOML/JSON path-table values override legacy output environment settings.
-    This does not load DropLogic or give agents access to these directories.
-    """
-    def absolute(value):
-        path = Path(expand_path(str(value)) or str(value))
-        return str((path if path.is_absolute() else base / path).resolve())
-
-    dashboard = paths.get("dashboard", {})
-    droplogic = paths.get("droplogic", {})
-    for name, values, allowed in (
-        ("dashboard", dashboard, {"root", "runs", "logs", "runtime"}),
-        ("droplogic", droplogic, {"root", "captures", "logs", "runtime"}),
-    ):
-        if not isinstance(values, dict) or set(values) - allowed:
-            raise ValueError(f"Invalid paths.{name}; allowed keys: {sorted(allowed)}")
-    dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
-    for key in ("runs", "logs", "runtime"):
-        value = dashboard.get(key)
-        if value is not None or dash_root:
-            setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
-    # Scene producer and consumer must share the very same path.
-    if dashboard.get("runtime") is not None or dash_root:
-        cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
-    env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
-                 "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
-    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else None
+    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else (str(shared / ".runtime" / "droplogic") if shared_root is not None else None)
     for key, env_name in env_names.items():
         if key in droplogic:
             cfg.mcp.env[env_name] = absolute(droplogic[key])

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -192,7 +193,8 @@ async def run_proxy(config_path: str | None = None) -> None:
     live_ws_server = None
     try:
         app.researcher.start(app)
-        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir, captures_dir=getattr(config, "captures_dir", None), researcher=app.researcher)
+        mcp_env = getattr(getattr(config, "mcp", None), "env", {}) or {}
+        httpd = start_http_server(config.host, config.port, app.recorder.runs_dir, captures_dir=getattr(config, "captures_dir", None), researcher=app.researcher, mjpeg_port=int(mcp_env.get("DROPLOGIC_MJPEG_PORT", os.environ.get("DROPLOGIC_MJPEG_PORT", "8791"))))
         ws_port = config.port + 1
         live_ws_port = config.port + 2
         ws_server = await websockets.serve(

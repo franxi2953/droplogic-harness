@@ -3972,6 +3972,11 @@ pre {
   gap: 8px;
 }
 
+.run-actions #newRunName {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
 .runs-list {
   min-height: 0;
   margin: 0;

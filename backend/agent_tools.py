@@ -4,7 +4,7 @@ from typing import Any
 from .state_events import STATE_SOURCES
 
 
-DASHBOARD_INTERNAL_TOOLS = {"dashboard_scene", "select_guide_context"}
+DASHBOARD_INTERNAL_TOOLS = {"dashboard_scene", "select_guide_context", "configure_run_output"}
 DASHBOARD_EVENT_WAKE_TOOL = "dashboard_wait_for_event"
 DASHBOARD_CANCEL_EVENT_WAKE_TOOL = "dashboard_cancel_event_wait"
 DASHBOARD_LIST_EVENTS_TOOL = "dashboard_list_events"

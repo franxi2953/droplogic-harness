@@ -8,15 +8,16 @@ port = 8787
 # Relative paths resolve beside this file, NOT relative to root below.
 # Windows paths use single quotes, e.g. 'D:\Experiments\dashboard'.
 # When migrating, keep existing folders to retain runs and saved state.
+[paths]
+root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
+
 [paths.dashboard]
-root = "output/dashboard"
 # Individual overrides, optional:
-# runs = 'D:\Experiments\dashboard-runs'
+# runs = 'D:\Experiments\runs'
 # logs = 'D:\Experiments\dashboard-logs'
 # runtime = 'D:\Experiments\dashboard-runtime'
 
 [paths.droplogic]
-root = "output/droplogic"
 # captures = 'D:\Experiments\captures'
 # logs = 'D:\Experiments\hardware-logs'
 # runtime = 'D:\Experiments\hardware-state'
@@ -127,8 +128,11 @@ preload = false
 [researcher]
 enabled = true
 port = 8790
-runs_dir = "output/researcher/runs"
-private_dir = "runtime/researcher" # Launcher credentials; outside all data mounts.
+# By default, Docker workspaces live under Documents/DropLogic/.researcher/runs
+# and credentials under Documents/DropLogic/.runtime/researcher.
+# Both stay outside Experiments, which Docker mounts read-only.
+# runs_dir = 'D:\PrivateResearcherWorkspaces'
+# private_dir = 'D:\PrivateResearcherRuntime'
 permissions = ["read", "full"]
 default_permission = "full"
 memory = "4g"
