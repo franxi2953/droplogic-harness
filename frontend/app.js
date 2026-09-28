@@ -875,12 +875,6 @@ function stageMotionPosition(options = {}) {
       : 1;
     return interpolateStagePosition(motion.start, motion.target, eased);
   }
-  if (options.includeFreshFinal !== false && motion.lastPosition && Date.now() - Number(motion.lastPositionAt || 0) < 5000) {
-    return normalizeStagePosition(motion.lastPosition);
-  }
-  if (options.includeEvent !== false && motion.eventPosition) {
-    return normalizeStagePosition(motion.eventPosition);
-  }
   return null;
 }
 
@@ -909,7 +903,10 @@ function beginStageMotionFromCommand(command = {}) {
     || normalizeStagePosition(state.calibration.localPosition)
     || target;
   const durationMs = estimateStageMotionDurationMs(start, target, command);
-  state.stageMotion.active = true;
+  // A command target is intent, not a hardware readback. Keep the live stage
+  // position visible until the runtime reports that the hardware has moved.
+  state.stageMotion.active = false;
+  state.stageMotion.awaitingReadback = true;
   state.stageMotion.start = start;
   state.stageMotion.target = target;
   state.stageMotion.startedAt = performance.now();
@@ -919,8 +916,6 @@ function beginStageMotionFromCommand(command = {}) {
   state.stageMotion.callEventId = String(command.call_event_id || command.callEventId || "");
   state.stageMotion.source = String(command.source || command.via || "");
   state.stageMotion.lastRenderAt = 0;
-  scheduleStageMotionAnimation();
-  renderMatrixPanel(state.live || {});
   return true;
 }
 
@@ -930,12 +925,11 @@ function finishStageMotionFromPayload(payload = {}) {
     || stageMotionTargetFromPayload(payload)
     || normalizeStagePosition(state.stageMotion.target);
   if (actual) {
-    state.stageMotion.lastPosition = actual;
-    state.stageMotion.lastPositionAt = Date.now();
     state.stageMotion.eventPosition = actual;
     state.stageMotion.eventPositionAt = Date.now();
   }
   state.stageMotion.active = false;
+  state.stageMotion.awaitingReadback = false;
   state.stageMotion.start = null;
   state.stageMotion.target = null;
   if (state.stageMotion.raf !== null) {
@@ -1128,18 +1122,15 @@ function syncStageMotionWithLive() {
     finishStageMotionFromPayload({ actual_position: livePosition });
     return;
   }
-  if (state.stageMotion.lastPosition && stagePositionsClose(livePosition, state.stageMotion.lastPosition)) {
-    state.stageMotion.eventPosition = livePosition;
-    state.stageMotion.eventPositionAt = Date.now();
-    state.stageMotion.lastPosition = null;
-    state.stageMotion.lastPositionAt = 0;
-    return;
-  }
-  if (state.stageMotion.lastPosition && !observedAt) {
-    return;
-  }
   state.stageMotion.eventPosition = livePosition;
   state.stageMotion.eventPositionAt = Date.now();
+  if (state.stageMotion.awaitingReadback) {
+    const start = state.stageMotion.start;
+    const target = state.stageMotion.target;
+    if (start && target && !stagePositionsClose(livePosition, start)) {
+      state.stageMotion.awaitingReadback = false;
+    }
+  }
 }
 
 function stagePositionsClose(a, b) {

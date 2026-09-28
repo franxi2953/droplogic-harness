@@ -79,4 +79,19 @@ vm.runInContext(`
 `, context);
 assert.equal(context.strokeCount, 2);
 
+vm.runInContext(`
+  state.live = { state: { value: { xy_stage: { position: { X: 10, Y: 20, Z: 30 } } } } };
+  beginStageMotionFromCommand({ position: { X: 90, Y: 100, Z: 110 }, source: "matrix" });
+`, context);
+assert.equal(vm.runInContext("state.stageMotion.active", context), false);
+assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext("rawLiveStagePosition()", context))), { X: 10, Y: 20, Z: 30 });
+assert.equal(vm.runInContext("stageMotionPosition()", context), null);
+vm.runInContext("handleStageMotionMessage({ phase: 'queued', target_position: { X: 90, Y: 100, Z: 110 } })", context);
+assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext("rawLiveStagePosition()", context))), { X: 10, Y: 20, Z: 30 });
+vm.runInContext(`
+  state.live = { state: { value: { xy_stage: { position: { X: 90, Y: 100, Z: 110 } } } } };
+  syncStageMotionWithLive();
+`, context);
+assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext("rawLiveStagePosition()", context))), { X: 90, Y: 100, Z: 110 });
+
 console.log("Live UI updates passed");
