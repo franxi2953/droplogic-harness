@@ -7,7 +7,13 @@ from pathlib import Path
 
 def data_root() -> Path:
     configured = os.environ.get("DROPLOGIC_DATA_ROOT")
-    return Path(configured).expanduser().resolve() if configured else Path.home() / "Documents" / "DropLogic"
+    if configured:
+        return Path(configured).expanduser().resolve()
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = Path.cwd()
+    return home / "Documents" / "DropLogic"
 
 
 def experiment_dir(runs_dir: Path, run_id: str) -> Path:

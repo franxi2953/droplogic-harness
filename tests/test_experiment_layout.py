@@ -3,11 +3,18 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from backend.mcp_client import McpStdioClient
-from backend.output_layout import run_capture_dir, run_log_dir
+from backend.output_layout import data_root, run_capture_dir, run_log_dir
 from backend.recorder import RunRecorder
 from backend.researcher import ResearcherBridge, resolve_settings
+
+
+def test_default_data_root_survives_missing_home_environment() -> None:
+    with patch("backend.output_layout.Path.home", side_effect=RuntimeError("No home")):
+        with patch.dict("os.environ", {}, clear=True):
+            assert data_root() == Path.cwd() / "Documents" / "DropLogic"
 
 
 def test_run_folder_uses_title_and_collision_resistant_id() -> None:
