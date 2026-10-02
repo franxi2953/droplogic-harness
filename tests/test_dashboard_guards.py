@@ -45,6 +45,7 @@ from backend.agent_tools import (
     filter_agent_tools,
 )
 from backend.mcp_client import McpStdioClient
+from backend.goals import GOAL_MAX_CHARS, goal_status_from_events
 from backend.recorder import RunRecorder
 from backend.runtime_utils import websocket_closed_ok
 from backend.ai_provider import MODEL_ATTACHMENTS_KEY
@@ -52,6 +53,19 @@ from backend.server import CockpitApp, exception_diagnostic, parse_next_guide_de
 
 
 class AgentFailureDiagnosticTests(unittest.TestCase):
+    def test_stage_queue_timing_uses_the_enqueued_command(self) -> None:
+        app = object.__new__(CockpitApp)
+        result = {"update_result": {
+            "success": True, "key": "xy_stage.position", "priority": "CRITICAL",
+            "enqueued_at": 100.025,
+        }, "queue_wait": {"queues": {"HIGH": {"last_command": {
+            "path": "xy_stage.position", "queued_at": 99.0,
+        }}}}}
+        timing = app.stage_queue_timing_from_result(result, {"t": 100.0})
+        self.assertEqual(timing["stage_queue_enqueued_at"], 100.025)
+        self.assertEqual(timing["stage_queue_priority"], "CRITICAL")
+        self.assertEqual(timing["stage_call_to_queue_seconds"], 0.025)
+
     def test_empty_exception_keeps_type_and_repr(self) -> None:
         self.assertEqual(
             exception_diagnostic(AssertionError()),
@@ -127,6 +141,134 @@ class AgentContinuityGuardTests(unittest.TestCase):
 
 
 class LiveWebSocketDisconnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_move_starts_before_call_event_disk_write_finishes(self) -> None:
+        app = object.__new__(CockpitApp)
+        call_write_started = asyncio.Event()
+        release_call_write = asyncio.Event()
+        tool_started = asyncio.Event()
+        sent = []
+        call_ids = []
+
+        class Socket:
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+        async def record_stage_call(call_event_id, **fields):
+            call_ids.append(call_event_id)
+            call_write_started.set()
+            await release_call_write.wait()
+            return {"type": "mcp_tool_call", "t": call_event_id, **fields}
+
+        async def record(event_type, **fields):
+            return {"type": event_type, "t": 2.0, **fields}
+
+        async def no_result(*_args, **_kwargs):
+            return None
+
+        async def tool_result(*_args, **_kwargs):
+            tool_started.set()
+            return {"ok": True, "queued_only": True}, {}
+
+        app.record_stage_tool_call = record_stage_call
+        app.record = record
+        app.ensure_mcp_started_for_tool = no_result
+        app.mcp_health_guard_result = no_result
+        app.broadcast_stage_motion_start = no_result
+        app.broadcast_stage_motion_end = no_result
+        app._call_mcp_timed_with_initialization_progress = tool_result
+        app.track_mcp_operation = lambda _tool, result, **_kwargs: asyncio.sleep(0, result)
+        app.prepare_visual_tool_result_for_model = lambda _tool, _args, result, **_kwargs: (result, None, None)
+        app.dashboard_user_tool_timeout_seconds = lambda *_args: 20.0
+        app.dashboard_tool_timing = lambda **_kwargs: {}
+        app.maybe_start_melting_curve_monitor = lambda *_args, **_kwargs: None
+        task = asyncio.create_task(app.handle_message(Socket(), {
+            "type": "mcp_tool", "tool": "move_stage", "arguments": {
+                "position": {"X": 1}, "wait_for_queue": False, "wait_for_completion": False,
+            },
+        }))
+        await asyncio.wait_for(call_write_started.wait(), 1)
+        await asyncio.wait_for(tool_started.wait(), 1)
+        self.assertFalse(task.done())
+        release_call_write.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(sent[0]["event"]["call_event_id"], call_ids[0])
+        self.assertEqual(sent[0]["type"], "tool_result")
+
+    async def test_stage_move_does_not_build_full_status_after_result(self) -> None:
+        app = object.__new__(CockpitApp)
+        sent = []
+
+        class Socket:
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+        async def record(event_type, **fields):
+            return {"type": event_type, "t": 1.0, **fields}
+
+        async def no_result(*_args, **_kwargs):
+            return None
+
+        async def tool_result(*_args, **_kwargs):
+            return {"ok": True, "queued_only": True}, {"mcp_total_seconds": 0.01}
+
+        app.record = record
+        app.ensure_mcp_started_for_tool = no_result
+        app.mcp_health_guard_result = no_result
+        app.broadcast_stage_motion_start = no_result
+        app.broadcast_stage_motion_end = no_result
+        app._call_mcp_timed_with_initialization_progress = tool_result
+        app.track_mcp_operation = lambda _tool, result, **_kwargs: asyncio.sleep(0, result)
+        app.prepare_visual_tool_result_for_model = lambda _tool, _args, result, **_kwargs: (result, None, None)
+        app.dashboard_user_tool_timeout_seconds = lambda *_args: 20.0
+        app.dashboard_tool_timing = lambda **_kwargs: {}
+        app.maybe_start_melting_curve_monitor = lambda *_args, **_kwargs: None
+        app.status = lambda: self.fail("full status ran after stage move")
+
+        await app.handle_message(Socket(), {"type": "mcp_tool", "tool": "move_stage",
+                                           "arguments": {"position": {"X": 1},
+                                                         "wait_for_queue": False,
+                                                         "wait_for_completion": False}})
+        self.assertEqual([item["type"] for item in sent], ["tool_result"])
+
+    async def test_stage_socket_dispatches_only_stage_moves(self) -> None:
+        class StageSocket:
+            def __init__(self):
+                self.sent = []
+                self.messages = iter([
+                    json.dumps({"type": "mcp_tool", "tool": "health_check"}),
+                    json.dumps({"type": "mcp_tool", "tool": "move_stage", "arguments": {"position": {"X": 1}}}),
+                ])
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self.messages)
+                except StopIteration:
+                    await called.wait()
+                    raise StopAsyncIteration
+
+        called = asyncio.Event()
+        calls = []
+        app = object.__new__(CockpitApp)
+        app.stage_clients = set()
+        app._client_send_locks = {}
+
+        async def handle_message(_socket, message):
+            calls.append(message)
+            called.set()
+
+        app.send_current_stage_readback = lambda _socket: asyncio.sleep(0)
+        app.handle_message = handle_message
+        socket = StageSocket()
+        await asyncio.wait_for(app.handle_stage_ws(socket), 1)
+        self.assertEqual([message["tool"] for message in calls], ["move_stage"])
+        self.assertEqual(socket.sent, [{"type": "stage_capabilities", "move_stage": True}])
+
     async def test_expected_stale_disconnect_is_not_recorded_as_an_error(self) -> None:
         class StaleSocket:
             def __aiter__(self) -> "StaleSocket":
@@ -156,7 +298,68 @@ class LiveWebSocketDisconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(socket, app.live_clients)
 
 
+class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_clients_skips_scene_serialization(self) -> None:
+        app = object.__new__(CockpitApp)
+        with patch("backend.server.json.dumps", side_effect=AssertionError("serialized without clients")):
+            await app.broadcast_to_clients(set(), {"type": "live_scene", "scene": {"available": True}})
+
+    async def test_scene_serialization_yields_to_stage_messages(self) -> None:
+        app = object.__new__(CockpitApp)
+        app._client_send_locks = {}
+        sent = []
+
+        async def send_text(client, message, **_kwargs):
+            sent.append((client, json.loads(message)))
+
+        app.send_text = send_text
+        scene_client = object()
+        stage_client = object()
+        payload = {"type": "live_scene", "scene": {"available": True, "cells": list(range(50000))}}
+        scene_task = asyncio.create_task(app.broadcast_to_clients({scene_client}, payload))
+        stage_task = asyncio.create_task(app.broadcast_to_clients(
+            {stage_client}, {"type": "stage_readback", "readback": {"position": {"X": 1, "Y": 2, "Z": 3}}}
+        ))
+        await asyncio.gather(scene_task, stage_task)
+
+        self.assertEqual(sent[0][0], stage_client)
+        self.assertEqual(sent[1], (scene_client, payload))
+
+
 class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_limit_accepts_6000_and_rejects_6001_characters(self) -> None:
+        class Socket:
+            async def send(self, payload: str) -> None:
+                json.loads(payload)
+
+        recorded: list[str] = []
+        app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(run_id="run-1")
+        app.goal_status = lambda: {"objective": "", "status": "none"}
+        app.status = lambda: {"goal": goal_status_from_events([])}
+
+        async def record(_event_type: str, **fields: object) -> None:
+            recorded.append(str(fields["objective"]))
+
+        async def broadcast(_payload: dict[str, object]) -> None:
+            return None
+
+        app.record = record
+        app.broadcast_json = broadcast
+
+        self.assertEqual(GOAL_MAX_CHARS, 6000)
+        self.assertEqual(app.status()["goal"]["max_chars"], 6000)
+        await app.handle_message(
+            Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 6000}
+        )
+        self.assertEqual(recorded, ["x" * 6000])
+
+        with self.assertRaisesRegex(ValueError, r"6001 > 6000"):
+            await app.handle_message(
+                Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 6001}
+            )
+        self.assertEqual(len(recorded), 1)
+
     async def test_goal_status_is_published_before_agent_start(self) -> None:
         class Socket:
             async def send(self, payload: str) -> None:
@@ -605,6 +808,77 @@ class AgentExecutionWaitRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["dashboard_routed_from_tool"], "executor_status")
         self.assertEqual(result["dashboard_actual_tool"], "execution_wait_status")
 
+    async def test_motion_health_guard_requests_lightweight_status(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.mcp = SimpleNamespace(running=True)
+        calls = []
+
+        async def healthy_tool(tool, arguments=None, **kwargs):
+            calls.append((tool, arguments, kwargs))
+            return {"ok": True}
+
+        app.safe_tool = healthy_tool
+        result = await app.mcp_health_guard_result("move_stage", via="dashboard_user")
+
+        self.assertIsNone(result)
+        self.assertEqual(calls[0][0:2], ("health_check", {"detail": "guard"}))
+
+    async def test_recent_idle_live_snapshot_skips_health_rpc_for_motion(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.mcp = SimpleNamespace(running=True)
+        app.live = {
+            "updated_at": "2099-01-01T00:00:00+00:00",
+            "runtime": {"system": {"loaded": True, "queue_summary": {"pending_commands": 0}}},
+        }
+
+        async def unexpected_health(*_args: object, **_kwargs: object):
+            raise AssertionError("health RPC should be skipped")
+
+        app.safe_tool = unexpected_health
+        result = await app.mcp_health_guard_result("move_stage", via="dashboard_user")
+
+        self.assertIsNone(result)
+
+    async def test_live_critical_worker_skips_health_rpc_with_lower_priority_work(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.mcp = SimpleNamespace(running=True)
+        app.live = {
+            "updated_at": "2099-01-01T00:00:00+00:00",
+            "runtime": {"system": {"loaded": True, "queue_summary": {
+                "pending_commands": 3,
+                "queues": {
+                    "CRITICAL": {"pending_commands": 0, "worker_alive": True},
+                    "LOW": {"pending_commands": 3, "worker_alive": True},
+                },
+            }}},
+        }
+
+        async def unexpected_health(*_args: object, **_kwargs: object):
+            raise AssertionError("lower-priority work must not delay a stage command")
+
+        app.safe_tool = unexpected_health
+        self.assertIsNone(await app.mcp_health_guard_result("move_stage", via="dashboard_user"))
+
+    async def test_stopped_critical_worker_still_requires_health_rpc(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.mcp = SimpleNamespace(running=True)
+        app.live = {
+            "updated_at": "2099-01-01T00:00:00+00:00",
+            "runtime": {"system": {"loaded": True, "queue_summary": {
+                "pending_commands": 0,
+                "queues": {"CRITICAL": {"pending_commands": 0, "worker_alive": False}},
+            }}},
+        }
+        calls = []
+
+        async def healthy_tool(tool, arguments=None, **kwargs):
+            calls.append((tool, arguments))
+            return {"ok": True}
+
+        app.safe_tool = healthy_tool
+        self.assertIsNone(await app.mcp_health_guard_result("move_stage", via="dashboard_user"))
+        self.assertEqual(calls[0], ("health_check", {"detail": "guard"}))
+
     async def test_planning_job_status_waits_when_background_planning_running(self) -> None:
         class FakeMcp:
             def __init__(self) -> None:
@@ -774,6 +1048,7 @@ class MainWebSocketHeartbeatTests(unittest.IsolatedAsyncioTestCase):
         app.clients = set()
         app.live = None
         app._client_send_locks = {}
+        app._selected_recorder = SimpleNamespace(run_id="test")
         app.status = lambda: {"ok": True}
         app.run_loaded_payload = lambda: {"type": "run_loaded"}
 
@@ -795,7 +1070,8 @@ class MainWebSocketHeartbeatTests(unittest.IsolatedAsyncioTestCase):
             for payload in sent_payloads
             if payload == {"type": "status", "status": {"ok": True}}
         ]
-        self.assertEqual(len(status_payloads), 2)
+        self.assertEqual(len(status_payloads), 1)
+        self.assertTrue(any(payload.get("status", {}).get("loading_dashboard_history") for payload in sent_payloads))
 
 
 class GuideContextGuardTests(unittest.TestCase):

@@ -88,6 +88,14 @@ function renderStateGrid(live) {
   }
 }
 
+function refreshStageCardReadback() {
+  resolvePendingMetricEditFromLive(state.live || {});
+  const card = $("stateGrid")?.querySelector('[data-kind="stage"]');
+  const body = card?.querySelector(".state-card-body");
+  if (!body || body.querySelector(".metric.editing")) return;
+  body.replaceChildren(renderStageCard(getPath(currentLiveState(), "xy_stage")));
+}
+
 function stateGridRenderKey(live) {
   const value = live?.state?.value || live?.state?.result?.value || live?.state || {};
   const stage = getPath(value, "xy_stage") || {};
@@ -109,7 +117,7 @@ function stateGridRenderKey(live) {
     },
     queues,
     stage: {
-      position: stage.position || {},
+      position: typeof verifiedStagePosition === "function" ? verifiedStagePosition() || {} : stage.position || {},
       motion: stage.motion_params || {},
     },
     matrix: {
@@ -257,7 +265,7 @@ function selectStreamerSource(target) {
 }
 
 function renderStageCard(stage) {
-  const position = stage?.position || {};
+  const position = typeof verifiedStagePosition === "function" ? verifiedStagePosition() || {} : stage?.position || {};
   const motion = stage?.motion_params || {};
   const wrapper = document.createElement("div");
   wrapper.className = "instrument-block";
@@ -653,32 +661,25 @@ function commitStageMetric(editor, rawValue) {
     appendStateEditError("Stage needs current X and Y before editing one axis.");
     return { ok: false };
   }
-  if (typeof beginStageMotionFromCommand === "function") {
-    beginStageMotionFromCommand({
-      position: {
-        X: Math.trunc(next.X),
-        Y: Math.trunc(next.Y),
-        ...(Number.isFinite(next.Z) ? { Z: Math.trunc(next.Z) } : {}),
-      },
-      source: "state_edit",
-      wait_timeout_seconds: 20,
-    });
-  }
-  send({
+  const position = {
+    X: Math.trunc(next.X),
+    Y: Math.trunc(next.Y),
+    ...(Number.isFinite(next.Z) ? { Z: Math.trunc(next.Z) } : {}),
+  };
+  sendStageMotionTool({
     type: "mcp_tool",
     tool: "move_stage",
     arguments: {
-      position: {
-        X: Math.trunc(next.X),
-        Y: Math.trunc(next.Y),
-        ...(Number.isFinite(next.Z) ? { Z: Math.trunc(next.Z) } : {}),
-      },
+      position,
       wait_timeout_seconds: 20,
       poll_interval: 0.1,
       wait_for_queue: false,
       wait_for_completion: false,
     },
   });
+  if (typeof beginStageMotionFromCommand === "function") {
+    beginStageMotionFromCommand({ position, source: "state_edit", wait_timeout_seconds: 20 });
+  }
   return {
     ok: true,
     display: String(Math.trunc(value)),
@@ -919,8 +920,10 @@ function pendingMetricEditMatchesLive(pending, live) {
   const root = live?.state?.value || live?.state?.result?.value || live?.state || currentLiveState();
   if (!root || !expected.kind) return false;
   if (expected.kind === "stage") {
-    const value = Number(getPath(root, `xy_stage.position.${expected.axis}`));
-    return Number.isFinite(value) && Math.abs(value - Number(expected.value)) <= 2;
+    const position = typeof verifiedStagePosition === "function" ? verifiedStagePosition() : null;
+    const value = position?.[expected.axis];
+    return typeof value === "number" && Number.isFinite(value)
+      && Math.abs(value - Number(expected.value)) <= 2;
   }
   if (expected.kind === "stage_speed") {
     const velocity = Number(getPath(root, "xy_stage.motion_params.dMaxV"));
@@ -1039,9 +1042,8 @@ function currentLiveState() {
 }
 
 function currentStagePosition() {
-  if (typeof stageMotionPosition === "function") {
-    const animated = stageMotionPosition();
-    if (animated) return animated;
+  if (typeof verifiedStagePosition === "function") {
+    return verifiedStagePosition() || {};
   }
   return getPath(currentLiveState(), "xy_stage.position") || {};
 }

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import os
 import sys
 import time
 import traceback
 from contextlib import AsyncExitStack
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,37 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+
+class PriorityMcpLock:
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._held = False
+        self._waiters: list[tuple[int, int]] = []
+        self._sequence = 0
+
+    @asynccontextmanager
+    async def priority(self, value: int):
+        async with self._condition:
+            self._sequence += 1
+            ticket = (value, self._sequence)
+            heapq.heappush(self._waiters, ticket)
+            try:
+                while self._held or self._waiters[0] != ticket:
+                    await self._condition.wait()
+                heapq.heappop(self._waiters)
+                self._held = True
+            except BaseException:
+                if ticket in self._waiters:
+                    self._waiters.remove(ticket)
+                    heapq.heapify(self._waiters)
+                    self._condition.notify_all()
+                raise
+        try:
+            yield
+        finally:
+            async with self._condition:
+                self._held = False
+                self._condition.notify_all()
 
 class McpStdioClient:
     def __init__(
@@ -36,7 +69,7 @@ class McpStdioClient:
         self._lifecycle_task: asyncio.Task | None = None
         self._stop_requested: asyncio.Event | None = None
         self._lock = asyncio.Lock()
-        self._exclusive_call_lock = asyncio.Lock()
+        self._exclusive_call_lock = PriorityMcpLock()
         # A stdio ClientSession can remain non-None after its transport has
         # been closed.  Keep a small amount of connection telemetry so the
         # dashboard can distinguish a real start from stale-channel recovery.
@@ -287,8 +320,8 @@ class McpStdioClient:
         # Runtime tools redirect process-global stdout and access vendor
         # hardware libraries. Overlapping calls can corrupt the JSON-RPC
         # stream even when each individual tool is read-only.
-        lock = self._exclusive_call_lock
-        async with lock:
+        priority = 0 if name == "move_stage" else 10
+        async with self._exclusive_call_lock.priority(priority):
             acquired = time.perf_counter()
             timeout = (
                 timedelta(seconds=max(0.001, float(read_timeout_seconds)))
@@ -296,7 +329,7 @@ class McpStdioClient:
                 else None
             )
             try:
-                if self.run_output_provider is not None and name != "configure_run_output":
+                if self.run_output_provider is not None and name not in {"configure_run_output", "move_stage"}:
                     destinations = tuple(self.run_output_provider())
                     if destinations != self._configured_run_output:
                         configured = await self._session.call_tool(
@@ -332,7 +365,7 @@ class McpStdioClient:
     async def list_tools(self) -> Any:
         if self._session is None:
             raise RuntimeError("MCP server is not running.")
-        async with self._exclusive_call_lock:
+        async with self._exclusive_call_lock.priority(10):
             try:
                 result = await self._session.list_tools()
             except Exception as first_error:

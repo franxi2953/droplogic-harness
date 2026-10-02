@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-GOAL_MAX_CHARS = 4000
+GOAL_MAX_CHARS = 6000
 
 
 def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = False) -> dict[str, Any]:

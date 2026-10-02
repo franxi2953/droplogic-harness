@@ -197,7 +197,7 @@ class CockpitConfig:
     runtime_dir: str = field(default_factory=lambda: str(data_root() / ".runtime" / "dashboard"))
     captures_dir: str = field(default_factory=lambda: str(data_root() / "UnassignedCaptures"))
     live_frame_interval_seconds: float = 0.33
-    live_scene_interval_seconds: float = 0.1
+    live_scene_interval_seconds: float = 0.05
     live_streamer_interval_seconds: float = 0.12
     live_state_interval_seconds: float = 1.0
     mcp: McpConfig = field(default_factory=McpConfig)
@@ -228,7 +228,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
         port=int(raw.get("port", 8787)),
         runs_dir=str(raw.get("runs_dir", CockpitConfig().runs_dir)),
         live_frame_interval_seconds=float(raw.get("live_frame_interval_seconds", 0.33)),
-        live_scene_interval_seconds=float(raw.get("live_scene_interval_seconds", 0.1)),
+        live_scene_interval_seconds=float(raw.get("live_scene_interval_seconds", 0.05)),
         live_streamer_interval_seconds=float(raw.get("live_streamer_interval_seconds", 0.12)),
         live_state_interval_seconds=float(raw.get("live_state_interval_seconds", 1.0)),
         mcp=McpConfig(

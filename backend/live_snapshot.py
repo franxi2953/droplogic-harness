@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import traceback as traceback_module
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -159,16 +160,20 @@ class LiveSnapshotMixin:
             self._stream_task = asyncio.create_task(self.streamer_frame_loop())
         if getattr(self, "_scene_task", None) is None or self._scene_task.done():
             self._scene_task = asyncio.create_task(self.scene_snapshot_loop())
+        if getattr(self, "_stage_task", None) is None or self._stage_task.done():
+            self._stage_task = asyncio.create_task(self.stage_readback_loop())
 
     async def stop_live_polling(self) -> None:
         tasks = [
             self._poll_task,
             getattr(self, "_stream_task", None),
             getattr(self, "_scene_task", None),
+            getattr(self, "_stage_task", None),
         ]
         self._poll_task = None
         self._stream_task = None
         self._scene_task = None
+        self._stage_task = None
         for task in tasks:
             if task is None or task.done():
                 continue
@@ -177,6 +182,10 @@ class LiveSnapshotMixin:
                 await task
             except asyncio.CancelledError:
                 pass
+        executor = getattr(self, "_stage_read_executor", None)
+        self._stage_read_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     async def live_poll_loop(self) -> None:
         last_state_poll = 0.0
@@ -278,7 +287,9 @@ class LiveSnapshotMixin:
                     key = scene_snapshot_key(scene)
                     if key and key != last_key:
                         last_key = key
-                        scene = self.compact_live_scene(self.annotate_live_scene(scene))
+                        scene = await asyncio.to_thread(
+                            self.compact_live_scene, self.annotate_live_scene(scene)
+                        )
                         self.live = self.merge_live_scene(self.live or {}, scene)
                         await self.broadcast_live_json(
                             {
@@ -294,8 +305,83 @@ class LiveSnapshotMixin:
             except Exception as exc:
                 await self.record_live_loop_error("live_scene_error", exc)
             elapsed = time.monotonic() - started
-            interval = max(0.05, float(getattr(self.config, "live_scene_interval_seconds", 0.1)))
+            interval = max(0.05, float(getattr(self.config, "live_scene_interval_seconds", 0.05)))
             await asyncio.sleep(max(0.01, interval - elapsed))
+
+    async def stage_readback_loop(self) -> None:
+        scene_path = Path(self.config.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"])
+        stage_path = scene_path.with_name("stage_readback.json")
+        last_readback_key = None
+        while self.mcp.running:
+            started = time.monotonic()
+            try:
+                readback = await self.read_stage_readback_async(stage_path)
+                runtime = self.live.get("runtime") if isinstance(self.live, dict) else None
+                session_id = live_runtime_session_id(runtime)
+                if self.valid_stage_readback(readback, session_id):
+                    readback_key = (session_id, readback["observed_at"])
+                else:
+                    readback_key = None
+                if readback_key is not None and readback_key != last_readback_key:
+                    last_readback_key = readback_key
+                    payload = {"type": "stage_readback", "readback": readback}
+                    if getattr(self, "stage_clients", None):
+                        await self.broadcast_stage_json(payload, timeout_seconds=0.015)
+                    else:
+                        # Keep older /live-only dashboards functional until
+                        # their dedicated /stage socket is connected.
+                        await self.broadcast_live_json(payload, timeout_seconds=0.08)
+            except Exception as exc:
+                await self.record_live_loop_error("stage_readback_error", exc)
+            await asyncio.sleep(max(0.001, 0.02 - (time.monotonic() - started)))
+
+    @staticmethod
+    def read_stage_readback_file(path: Path) -> dict[str, Any]:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    async def read_stage_readback_async(self, path: Path) -> dict[str, Any]:
+        executor = getattr(self, "_stage_read_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dashboard-stage-read")
+            self._stage_read_executor = executor
+        return await asyncio.get_running_loop().run_in_executor(
+            executor, self.read_stage_readback_file, path
+        )
+
+    async def send_current_stage_readback(self, websocket: Any) -> None:
+        scene_path = self.config.mcp.env.get("DROPLOGIC_DASHBOARD_SCENE_PATH")
+        if not scene_path or not isinstance(self.live, dict):
+            return
+        session_id = live_runtime_session_id(self.live.get("runtime"))
+        stage_path = Path(scene_path).with_name("stage_readback.json")
+        readback = await self.read_stage_readback_async(stage_path)
+        if self.valid_stage_readback(readback, session_id):
+            await self.safe_send(
+                websocket,
+                {"type": "stage_readback", "readback": readback},
+                timeout_seconds=0.015,
+            )
+
+    @staticmethod
+    def valid_stage_readback(readback: Any, session_id: str | None) -> bool:
+        if not isinstance(readback, dict) or not session_id or readback.get("session_id") != session_id:
+            return False
+        position = readback.get("position")
+        if not isinstance(position, dict) or any(number_or_none(position.get(axis)) is None for axis in ("X", "Y", "Z")):
+            return False
+        observed_at = number_or_none(readback.get("observed_at"))
+        started_at = number_or_none(readback.get("read_started_at"))
+        freshness_origin = started_at if started_at is not None else observed_at
+        now = time.time()
+        return (
+            observed_at is not None
+            and freshness_origin is not None
+            and freshness_origin <= observed_at <= now
+            and 0 <= now - freshness_origin <= 0.1
+        )
 
     async def record_live_loop_error(self, event_type: str, exc: Exception) -> None:
         message = str(exc)
@@ -841,11 +927,11 @@ class LiveSnapshotMixin:
 
     def live_scene_snapshot_max_age_seconds(self) -> float:
         state_interval = number_or_none(getattr(self.config, "live_state_interval_seconds", 1.0))
-        scene_interval = number_or_none(getattr(self.config, "live_scene_interval_seconds", 0.1))
+        scene_interval = number_or_none(getattr(self.config, "live_scene_interval_seconds", 0.05))
         interval = max(
             0.0,
             state_interval if state_interval is not None else 1.0,
-            scene_interval if scene_interval is not None else 0.1,
+            scene_interval if scene_interval is not None else 0.05,
         )
         return max(LIVE_SCENE_SNAPSHOT_MAX_AGE_SECONDS, 6.0 * interval)
 

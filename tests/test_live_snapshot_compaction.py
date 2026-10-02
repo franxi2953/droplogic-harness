@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 import json
 import tempfile
@@ -24,6 +25,75 @@ class FakeLiveSnapshot(LiveSnapshotMixin):
 
 
 class StreamerSnapshotLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_loop_sends_each_new_real_readback(self) -> None:
+        class RunningFourTimes:
+            checks = 0
+
+            @property
+            def running(self) -> bool:
+                self.checks += 1
+                return self.checks <= 4
+
+        app = FakeLiveSnapshot()
+        app.mcp = RunningFourTimes()
+        app.config = SimpleNamespace(mcp=SimpleNamespace(env={
+            "DROPLOGIC_DASHBOARD_SCENE_PATH": "/tmp/dashboard_scene.json"}))
+        app.live = {"runtime": {"session_id": "current"}}
+        app.stage_clients = {object()}
+        first = {"session_id": "current", "observed_at": time.time(),
+                 "position": {"X": 10, "Y": 20, "Z": 30}}
+        second = {**first, "observed_at": first["observed_at"] + 0.001}
+        samples = iter((first, first, second, second))
+        sent = []
+
+        async def read(_path):
+            return next(samples)
+
+        async def broadcast(payload, **_kwargs):
+            sent.append(payload["readback"])
+
+        app.read_stage_readback_async = read
+        app.broadcast_stage_json = broadcast
+        await app.stage_readback_loop()
+        self.assertEqual(sent, [first, second])
+
+    async def test_stage_file_read_uses_dedicated_executor(self) -> None:
+        app = FakeLiveSnapshot()
+        app._poll_task = None
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stage_path = Path(temp_dir) / "stage_readback.json"
+            stage_path.write_text('{"position":{"X":1,"Y":2,"Z":3}}', encoding="utf-8")
+            readback = await asyncio.wait_for(app.read_stage_readback_async(stage_path), 0.5)
+            self.assertEqual(readback["position"], {"X": 1, "Y": 2, "Z": 3})
+            self.assertEqual(app._stage_read_executor._thread_name_prefix, "dashboard-stage-read")
+        await app.stop_live_polling()
+
+    async def test_new_live_client_receives_only_fresh_current_stage_readback(self) -> None:
+        app = FakeLiveSnapshot()
+        app.live = {"runtime": {"session_id": "current"}}
+        app._poll_task = None
+        sent = []
+
+        async def send(_websocket, message, **_kwargs):
+            sent.append(message)
+
+        app.safe_send = send
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scene_path = Path(temp_dir) / "dashboard_scene.json"
+            stage_path = scene_path.with_name("stage_readback.json")
+            app.config = SimpleNamespace(mcp=SimpleNamespace(env={
+                "DROPLOGIC_DASHBOARD_SCENE_PATH": str(scene_path)}))
+            readback = {"session_id": "current", "observed_at": time.time(),
+                        "position": {"X": 10, "Y": 20, "Z": 30}}
+            stage_path.write_text(json.dumps(readback), encoding="utf-8")
+            await app.send_current_stage_readback(object())
+            self.assertEqual(sent[0]["readback"], readback)
+            stage_path.write_text(json.dumps({**readback, "session_id": "old"}), encoding="utf-8")
+            await app.send_current_stage_readback(object())
+            self.assertEqual(len(sent), 1)
+        await app.stop_live_polling()
+        self.assertIsNone(app._stage_read_executor)
+
     async def test_state_poll_reuses_recent_scene_from_scene_loop(self) -> None:
         app = FakeLiveSnapshot()
         app.config = SimpleNamespace(live_state_interval_seconds=1.0, live_scene_interval_seconds=0.1)
@@ -135,6 +205,20 @@ class StreamerSnapshotLoopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveSceneMergeTests(unittest.TestCase):
+    def test_stage_readback_accepts_only_fresh_current_session_coordinates(self) -> None:
+        readback = {"session_id": "current", "observed_at": time.time(),
+                    "position": {"X": 10, "Y": 20, "Z": 30}}
+        self.assertTrue(FakeLiveSnapshot.valid_stage_readback(readback, "current"))
+        self.assertFalse(FakeLiveSnapshot.valid_stage_readback(readback, "old"))
+        self.assertFalse(FakeLiveSnapshot.valid_stage_readback(
+            {**readback, "observed_at": time.time() - 1}, "current"))
+        self.assertFalse(FakeLiveSnapshot.valid_stage_readback(
+            {**readback, "observed_at": time.time() - 0.2}, "current"))
+        self.assertFalse(FakeLiveSnapshot.valid_stage_readback(
+            {**readback, "read_started_at": time.time() - 0.2}, "current"))
+        self.assertFalse(FakeLiveSnapshot.valid_stage_readback(
+            {**readback, "position": {"X": 10, "Y": 20}}, "current"))
+
     def test_unchanged_scene_file_is_parsed_once(self) -> None:
         app = FakeLiveSnapshot()
         app.config = SimpleNamespace(mcp=SimpleNamespace(env={}),
@@ -161,6 +245,13 @@ class LiveSceneMergeTests(unittest.TestCase):
 
         self.assertEqual(scene_snapshot_key(scene), scene_snapshot_key(later))
         self.assertNotEqual(scene_snapshot_key(scene), scene_snapshot_key(changed))
+
+    def test_scene_key_ignores_stage_readback_between_unchanged_frames(self) -> None:
+        scene = {"session_id": "s", "revision": "r1", "frame": {"index": 3},
+                 "state": {"value": {"xy_stage": {"position": {"X": 10, "Y": 20, "Z": 30}}}}}
+        moved = {**scene, "state": {"value": {"xy_stage": {
+            "position": {"X": 11, "Y": 20, "Z": 30}}}}}
+        self.assertEqual(scene_snapshot_key(scene), scene_snapshot_key(moved))
 
     def test_live_scene_merge_uses_runtime_state_and_visualizers_from_scene(self) -> None:
         scene = {
