@@ -9,7 +9,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.modules.setdefault("websockets", SimpleNamespace(serve=None))
 sys.modules.setdefault(
@@ -1352,6 +1352,57 @@ class DashboardGoalCompletionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentRunIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_queued_wakeup_is_recorded_in_its_source_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            old_run = RunRecorder(runs_dir)
+            new_run = RunRecorder(runs_dir)
+            app = object.__new__(CockpitApp)
+            app.recorder = new_run
+            app._agent_task = asyncio.current_task()
+            app._agent_queue = []
+            app._event_wakeups = {}
+            recorded: list[tuple[str, str]] = []
+
+            async def record_for_run(run_id: str, event_type: str, **fields: object) -> dict[str, object]:
+                recorded.append((run_id, event_type))
+                return old_run.append(event_type, **fields)
+
+            app.record_for_run = record_for_run
+            app.broadcast_json = AsyncMock()
+            app.status = lambda: {"run_id": new_run.run_id}
+            await app.queue_agent_prompt(
+                None,
+                "continue old run",
+                requested_run_id=old_run.run_id,
+                event_type="agent_event_wakeup",
+            )
+
+            self.assertEqual(recorded, [(old_run.run_id, "agent_queued")])
+            self.assertEqual(new_run.events_for_run(new_run.run_id), [])
+
+    async def test_status_does_not_show_agent_from_another_selected_run(self) -> None:
+        app = object.__new__(CockpitApp)
+        selected = SimpleNamespace(run_id="selected", list_runs=lambda: [], events_for_run=lambda _run_id: [])
+        app._selected_recorder = selected
+        app._agent_task = asyncio.current_task()
+        app._agent_run_id = "old-run"
+        app._agent_queue = [{"run_id": "old-run"}]
+        app.mcp = SimpleNamespace(connection_generation=0, stale_transport_count=0, restart_requires_explicit=False, lifecycle_status=None, running=False, command_line=lambda: "")
+        app.now = "Thinking"
+        app.config = SimpleNamespace(speech=MagicMock(enabled=False))
+        app.ai = SimpleNamespace(status=lambda: {})
+        app.calibration = None
+        app.live = {}
+        app.streamer_frame_options = {}
+        app.context_capture_enabled = True
+        app.dashboard_timeline_control = lambda: None
+        app.active_event_wakeup_summaries = lambda run_id=None: []
+        app.goal_status = lambda run_id=None, recorder=None: {"status": "idle"}
+        app.audio_model_state = lambda: {}
+        self.assertFalse(app.status()["agent_busy"])
+        self.assertEqual(app.status()["agent_queue_length"], 0)
+
     async def test_goal_submission_without_run_id_is_rejected_as_stale_client(self) -> None:
         app = object.__new__(CockpitApp)
         app.recorder = SimpleNamespace(run_id="new-run")

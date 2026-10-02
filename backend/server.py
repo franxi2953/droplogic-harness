@@ -487,8 +487,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return 30.0
         return DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS
 
-    def status(self) -> dict[str, Any]:
-        recorder = self._selected_recorder
+    def status(self, recorder: RunRecorder | None = None) -> dict[str, Any]:
+        recorder = recorder or self._selected_recorder
         try:
             connection_generation = self.mcp.connection_generation
         except Exception:
@@ -509,7 +509,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "run_id": recorder.run_id,
             "runs": recorder.list_runs(),
             "now": self.now,
-            "goal": self.goal_status(run_id=recorder.run_id),
+            "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder),
             "calibration": self.calibration.state() if self.calibration else {"active": False},
             "mcp": {
                 "running": self.mcp.running,
@@ -541,10 +541,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "max_audio_seconds": self.config.speech.max_audio_seconds,
             },
             "timeline_control": self.dashboard_timeline_control(),
-            "agent_busy": self._agent_task is not None and not self._agent_task.done(),
-            "agent_run_id": self._agent_run_id,
-            "agent_queue_length": len(self._agent_queue),
-            "event_wakeups": self.active_event_wakeup_summaries(),
+            "agent_busy": self._agent_task is not None and not self._agent_task.done() and self._agent_run_id == recorder.run_id,
+            "agent_run_id": self._agent_run_id if self._agent_run_id == recorder.run_id else None,
+            "agent_queue_length": sum(1 for item in self._agent_queue if item.get("run_id") == recorder.run_id),
+            "event_wakeups": self.active_event_wakeup_summaries(run_id=recorder.run_id),
             "context_capture": {
                 "enabled": self.context_capture_enabled,
                 "default_enabled": True,
@@ -2289,6 +2289,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         return
                     event = await self.record("ui_error", level="error", message=str(exc))
                     await self.safe_send(websocket, {"type": "event", "event": event})
+                    if message.get("type") in {"new_run", "select_run"}:
+                        await self.safe_send(websocket, {
+                            "type": "status_error",
+                            "source": "run_history",
+                            "error": str(exc),
+                        })
 
         message_task = asyncio.create_task(process_messages())
         try:
@@ -2362,6 +2368,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if not websocket_closed_ok(exc):
                 await self.safe_send(websocket, {
                     "type": "status_error",
+                    "source": "run_history",
                     "error": f"Dashboard history load failed: {exc}",
                 })
 
@@ -4180,8 +4187,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             parsed = default
         return max(minimum, min(maximum, parsed))
 
-    def goal_status(self, run_id: str | None = None) -> dict[str, Any]:
-        recorder = self.recorder
+    def goal_status(self, run_id: str | None = None, recorder: RunRecorder | None = None) -> dict[str, Any]:
+        recorder = recorder or self.recorder
         target_run_id = str(run_id or recorder.run_id)
         return goal_status_from_events(
             recorder.events_for_run(target_run_id),
@@ -4651,7 +4658,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "run_id": run_id,
             }
         )
-        await self.record(
+        await self.record_for_run(
+            run_id,
             "agent_queued",
             prompt=prompt,
             queued_run_id=run_id,
@@ -6201,36 +6209,37 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         await self.broadcast_json(self.run_loaded_payload())
 
     def run_loaded_payload(self) -> dict[str, Any]:
-        temperature_history = self.recorder.read_temperature_history(
-            self.recorder.run_id,
+        recorder = self._selected_recorder
+        temperature_history = recorder.read_temperature_history(
+            recorder.run_id,
             max_samples=60000,
         )
         if not temperature_history.get("samples"):
-            all_events = self.recorder.events_for_run(self.recorder.run_id)
-            self.recorder.ensure_temperature_history_from_events(all_events)
-            temperature_history = self.recorder.read_temperature_history(
-                self.recorder.run_id,
+            all_events = recorder.events_for_run(recorder.run_id)
+            recorder.ensure_temperature_history_from_events(all_events)
+            temperature_history = recorder.read_temperature_history(
+                recorder.run_id,
                 max_samples=60000,
             )
-        window = self.recorder.event_window_for_run(
-            self.recorder.run_id,
+        window = recorder.event_window_for_run(
+            recorder.run_id,
             limit=RUN_EVENT_WINDOW_LIMIT,
             omit_types=FRONTEND_OMITTED_EVENT_TYPES,
         )
         window["events"] = attach_saved_model_contexts(
             window["events"],
-            self.recorder.run_dir,
+            recorder.run_dir,
         )
-        historical_scene = self.historical_scene_for_run(self.recorder.run_id)
+        historical_scene = self.historical_scene_for_run(recorder.run_id)
         return {
             "type": "run_loaded",
-            "status": self.status(),
+            "status": self.status(recorder=recorder),
             "events": window["events"],
             "event_window": window["meta"],
-            "timeline_photo_events": self.recorder.timeline_photo_events_for_run(self.recorder.run_id),
+            "timeline_photo_events": recorder.timeline_photo_events_for_run(recorder.run_id),
             "temperature_history": temperature_history,
             "historical_scene": historical_scene,
-            "runs": self.recorder.list_runs(),
+            "runs": recorder.list_runs(),
         }
 
     def historical_scene_for_run(self, run_id: str) -> dict[str, Any] | None:

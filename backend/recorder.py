@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
@@ -15,6 +16,23 @@ TEMPERATURE_HISTORY_FILENAME = "temperature_history.json"
 TEMPERATURE_HISTORY_MAX_BYTES = 50 * 1024 * 1024
 TEMPERATURE_HISTORY_TARGET_BYTES = 46 * 1024 * 1024
 TEMPERATURE_HISTORY_DISPLAY_MAX_SAMPLES = 60000
+_RUN_SUMMARY_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+
+
+def _is_windows_sharing_lock(exc: OSError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) in {5, 32}
+
+
+def read_run_text(path: Path) -> str:
+    """Read a run log despite a brief Windows sharing lock from another process."""
+    delays = (0.02, 0.05, 0.1, 0.2)
+    for attempt in range(len(delays) + 1):
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            if not _is_windows_sharing_lock(exc) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def utc_now() -> str:
@@ -247,7 +265,7 @@ class RunRecorder:
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
             return []
-        lines = events_path.read_text(encoding="utf-8").splitlines()
+        lines = read_run_text(events_path).splitlines()
         if limit is not None:
             lines = lines[-limit:]
         events = []
@@ -265,26 +283,25 @@ class RunRecorder:
         if not events_path.exists():
             return []
         photos = []
-        with events_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("type") != "melting_curve_capture_photo":
-                    continue
-                capture = event.get("capture")
-                if not isinstance(capture, dict):
-                    continue
-                photos.append({
-                    "type": "melting_curve_capture_photo",
-                    "t": event.get("t"),
-                    "ts": event.get("ts"),
-                    "tool": event.get("tool"),
-                    "capture": {key: capture.get(key) for key in (
-                        "path", "absolute_path", "mime_type", "source", "channel", "droplet_id",
-                    ) if capture.get(key) is not None},
-                })
+        for line in read_run_text(events_path).splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") != "melting_curve_capture_photo":
+                continue
+            capture = event.get("capture")
+            if not isinstance(capture, dict):
+                continue
+            photos.append({
+                "type": "melting_curve_capture_photo",
+                "t": event.get("t"),
+                "ts": event.get("ts"),
+                "tool": event.get("tool"),
+                "capture": {key: capture.get(key) for key in (
+                    "path", "absolute_path", "mime_type", "source", "channel", "droplet_id",
+                ) if capture.get(key) is not None},
+            })
         return photos
 
     def event_window_for_run(
@@ -312,7 +329,7 @@ class RunRecorder:
 
         omit = set(omit_types or set())
         parsed: list[tuple[int, dict[str, Any]]] = []
-        for index, line in enumerate(events_path.read_text(encoding="utf-8").splitlines()):
+        for index, line in enumerate(read_run_text(events_path).splitlines()):
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -381,26 +398,38 @@ class RunRecorder:
 
     def run_summary(self, run_dir: Path) -> dict[str, Any]:
         run_id = run_dir.name
-        metadata = self.read_metadata(run_dir)
         events_path = run_dir / "events.jsonl"
+        run_path = run_dir / "run.json"
+        events_stat = events_path.stat() if events_path.exists() else None
+        run_stat = run_path.stat() if run_path.exists() else None
+        signature = (
+            events_stat.st_mtime_ns if events_stat else 0,
+            events_stat.st_size if events_stat else 0,
+            run_stat.st_mtime_ns if run_stat else 0,
+            run_stat.st_size if run_stat else 0,
+        )
+        cache_key = str(run_dir.resolve())
+        cached = _RUN_SUMMARY_CACHE.get(cache_key)
+        if cached and cached[0] == signature:
+            return {**cached[1], "active": run_id == self.run_id}
+        metadata = self.read_metadata(run_dir)
         event_count = 0
         last_event_at = metadata.get("created_at")
         preview = ""
         if events_path.exists():
-            with events_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    event_count += 1
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    last_event_at = event.get("ts") or last_event_at
-                    if event.get("type") == "agent_prompt":
-                        preview = str(event.get("prompt") or "")
-                    elif event.get("type") == "agent_response":
-                        preview = str(event.get("text") or event.get("error") or "")
+            for line in read_run_text(events_path).splitlines():
+                event_count += 1
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                last_event_at = event.get("ts") or last_event_at
+                if event.get("type") == "agent_prompt":
+                    preview = str(event.get("prompt") or "")
+                elif event.get("type") == "agent_response":
+                    preview = str(event.get("text") or event.get("error") or "")
         preview = clean_preview(preview)
-        return {
+        summary = {
             "run_id": run_id,
             "name": str(metadata.get("name") or ""),
             "active": run_id == self.run_id,
@@ -409,6 +438,8 @@ class RunRecorder:
             "last_event_at": last_event_at,
             "preview": preview,
         }
+        _RUN_SUMMARY_CACHE[cache_key] = (signature, summary)
+        return summary
 
     def delete_run(self, run_id: str) -> None:
         run_dir = self.runs_dir / run_id

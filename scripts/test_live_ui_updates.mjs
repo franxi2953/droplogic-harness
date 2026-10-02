@@ -259,6 +259,7 @@ vm.runInContext(`
 assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext("rawLiveStagePosition()", context))),
   { X: 10, Y: 20, Z: 30 });
 vm.runInContext(`
+  state.stageReadback.observed_at -= 0.01;
   handleRealtimeMessage({ type: "stage_readback", readback: {
     session_id: "test-session", observed_at: Date.now() / 1000,
     position: { X: 11, Y: 21, Z: 31 },
@@ -284,7 +285,7 @@ assert.equal(context.stageCardRefreshes, 1);
 vm.runInContext(`
   state.stageReadback.observed_at -= 0.01;
   handleRealtimeMessage({ type: "stage_readback", readback: {
-    session_id: "test-session", read_started_at: Date.now() / 1000 - 0.2,
+    session_id: "test-session", read_started_at: Date.now() / 1000 - 1.2,
     observed_at: Date.now() / 1000,
     position: { X: 999, Y: 999, Z: 999 },
   }});
@@ -317,7 +318,7 @@ vm.runInContext(`
 `, context);
 assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext("rawLiveStagePosition()", context))),
   { X: 12, Y: 22, Z: 32 });
-vm.runInContext("state.stageReadback.observed_at -= 1", context);
+vm.runInContext("state.stageReadback.observed_at -= 16", context);
 assert.equal(vm.runInContext("rawLiveStagePosition()", context), null);
 vm.runInContext(`
   handleRealtimeMessage({ type: "live_state", live: {

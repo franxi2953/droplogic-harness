@@ -24,7 +24,8 @@ const WS_HEARTBEAT_GRACE_MS = 5000;
 const LIVE_WS_HEARTBEAT_INTERVAL_MS = 3000;
 const LIVE_WS_STALE_TIMEOUT_MS = 8000;
 const LIVE_WS_HEARTBEAT_GRACE_MS = 3000;
-const STAGE_READBACK_MAX_AGE_MS = 100;
+// Readback is controller measured; allow transport latency while rejecting stale samples.
+const STAGE_READBACK_MAX_AGE_MS = 1000;
 const STAGE_READBACK_DISPLAY_HOLD_MS = 15000;
 const STREAMER_HISTOGRAM_BINS = 256;
 const STREAMER_HISTOGRAM_SAMPLE_EDGE = 256;
@@ -55,6 +56,9 @@ const state = {
   liveWsLastHeartbeatAt: 0,
   lastLiveFallbackRequestAt: 0,
   events: [],
+  runHistoryLoading: false,
+  pendingRunId: "",
+  previousRunId: "",
   conversationVisibleLimit: CONVERSATION_RENDER_BATCH,
   eventKeys: new Set(),
   timelinePhotoEvents: [],
@@ -1396,6 +1400,18 @@ function resetRunEvents(events = [], eventWindow = {}) {
   };
 }
 
+function beginRunHistoryLoad(runId = "") {
+  state.previousRunId = state.selectedRunId || state.status?.run_id || "";
+  state.pendingRunId = runId;
+  state.runHistoryLoading = true;
+  resetRunEvents();
+  state.typewriter.clear();
+  stopTypewriterAnimation();
+  state.forceConversationRender = true;
+  state.lastRenderedConversationKey = "";
+  renderConversation();
+}
+
 function prependOlderRunEvents(events = [], eventWindow = {}) {
   const incoming = [];
   for (const event of events || []) {
@@ -1725,6 +1741,10 @@ function setText(id, text) {
 function renderConversation() {
   const list = $("conversation");
   if (!list) return;
+  if (state.runHistoryLoading) {
+    list.innerHTML = '<li class="conversation-load-more">Loading conversation…</li>';
+    return;
+  }
   const allEvents = conversationRenderItems();
   const hiddenCount = Math.max(0, allEvents.length - state.conversationVisibleLimit);
   const events = hiddenCount ? allEvents.slice(hiddenCount) : allEvents;
@@ -3544,13 +3564,7 @@ function handleRealtimeMessage(data) {
     const sessionId = runtimeSessionIdFromLive();
     const lastReadbackAt = state.stageReadback?.session_id === sessionId
       ? Number(state.stageReadback.observed_at) : 0;
-    if (position && sessionId && readback.session_id === sessionId
-        && Number.isFinite(observedAt)
-        && Number.isFinite(freshnessOrigin)
-        && freshnessOrigin <= observedAt
-        && observedAt > lastReadbackAt
-        && observedAt <= Date.now() / 1000
-        && (Date.now() / 1000 - freshnessOrigin) * 1000 <= STAGE_READBACK_MAX_AGE_MS) {
+    if (position && stageReadbackIsCurrent(readback, sessionId, lastReadbackAt, Date.now() / 1000)) {
       const current = state.live?.state || {};
       const previous = verifiedStagePosition();
       state.stageReadback = { ...readback, position };
@@ -3611,6 +3625,16 @@ function handleRealtimeMessage(data) {
     return true;
   }
   return false;
+}
+
+function stageReadbackIsCurrent(readback, sessionId, lastReadbackAt, nowSeconds) {
+  const observedAt = Number(readback.observed_at);
+  const startedAt = readback.read_started_at == null ? observedAt : Number(readback.read_started_at);
+  return Boolean(sessionId && readback.session_id === sessionId)
+    && Number.isFinite(observedAt) && Number.isFinite(startedAt)
+    && startedAt <= observedAt && observedAt > lastReadbackAt
+    && observedAt <= nowSeconds
+    && (nowSeconds - startedAt) * 1000 <= STAGE_READBACK_MAX_AGE_MS;
 }
 
 function clearStageReadbackOnSessionChange(previousSession) {
@@ -4219,6 +4243,7 @@ function connect() {
     state.wsLastMessageAt = Date.now();
     state.wsLastHeartbeatAt = 0;
     appendEvent({ ts: new Date().toISOString(), type: "ui_connected" });
+    beginRunHistoryLoad();
     send({ type: "get_run_loaded" });
     state.streamerLevels.snapshotDemand = null;
     syncStreamerSnapshotDemand(true);
@@ -4254,6 +4279,7 @@ function connect() {
         renderInitializationState();
       }
     } else if (data.type === "status") {
+      if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
       if (data.status?.run_id) state.selectedRunId = data.status.run_id;
@@ -4267,6 +4293,8 @@ function connect() {
       }
       render();
     } else if (data.type === "event") {
+      if (state.runHistoryLoading) return;
+      if (data.event?.run_id && data.event.run_id !== (state.selectedRunId || state.status?.run_id)) return;
       if (data.event?.type === "agent_started") state.agentBusy = true;
       if (data.event?.type === "agent_finished") state.agentBusy = false;
       appendEvent(data.event, {
@@ -4437,7 +4465,18 @@ function connect() {
       state.status = data.status || state.status;
       state.namingRuns.delete(data.run_id);
       render();
+    } else if (data.type === "status_error") {
+      if (data.source === "run_history") {
+        state.runHistoryLoading = false;
+        state.pendingRunId = "";
+        state.selectedRunId = state.status?.run_id || state.previousRunId || "";
+      }
+      appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "error", message: data.error || "Could not load run history" });
     } else if (data.type === "run_loaded") {
+      if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
+      if (state.pendingRunId === "__new__" && data.status?.run_id === state.previousRunId) return;
+      state.runHistoryLoading = false;
+      state.pendingRunId = "";
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
       state.runs = data.runs || [];
@@ -5272,6 +5311,7 @@ function queueAgentPrompt() {
 
 function createAndJoinNewRun() {
   try {
+    beginRunHistoryLoad("__new__");
     state.runsOpen = false;
     const prompt = $("agentPrompt");
     if (prompt) prompt.value = "";
@@ -6279,6 +6319,7 @@ function renderRuns() {
     const main = document.createElement("button");
     main.className = "run-select";
     main.onclick = () => {
+      beginRunHistoryLoad(run.run_id);
       state.selectedRunId = run.run_id;
       state.conversationAtLatest = true;
       resetTimelineLiveBootstrap();
