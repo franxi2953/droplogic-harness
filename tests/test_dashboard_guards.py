@@ -139,6 +139,30 @@ class AgentContinuityGuardTests(unittest.TestCase):
             )
         )
 
+    def test_clear_repeat_is_blocked_after_restart_within_same_agent_request(self) -> None:
+        state: dict[str, object] = {}
+        self.app.update_agent_continuity_state(
+            state,
+            "clear_droplet_state",
+            {"reset_executor": True},
+            {"ok": True},
+        )
+        self.app.update_agent_continuity_state(
+            state,
+            "restart_system",
+            {"system": "boxmini", "reset_matrix": True},
+            {"ok": True},
+        )
+
+        repeated = self.app.agent_continuity_guard_result(
+            state,
+            "clear_droplet_state",
+            {"reset_executor": True},
+        )
+
+        self.assertIsNotNone(repeated)
+        self.assertEqual(repeated["reason"], "agent_state_continuity_guard")
+
 
 class LiveWebSocketDisconnectTests(unittest.IsolatedAsyncioTestCase):
     async def test_stage_move_starts_before_call_event_disk_write_finishes(self) -> None:
