@@ -4760,6 +4760,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 if argument_overrides:
                     call_fields["argument_overrides"] = argument_overrides
                 call_event = await self.record("mcp_tool_call", **call_fields)
+                continuity_guard_result = self.agent_continuity_guard_result(
+                    agent_continuity_state,
+                    tool,
+                    call_arguments,
+                )
+                if continuity_guard_result is not None:
+                    await self.record(
+                        "mcp_tool_result",
+                        tool=tool,
+                        ok=False,
+                        result=continuity_guard_result,
+                        call_event_id=call_event.get("t"),
+                        via="agent",
+                    )
+                    return continuity_guard_result
                 stage_motion_invoked = False
                 try:
                     tool_started = time.monotonic()
@@ -4804,6 +4819,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                     result = await self.call_agent_mcp_tool(tool, call_arguments)
                     tool_total_seconds = time.monotonic() - tool_started
                     result = mark_failed_mcp_payload(result)
+                    self.update_agent_continuity_state(
+                        agent_continuity_state,
+                        tool,
+                        call_arguments,
+                        result,
+                    )
                     result = await self.track_mcp_operation(tool, result, call_event_id=call_event.get("t"))
                     if tool == "move_stage" and stage_motion_invoked:
                         await self.broadcast_stage_motion_end(
