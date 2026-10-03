@@ -13,7 +13,9 @@ from backend.context_builder import (
     old_tool_event_indices,
     project_current_state_section,
     project_tool_result,
+    compact_status_tool_result,
 )
+from backend.ai_provider import compact_chat_tool_result
 from backend.config import DROPLOGIC_ROOT
 from backend.pinned_context import (
     build_guide_expansion_context,
@@ -24,6 +26,34 @@ from backend.pinned_context import (
 
 
 class ContextCompactionPolicyTests(unittest.TestCase):
+    def test_large_status_replies_keep_executor_and_plan_readouts(self) -> None:
+        status = {
+            "surface": "execution_status_summary",
+            "executor": {"is_executing": False, "current_frame": 42, "total_frames": 100,
+                          "progress": 42.0, "last_applied_frame": {"index": 41, "active_droplet_ids": list(range(40))}},
+            "plan": {"available": True, "frame_count": 100, "planning_success": True,
+                     "active_droplet_ids": list(range(40)), "targets_reached": {str(i): True for i in range(40)},
+                     "trajectories": {str(i): {"path": list(range(100))} for i in range(40)}},
+            "droplets": {"total_droplets": 40, "active_droplet_ids": list(range(40)),
+                         "droplets": [{"id": i, "description": "x" * 1000} for i in range(40)]},
+            "matrix": {"shape": [128, 128], "active_count": 20},
+        }
+        wrapped = {"content": [{"type": "text", "text": json.dumps(status, indent=2)}],
+                   "structuredContent": {"result": status}, "isError": False}
+        compact = compact_status_tool_result(wrapped, 2500, "execution_status_summary")
+        assert compact is not None
+        assert compact["executor"]["current_frame"] == 42
+        assert compact["plan"]["planning_success"] is True
+        assert compact["droplets"]["total_droplets"] == 40
+        assert len(json.dumps(compact)) <= 2500
+        assert compact_chat_tool_result(wrapped, 2500, tool="execution_status_summary") == compact
+        small = {"structuredContent": {"result": {"executor": {"current_frame": 42}}},
+                 "content": [{"type": "text", "text": '{"executor":{"current_frame":42}}'}], "isError": False}
+        assert compact_chat_tool_result(small, 2500, tool="execution_status_summary") == {
+            "executor": {"current_frame": 42}
+        }
+        assert compact_status_tool_result({**small, "isError": True}, 2500,
+                                          "execution_status_summary") is None
     def test_executor_projection_removes_duplicate_queue_trees_but_keeps_outcome(self) -> None:
         duplicated_queues = {
             "matrix": {"pending": [str(index) * 100 for index in range(100)]},

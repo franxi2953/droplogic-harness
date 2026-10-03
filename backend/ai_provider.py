@@ -22,10 +22,13 @@ from .config import AiConfig, active_ai_profile_public, ai_profiles_public, sele
 from .context_builder import (
     build_authoritative_current_state,
     build_historical_timeline,
+    build_model_context,
     build_run_memory,
     compact_tool_output_for_model,
     compact_value,
     encoded_json_length,
+    project_tool_result,
+    compact_status_tool_result,
     stale_state_snapshot_indices,
     unwrap_tool_result,
 )
@@ -72,7 +75,10 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "For hardware actions, proceed carefully, report errors, and do not claim success "
     "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
     "read it in order as CURRENT_STATE_ESSENTIAL, COMPLETED_STEPS, PENDING_OBJECTIVE, RUN_CONTEXT, ACTIVE_EVENT_WAITS, "
-    "then LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. COMPLETED_STEPS is a "
+    "then RECENT_STATUS_READOUTS and LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. "
+    "RECENT_STATUS_READOUTS keeps short timestamped executor, execution and plan replies; use their exact "
+    "fields before repeating a status query, but prefer a newer CURRENT_STATE_ESSENTIAL.machine observation "
+    "for live hardware decisions. COMPLETED_STEPS is a "
     "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
     "historical evidence, not proof that planned work executed. Continue from that ledger rather "
     "than restarting confirmed work. PENDING_OBJECTIVE remains the completion criterion. RUN_CONTEXT "
@@ -925,7 +931,8 @@ class AiProvider:
                 result = await call_tool(name, arguments)
                 last_tool = (name, deepcopy(result))
                 retry_events.append({"type": "mcp_tool_result", "tool": name,
-                    "arguments": deepcopy(arguments), "result": deepcopy(result),
+                    "arguments": deepcopy(arguments),
+                    "result": project_tool_result(name, result, max_chars=2_400),
                     "ok": not (isinstance(result, dict) and (result.get("isError") or result.get("ok") is False)),
                     "ts": time.time()})
                 return result
@@ -954,7 +961,22 @@ class AiProvider:
                         "semantic_retry_attempt": attempt})
                 return None
 
-            result = await self._ask_with_tools_once(next_prompt, retry_events, tools, tracked_tool,
+            attempt_events = retry_events
+            if attempt:
+                retry_context = build_model_context(
+                    retry_events,
+                    max_chars=self.config.max_context_chars,
+                    target_chars=min(self.config.target_context_chars, 30_000),
+                    recent_event_target=80,
+                    protect_latest_tool_result=True,
+                )
+                attempt_events = retry_context.events
+                if retry_context.compacted and options.get("on_context_compacted"):
+                    await options["on_context_compacted"]({
+                        **retry_context.details,
+                        "scope": "semantic_retry_history",
+                    })
+            result = await self._ask_with_tools_once(next_prompt, attempt_events, tools, tracked_tool,
                 **{**options, "on_model_response": tracked_metrics, "on_text": tracked_text,
                    "on_reasoning": tracked_reasoning, "on_context_capture": tracked_capture})
             all_calls.extend(result.get("tool_calls") or [])
@@ -4400,7 +4422,15 @@ def chat_assistant_message(data: dict[str, Any]) -> dict[str, Any]:
 
 def compact_chat_tool_result(result: Any, max_chars: int, *, tool: str = "") -> Any:
     if encoded_json_length(result) <= max_chars:
+        if tool in {"execution_status_summary", "executor_status", "plan_summary", "droplets_summary", "droplet_info"}:
+            payload = unwrap_tool_result(result)
+            if (payload is not result and not (isinstance(result, dict) and result.get("isError"))
+                    and encoded_json_length(payload) <= max_chars):
+                return payload
         return result
+    status_result = compact_status_tool_result(result, max_chars, tool)
+    if status_result is not None:
+        return status_result
     if tool in {"droplets_summary", "droplet_info"}:
         droplet_result = compact_droplet_tool_result(result, max_chars, tool)
         if droplet_result is not None:
@@ -4413,6 +4443,8 @@ def compact_chat_tool_result(result: Any, max_chars: int, *, tool: str = "") -> 
 
 def compact_droplet_tool_result(result: Any, max_chars: int, tool: str) -> dict[str, Any] | None:
     """Keep exact IDs when the MCP envelope duplicates a large registry result."""
+    if isinstance(result, dict) and (result.get("isError") or result.get("ok") is False):
+        return None
     payload = unwrap_tool_result(result)
     if not isinstance(payload, dict) or payload.get("isError") or payload.get("error"):
         return None
@@ -4424,17 +4456,66 @@ def compact_droplet_tool_result(result: Any, max_chars: int, tool: str) -> dict[
     active_ids = payload.get("active_droplet_ids")
     if not isinstance(active_ids, list):
         return None
+    detailed = payload.get("detail_scope") == "requested_droplets"
+    columns = ["id", "name", "parent_ids", "top_left_corner", "shape_size", "shape", "verified"]
+    if detailed:
+        columns.append("description")
     compact = {
         "_compacted_for_model": True,
         "tool": tool,
         "total_droplets": payload.get("total_droplets"),
         "active_droplet_ids": active_ids,
         "returned_count": payload.get("returned_count", len(entries)),
-        "droplet_details_omitted": len(entries),
-        "next": "Use droplet_info(droplet_id=...) or droplets_summary(droplet_ids=[...]) for details.",
+        "columns": columns,
+        "compact_droplets": [],
+        "full_records_omitted": True,
+        "next": "Compact rows contain identity, lineage, position, size and shape. Query specific IDs for full records if needed.",
     }
+    rows = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        shape = item.get("shape")
+        if isinstance(shape, list) and shape and all(
+            isinstance(cell, list) and len(cell) >= 2
+            and isinstance(cell[0], (int, float)) and isinstance(cell[1], (int, float))
+            for cell in shape
+        ):
+            rows_set = {cell[0] for cell in shape}
+            cols_set = {cell[1] for cell in shape}
+            height = max(rows_set) - min(rows_set) + 1
+            width = max(cols_set) - min(cols_set) + 1
+            shape = [height, width] if len(shape) == height * width else (shape if len(shape) <= 6 else {"bbox": [height, width], "cells": len(shape)})
+        row = [item.get("id"), item.get("name"), item.get("parent_ids") or [],
+               item.get("top_left_corner") or item.get("current_position"), item.get("shape_size"),
+               shape, item.get("verified")]
+        if detailed:
+            row.append(item.get("description"))
+        rows.append(row)
+    for index, row in enumerate(rows):
+        candidate = {**compact, "compact_droplets": [*compact["compact_droplets"], row],
+                     "compact_record_count": index + 1}
+        if encoded_json_length(candidate) > max_chars:
+            break
+        compact["compact_droplets"].append(row)
+    compact["omitted_ids"] = [item[0] for item in rows[len(compact["compact_droplets"]):] if item[0] is not None]
+    compact["compact_record_count"] = len(compact["compact_droplets"])
     if isinstance(payload.get("missing_droplet_ids"), list):
         compact["missing_droplet_ids"] = payload["missing_droplet_ids"]
+    if isinstance(payload.get("requested_droplet_ids"), list):
+        compact["requested_droplet_ids"] = payload["requested_droplet_ids"]
+    while encoded_json_length(compact) > max_chars and compact["compact_droplets"]:
+        compact["compact_droplets"].pop()
+        compact["compact_record_count"] = len(compact["compact_droplets"])
+        compact["omitted_ids"] = [item[0] for item in rows[len(compact["compact_droplets"]):] if item[0] is not None]
+    if encoded_json_length(compact) > max_chars:
+        compact.pop("compact_droplets", None)
+        compact.pop("columns", None)
+        compact.pop("compact_record_count", None)
+        compact.pop("omitted_ids", None)
+        compact.pop("full_records_omitted", None)
+        compact["droplet_details_omitted"] = len(rows)
+        compact["next"] = "Use droplet_info(droplet_id=...) or droplets_summary(droplet_ids=[...]) for details."
     if encoded_json_length(compact) > max_chars:
         return None
     return compact

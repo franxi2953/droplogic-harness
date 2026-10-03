@@ -96,3 +96,14 @@ guides, and current hardware state are supplied through their own context paths,
 not recopied into narrative memory. The checkpoint advances only after every
 block returns all six sections successfully. The chart shows these billable calls
 as separate vertical compaction markers with links to their saved requests.
+
+Semantic retries rebuild a historical timeline with a 30k-character target
+from compact tool results. They no longer reattach raw MCP replies from the
+preceding attempt.
+Large executor, execution and plan replies are projected into named fields
+before the model sees them. Dashboard state also keeps their latest short,
+timestamped readouts in `RECENT_STATUS_READOUTS`; newer observations in
+`CURRENT_STATE_ESSENTIAL.machine` take precedence. Large droplet registries
+keep compact rows and explicitly list any IDs whose rows did not fit, so an
+agent can request only those records. Reloading or clearing the system
+invalidates the saved status readouts.

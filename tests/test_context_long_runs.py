@@ -5,6 +5,7 @@ import unittest
 from backend.ai_provider import AiProvider, compact_chat_transcript, current_state_message, request_context_message
 from backend.anthropic_cache import complete_transcript
 from backend.config import AiConfig
+from backend.context_builder import encoded_json_length
 from backend.transcript import exchange_groups
 
 
@@ -19,6 +20,38 @@ GOAL = (
 
 
 class LongContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_semantic_retry_keeps_status_facts_without_replaying_large_mcp_payload(self):
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        calls = []
+        attempts = []
+        large_result = {
+            "executor": {"is_executing": False, "current_frame": 42, "total_frames": 42},
+            "plan": {"available": True, "frame_count": 42, "planning_success": True},
+            "matrix": {"rows": ["x" * 1000 for _ in range(100)]},
+        }
+
+        async def one(prompt, events, tools, tool, **kwargs):
+            attempts.append(encoded_json_length(events))
+            if len(attempts) == 1:
+                await tool("execution_status_summary", {})
+                return {"text": "I will continue.", "tool_calls": []}
+            status_events = [event for event in events if event.get("tool") == "execution_status_summary"]
+            self.assertEqual(status_events[-1]["result"]["executor"]["current_frame"], 42)
+            return {"text": "Waiting for user confirmation before continuing.", "tool_calls": []}
+
+        async def tool(name, args):
+            calls.append(name)
+            return large_result
+
+        provider._ask_with_tools_once = one
+        await provider.ask_with_tools(
+            "Continue the plan", [], [], tool,
+            current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active", "objective": "Continue the plan"},
+                                           "ACTIVE_EVENT_WAITS": {"count": 0}},
+        )
+        self.assertEqual(calls, ["execution_status_summary"])
+        self.assertLess(attempts[-1], 10_000)
+
     async def test_120_rounds_changing_guides_wakeups_and_compaction(self):
         """Transport stress test, not a claim of simulated physical validation."""
         provider = AiProvider(AiConfig(enabled=True, api_key="test", model="claude-test", base_url="https://test.invalid/v1",

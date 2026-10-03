@@ -10,7 +10,7 @@ from backend.context_memory import (
     fit_context_memory_summary,
     parse_context_memory_summary,
 )
-from backend.context_builder import encoded_json_length
+from backend.context_builder import build_authoritative_current_state, encoded_json_length
 
 
 def structured_memory(body: str = "A confirmed fact.") -> str:
@@ -30,6 +30,32 @@ def test_memory_truncation_keeps_every_section() -> None:
     assert len(fitted) <= 700
     assert parse_context_memory_summary(fitted) is not None
     assert all(f"## {heading}\n" in fitted for heading in CONTEXT_MEMORY_SECTIONS)
+
+
+def test_current_state_carries_compact_recent_status_readouts() -> None:
+    events = [
+        {"type": "mcp_tool_result", "t": 1, "ts": "2026-01-01T00:00:00Z", "tool": "plan_summary", "ok": True,
+         "result": {"available": True, "frame_count": 12, "planning_success": True,
+                    "active_droplet_ids": [1, 2], "targets_reached": {"1": True},
+                    "events": [[1, "move", {"event_id": 1, "frame_span": [0, 11], "droplet_ids": [1, 2]}]]}},
+        {"type": "mcp_tool_result", "t": 2, "ts": "2026-01-01T00:00:01Z", "tool": "execution_status_summary", "ok": True,
+         "result": {"executor": {"is_executing": False, "current_frame": 12, "total_frames": 12,
+                                  "progress": 100, "last_applied_frame": {"index": 11}},
+                    "plan": {"available": True, "frame_count": 12, "planning_success": True,
+                             "targets_reached": {"1": True}}}},
+    ]
+    state = build_authoritative_current_state(events)
+    readouts = state["RECENT_STATUS_READOUTS"]["results"]
+    assert [item["tool"] for item in readouts] == ["plan_summary", "execution_status_summary"]
+    assert readouts[0]["readout"]["plan"]["frame_count"] == 12
+    assert readouts[1]["readout"]["executor"]["current_frame"] == 12
+
+    reset_state = build_authoritative_current_state([
+        *events,
+        {"type": "mcp_tool_result", "t": 3, "ts": "2026-01-01T00:00:02Z", "tool": "clear_droplet_state",
+         "ok": True, "result": {"ok": True}},
+    ])
+    assert reset_state["RECENT_STATUS_READOUTS"]["results"] == []
 
 
 def test_evidence_keeps_failures_and_aggregates_repeated_status_activity() -> None:

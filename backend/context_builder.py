@@ -135,6 +135,7 @@ def build_authoritative_current_state(
     state_sections: dict[str, dict[str, Any]] = {}
     initialization: dict[str, Any] | None = None
     observed_operations: dict[str, dict[str, Any]] = {}
+    recent_status_events: dict[str, dict[str, Any]] = {}
 
     def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
         if value is None:
@@ -180,7 +181,7 @@ def build_authoritative_current_state(
             observed_operations[str(event["operation_id"])] = {
                 "operation_id": event["operation_id"], "source": event.get("source"),
                 "observed_at": timestamp, "event": event_type,
-                "state": bounded_projection(event["state"], 1800),
+                "state": bounded_projection(event["state"], 900),
                 "ok": event.get("ok"), "reason": event.get("reason"),
             }
             source = str(event.get("source") or "")
@@ -221,6 +222,10 @@ def build_authoritative_current_state(
             latest_tool["error"] = short_text(str(event.get("error")), 2_000)
         if not ok:
             continue
+        if tool in {"load_system", "restart_system", "close_system", "clear_droplet_state"}:
+            recent_status_events.clear()
+        if tool in {"execution_status_summary", "executor_status", "plan_summary"}:
+            recent_status_events[tool] = event
         # A successful MCP round-trip is direct evidence that the MCP process
         # was reachable at this timestamp, regardless of which tool ran.
         set_fact("mcp_running", True, event, f"successful_tool:{tool}")
@@ -367,6 +372,19 @@ def build_authoritative_current_state(
         )
     generated_at = datetime.now(timezone.utc).isoformat()
     active_event_waits = build_active_event_waits(events)
+    recent_status_readouts = []
+    for tool, event in sorted(recent_status_events.items(), key=lambda item: event_timestamp(item[1]) or ""):
+        projected = compact_status_tool_result(event.get("result"), 2_400, tool)
+        if projected is not None:
+            section = state_sections.get("plan" if tool == "plan_summary" else "executor") or {}
+            observed_at = event_timestamp(event)
+            recent_status_readouts.append({
+                "tool": tool,
+                "observed_at": observed_at,
+                "newer_machine_observation": timestamp_order_value(str(section.get("observed_at") or ""))
+                > timestamp_order_value(str(observed_at or "")),
+                "readout": projected,
+            })
     return {
         "schema_version": 4,
         "section": "CURRENT_STATE",
@@ -407,7 +425,15 @@ def build_authoritative_current_state(
             ),
         },
         "ACTIVE_EVENT_WAITS": active_event_waits,
-        "OBSERVED_OPERATIONS": list(observed_operations.values())[-12:],
+        "OBSERVED_OPERATIONS": list(observed_operations.values())[-8:],
+        "RECENT_STATUS_READOUTS": {
+            "semantics": (
+                "Timestamped prior MCP status replies for exact plan/executor details. "
+                "If CURRENT_STATE_ESSENTIAL.machine has a newer observation, it wins; "
+                "refresh live state before hardware actions when needed."
+            ),
+            "results": recent_status_readouts,
+        },
         "LATEST_TOOL_RESULT": latest_tool,
         "state_rules": [
             "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
@@ -821,7 +847,98 @@ def bounded_projection(value: Any, max_chars: int) -> Any:
     }
 
 
+STATUS_RESULT_TOOLS = {
+    "execution_status_summary", "executor_status", "plan_summary",
+}
+
+
+def compact_status_tool_result(result: Any, max_chars: int, tool: str) -> dict[str, Any] | None:
+    """Project MCP status envelopes before the generic JSON truncator sees them."""
+    if tool not in STATUS_RESULT_TOOLS:
+        return None
+    if isinstance(result, dict) and (result.get("isError") or result.get("ok") is False):
+        return None
+    payload = unwrap_tool_result(result)
+    if not isinstance(payload, dict) or payload.get("isError") or payload.get("ok") is False:
+        return None
+
+    def pick(source: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+        return {key: source[key] for key in fields if isinstance(source, dict) and source.get(key) is not None}
+
+    compact: dict[str, Any] = {"_compacted_for_model": True, "tool": tool}
+    compact.update(pick(payload, ("ok", "error", "reason", "message", "surface", "updated_at", "last_error",
+                                  "required_next_tool", "recommended_status_call", "recommended_wait_seconds")))
+    system = find_named_mapping(payload, "system")
+    if system:
+        compact["system"] = pick(system, ("loaded", "system", "name", "last_error"))
+    executor = payload if tool == "executor_status" else find_named_mapping(payload, "executor")
+    if isinstance(executor, dict):
+        selected = pick(executor, ("execution_id", "is_executing", "current_frame", "total_frames",
+                                   "frames_executed", "progress", "breakpoint_reached", "stage_tracking_mode",
+                                   "last_stage_target_position"))
+        selected["last_frame"] = pick(executor.get("last_frame"), ("index", "error", "duration_seconds"))
+        selected["last_applied_frame"] = pick(executor.get("last_applied_frame"),
+                                              ("index", "plan_frame_count", "active_droplet_ids"))
+        compact["executor"] = {key: value for key, value in selected.items() if value not in ({}, None)}
+    plan = payload if tool == "plan_summary" else find_named_mapping(payload, "plan")
+    if isinstance(plan, dict):
+        compact["plan"] = pick(plan, ("available", "frame_count", "planning_success", "active_droplet_ids",
+                                         "targets_reached", "event_count", "conflicts_resolved"))
+        events = plan.get("events")
+        if isinstance(events, list):
+            index = []
+            for event in events:
+                if not isinstance(event, list) or len(event) < 3 or not isinstance(event[2], dict):
+                    continue
+                meta = event[2]
+                ids = (meta.get("droplet_ids") or meta.get("droplet_id") or meta.get("new_droplet_ids")
+                       or meta.get("new_droplet_id") or meta.get("merged_droplet_id"))
+                index.append([meta.get("event_id"), event[1], meta.get("frame_span"), ids])
+            compact["plan"]["event_index"] = index
+    droplets = find_named_mapping(payload, "droplets")
+    if isinstance(droplets, dict):
+        compact["droplets"] = pick(droplets, ("total_droplets", "active_droplet_ids", "planned_frame_index"))
+    matrix = find_named_mapping(payload, "matrix")
+    if isinstance(matrix, dict):
+        compact["matrix"] = pick(matrix, ("available", "reason", "source", "shape", "active_count", "active_bbox"))
+
+    for key in ("matrix", "droplets"):
+        if encoded_json_length(compact) <= max_chars:
+            break
+        compact.pop(key, None)
+    if encoded_json_length(compact) > max_chars and isinstance(compact.get("plan"), dict):
+        index = compact["plan"].get("event_index")
+        if isinstance(index, list):
+            original_count = len(index)
+            while len(index) > 8 and encoded_json_length(compact) > max_chars:
+                index = index[-max(8, len(index) // 2):]
+                compact["plan"]["event_index"] = index
+                compact["plan"]["earlier_event_count_omitted"] = original_count - len(index)
+            if encoded_json_length(compact) > max_chars:
+                compact["plan"].pop("event_index", None)
+                compact["plan"].pop("earlier_event_count_omitted", None)
+    if encoded_json_length(compact) > max_chars and isinstance(compact.get("plan"), dict):
+        reached = compact["plan"].get("targets_reached")
+        if isinstance(reached, dict):
+            compact["plan"]["targets_reached"] = {
+                "reached_count": sum(value is True for value in reached.values()),
+                "unreached_ids": [key for key, value in reached.items() if value is False],
+            }
+    if encoded_json_length(compact) > max_chars:
+        for section in ("plan", "executor"):
+            value = compact.get(section)
+            if isinstance(value, dict):
+                value.pop("active_droplet_ids", None)
+                value.pop("last_applied_frame", None)
+            if encoded_json_length(compact) <= max_chars:
+                break
+    return compact if encoded_json_length(compact) <= max_chars else None
+
+
 def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESULT_CHARS) -> Any:
+    status_readout = compact_status_tool_result(value, max_chars, tool)
+    if status_readout is not None:
+        return status_readout
     result = unwrap_tool_result(value)
     if not isinstance(result, dict):
         return bounded_projection(result, max_chars)
