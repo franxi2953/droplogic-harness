@@ -71,7 +71,7 @@ class RunRecorder:
     def open_latest_or_create(cls, runs_dir: Path) -> "RunRecorder":
         runs_dir.mkdir(parents=True, exist_ok=True)
         remembered = cls.remembered_run_id(runs_dir)
-        if remembered and (runs_dir / remembered).is_dir():
+        if remembered and cls._looks_like_run_dir(runs_dir / remembered):
             return cls(runs_dir, run_id=remembered)
         latest = cls.latest_run_id(runs_dir)
         if latest:
@@ -93,7 +93,7 @@ class RunRecorder:
     def latest_run_id(runs_dir: Path) -> str | None:
         candidates = []
         for run_dir in runs_dir.iterdir() if runs_dir.exists() else []:
-            if not run_dir.is_dir():
+            if not RunRecorder._looks_like_run_dir(run_dir):
                 continue
             events_path = run_dir / "events.jsonl"
             run_path = run_dir / "run.json"
@@ -370,13 +370,20 @@ class RunRecorder:
     def list_runs(self) -> list[dict[str, Any]]:
         runs = []
         for run_dir in sorted(self.runs_dir.iterdir(), reverse=True):
-            if not run_dir.is_dir():
+            if not self._looks_like_run_dir(run_dir):
                 continue
             try:
                 runs.append(self.run_summary(run_dir))
             except Exception:
                 continue
         return runs
+
+    @staticmethod
+    def _looks_like_run_dir(run_dir: Path) -> bool:
+        """Recognize experiment directories without treating shared support data as runs."""
+        if not run_dir.is_dir() or run_dir.name.startswith("."):
+            return False
+        return (run_dir / "run.json").is_file() or (run_dir / "events.jsonl").is_file()
 
     def run_summary(self, run_dir: Path) -> dict[str, Any]:
         run_id = run_dir.name

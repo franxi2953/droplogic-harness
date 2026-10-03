@@ -25,7 +25,7 @@ root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
 # --- AI: common settings, NOT another model profile ---------------------------
 [ai]
 enabled = true
-active_profile = "dgx-gateway"  # Profile ID selected on startup.
+active_profile = "gpt-5-6-sol"  # Profile ID selected on startup.
 external_files_enabled = false  # Do not load legacy separate API/key files.
 max_context_tokens = 122000     # Common input budget for ALL profiles.
 anthropic_cache_ttl = "1h"

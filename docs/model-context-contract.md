@@ -36,6 +36,17 @@ prefix. Changing the selected guides does not invalidate that prefix.
    - Timestamped past events for causality and audit.
    - Historical state never overrides `CURRENT_STATE_ESSENTIAL`.
 
+## Long-term memory
+
+`LONG_TERM_MEMORY` is a small persistent block shared by all Dashboard runs.
+It is reserved for durable, high-value facts such as confirmed calculations,
+operator decisions, and stable constraints. The agent must keep notes to a few
+factual lines and must not store live state, plans, routine observations,
+transcripts, or debug logs. The block is part of the stable pinned context and
+may be reused by provider prompt caching; live MCP state always wins when they
+conflict. The `long_term_memory_*` tools are explicit and should be used
+sparingly, with revision checks for updates and deletion.
+
 ## DGX round summaries
 
 The DGX gateway may return a descriptive title and one-sentence round summary.

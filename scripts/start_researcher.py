@@ -66,6 +66,7 @@ def _docker_without_credential_helper(base_env, docker_executable="docker"):
         text=True,
         capture_output=True,
         env=base_env,
+        timeout=30,
     )
     endpoint = context.stdout.strip()
     if context.returncode != 0 or not endpoint:
@@ -162,12 +163,16 @@ def main():
 
     docker_env = os.environ.copy()
 
-    def docker(*args, capture=False, check=True, env=None):
+    def docker(*args, capture=False, check=True, env=None, timeout=60):
         try:
             result = subprocess.run(
                 [docker_executable, *args], check=False, text=True, capture_output=capture,
-                env=env or docker_env,
+                env=env or docker_env, timeout=timeout,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(
+                f"Docker command timed out after {timeout}s: docker {' '.join(args)}"
+            ) from exc
         except OSError as exc:
             raise SystemExit(f"Docker CLI could not be started: {exc}") from exc
         if check and result.returncode:
@@ -205,36 +210,41 @@ def main():
         config_file.write_text(content, encoding="utf-8")
         config_file.chmod(0o600)
         image = "droplogic-researcher:" + revision[:12]
-        try:
-            docker("build", "--tag", image, str(context), capture=True)
-        except DockerCommandError as exc:
-            if not _credential_session_failure(exc):
-                raise SystemExit(f"Researcher image build failed. Docker is installed, but the build failed: {exc}") from exc
-            # Docker Desktop's credential helper can require an interactive Windows
-            # logon session. Public base images do not need it, so retry without it.
+        cached_image = docker("image", "inspect", image, capture=True, check=False)
+        if cached_image.returncode == 0:
+            print(f"Using cached Results Analysis image {image}", flush=True)
+        else:
+            print(f"Building Results Analysis image {image}; this can take several minutes", flush=True)
             try:
-                clean_env, clean_config = _docker_without_credential_helper(
-                    docker_env, docker_executable
-                )
+                docker("build", "--tag", image, str(context), capture=True, timeout=600)
+            except DockerCommandError as exc:
+                if not _credential_session_failure(exc):
+                    raise SystemExit(f"Researcher image build failed. Docker is installed, but the build failed: {exc}") from exc
+                # Docker Desktop's credential helper can require an interactive Windows
+                # logon session. Public base images do not need it, so retry without it.
+                print("Docker credentials unavailable; retrying public image build", flush=True)
                 try:
-                    docker("build", "--tag", image, str(context), capture=True, env=clean_env)
-                finally:
-                    import shutil as _shutil
-                    _shutil.rmtree(clean_config, ignore_errors=True)
-            except DockerCommandError as retry_exc:
-                fallback = _existing_researcher_image(docker)
-                if not fallback:
-                    raise SystemExit(
-                        "Researcher image build failed after retrying without Docker's credential helper. "
-                        f"Docker is installed; inspect the registry/network error: {retry_exc}"
-                    ) from retry_exc
-                image = fallback
-                print(
-                    "Researcher build could not refresh public base images in this non-interactive "
-                    f"Docker Desktop session; using existing validated image {image}. "
-                    f"Original error: {retry_exc}",
-                    file=sys.stderr,
-                )
+                    clean_env, clean_config = _docker_without_credential_helper(
+                        docker_env, docker_executable
+                    )
+                    try:
+                        docker("build", "--tag", image, str(context), capture=True, env=clean_env, timeout=600)
+                    finally:
+                        shutil.rmtree(clean_config, ignore_errors=True)
+                except DockerCommandError as retry_exc:
+                    fallback = _existing_researcher_image(docker)
+                    if not fallback:
+                        raise SystemExit(
+                            "Researcher image build failed after retrying without Docker's credential helper. "
+                            f"Docker is installed; inspect the registry/network error: {retry_exc}"
+                        ) from retry_exc
+                    image = fallback
+                    print(
+                        "Researcher build could not refresh public base images in this non-interactive "
+                        f"Docker Desktop session; using existing validated image {image}. "
+                        f"Original error: {retry_exc}",
+                        file=sys.stderr,
+                    )
         docker("run", "--detach", "--name", name, "--label", "droplogic.revision=" + revision,
                "--restart", "unless-stopped", "--init", "--security-opt", "no-new-privileges:true",
                "--memory", settings["memory"], "--cpus", str(settings["cpus"]), "--pids-limit", "256",

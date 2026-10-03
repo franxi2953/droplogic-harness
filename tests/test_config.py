@@ -112,7 +112,7 @@ external_files_enabled = false
             cfg = load_config("config.example.toml")
         self.assertFalse(cfg.ai.external_files_enabled)
         self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
-        self.assertEqual(cfg.ai.active_profile, "dgx-gateway")
+        self.assertEqual(cfg.ai.active_profile, "gpt-5-6-sol")
 
     def test_legacy_filesystem_settings_cannot_enable_servers(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
@@ -246,7 +246,7 @@ external_files_enabled = false
         example_path = Path(__file__).resolve().parents[1] / "backend" / "apis.example.json"
         example = json.loads(example_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(example["active_profile"], "dgx-gateway")
+        self.assertEqual(example["active_profile"], "gpt-5-6-sol")
         self.assertGreaterEqual(len(example["profiles"]), 1)
         profile = next(item for item in example["profiles"] if item["id"] == "dgx-gateway")
         self.assertEqual(profile["id"], "dgx-gateway")

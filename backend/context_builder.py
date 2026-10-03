@@ -729,6 +729,10 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                         "id",
                         "droplet_id",
                         "active",
+                        "name",
+                        "parent",
+                        "parent_ids",
+                        "verified",
                         "current_position",
                         "target_position",
                         "at_target",
@@ -857,9 +861,39 @@ def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESUL
         if isinstance(result.get(validation), dict):
             projected[validation] = bounded_projection(result[validation], 500)
     for section in ("executor", "plan", "droplets", "temperature", "routine"):
-        section_value = find_named_mapping(result, section)
+        section_value = result if tool == "droplets_summary" and section == "droplets" else find_named_mapping(result, section)
         if section_value is not None:
             projected[section] = project_current_state_section(section, section_value)
+            if (
+                section == "droplets"
+                and isinstance(section_value, dict)
+                and section_value.get("detail_scope") == "requested_droplets"
+                and isinstance(projected.get(section), dict)
+            ):
+                detailed_entries = []
+                for item in projected[section].get("droplets") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    source = next(
+                        (
+                            candidate
+                            for candidate in section_value.get("droplets") or []
+                            if isinstance(candidate, dict)
+                            and candidate.get("id") == item.get("id")
+                        ),
+                        None,
+                    )
+                    detailed = dict(item)
+                    if isinstance(source, dict) and source.get("description") is not None:
+                        detailed["description"] = source["description"]
+                    detailed_entries.append(detailed)
+                projected[section] = {
+                    **projected[section],
+                    "detail_scope": "requested_droplets",
+                    "requested_droplet_ids": section_value.get("requested_droplet_ids") or [],
+                    "missing_droplet_ids": section_value.get("missing_droplet_ids") or [],
+                    "droplets": detailed_entries,
+                }
     if not projected:
         projected = bounded_projection(result, max_chars)
     if encoded_json_length(projected) <= max_chars:

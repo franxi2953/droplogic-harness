@@ -22,7 +22,7 @@ Immediately before every model round, the dashboard measures the complete JSON
 payload, including:
 
 - dashboard and provider instructions;
-- pinned context and selected guides;
+- pinned context, the small `LONG_TERM_MEMORY` block, and selected guides;
 - the authoritative current state and current user request;
 - complete MCP tool schemas;
 - retained assistant/tool-call history and tool results;
@@ -61,6 +61,11 @@ the request, fresh state, guides and complete recent assistant/tool exchanges.
 The static tools/system cache can survive this history rebuild. Signed thinking
 in retained exchanges is preserved verbatim. The target after compaction is at
 most 70% of the hard ceiling where protected content permits it.
+
+`LONG_TERM_MEMORY` is deliberately bounded and lives in the shared runs root.
+It is placed in the stable pinned context so compatible providers can cache it;
+individual memory notes are never copied into the event log unless the agent
+explicitly reads or writes one.
 
 After three eligible warm Claude rounds with less than 10% reported cache reuse,
 the cost guard also limits transcript growth using `target_context_chars`

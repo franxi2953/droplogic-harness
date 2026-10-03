@@ -126,6 +126,34 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
             current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"}})
         self.assertEqual(result["semantic_retries"], 0)
 
+    async def test_active_goal_forces_continuation_after_nonterminal_narrative(self):
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        prompts, calls = [], []
+
+        async def one(prompt, events, tools, call_tool, **kwargs):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return {"text": "I reviewed the current state and will continue."}
+            await call_tool("next_step", {})
+            return {"text": "Waiting for user confirmation before the next step.\nNEXT_GUIDES: []"}
+
+        async def tool(name, args):
+            calls.append((name, args))
+            return {"ok": True}
+
+        provider._ask_with_tools_once = one
+        result = await provider.ask_with_tools(
+            GOAL, [], [{"name": "next_step"}], tool,
+            current_state_provider=lambda: {
+                "PENDING_OBJECTIVE": {"status": "active", "objective": GOAL},
+                "ACTIVE_EVENT_WAITS": {"count": 0},
+            },
+        )
+
+        self.assertEqual(result["semantic_retries"], 1)
+        self.assertEqual(calls, [("next_step", {})])
+        self.assertEqual(len(prompts), 2)
+
     async def test_wait_firing_during_inference_does_not_schedule_duplicate_continuation(self):
         provider = AiProvider(AiConfig(enabled=True, api_key="test"))
         async def one(prompt, events, tools, tool, **kwargs):

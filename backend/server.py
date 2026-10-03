@@ -51,6 +51,7 @@ if __package__ in {None, ""}:
         goal_status_from_events,
     )
     from backend.live_snapshot import LiveSnapshotMixin
+    from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.mcp_client import McpStdioClient
     from backend.pinned_context import (
         GUIDE_EXPANSION_CHAR_LIMIT,
@@ -96,6 +97,7 @@ else:
         goal_status_from_events,
     )
     from .live_snapshot import LiveSnapshotMixin
+    from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .mcp_client import McpStdioClient
     from .pinned_context import (
         GUIDE_EXPANSION_CHAR_LIMIT,
@@ -340,6 +342,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             contextvars.ContextVar("droplogic_agent_run_recorder", default=None)
         )
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
+        self.long_term_memory = LongTermMemoryStore(runs_dir)
         self.researcher = ResearcherBridge(config, runs_dir)
         self.ai = AiProvider(config.ai)
         mcp_env = dict(config.mcp.env)
@@ -549,6 +552,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "default_enabled": True,
                 "artifact_directory": "artifacts/model_context/rounds",
             },
+            "long_term_memory": self.long_term_memory.status(),
             "live": {
                 "has_runtime": bool(self.live.get("runtime")),
                 "has_state": bool(self.live.get("state")),
@@ -776,6 +780,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "total_chars": sum(item["chars"] for item in loaded),
             "sent_chars": sum(int(item.get("sent_chars") or item["chars"]) for item in loaded),
         }
+        memory_text, memory_metadata = self.long_term_memory.context_text()
+        sections.append(memory_text)
+        metadata["long_term_memory"] = memory_metadata
+        metadata["total_chars"] += int(memory_metadata.get("sent_chars") or len(memory_text))
+        metadata["sent_chars"] += int(memory_metadata.get("sent_chars") or len(memory_text))
         context = "\n\n".join(sections)
         return context, metadata
 
@@ -4568,6 +4577,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 )
             tools.extend(report_tools())
             tools.extend(run_note_tools())
+            tools.extend(long_term_memory_tools())
             if self.config.researcher.get("enabled"):
                 tools.extend(researcher_tools())
             # These are dashboard orchestration tools, deliberately kept
@@ -4606,6 +4616,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     except (ValueError, OSError, UnicodeError) as exc:
                         result = {"ok": False, "error": str(exc)}
                     await self.record("dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
+                                      call_event_id=call_event.get("t"), via="agent")
+                    return result
+                if tool in {"long_term_memory_list", "long_term_memory_read", "long_term_memory_write", "long_term_memory_delete"}:
+                    call_event = await self.record(
+                        "dashboard_tool_call", tool=tool,
+                        arguments=redact_event_payload(arguments), via="agent",
+                    )
+                    try:
+                        result = await asyncio.to_thread(execute_long_term_memory, self.long_term_memory, tool, arguments)
+                    except (ValueError, OSError, UnicodeError) as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    await self.record("dashboard_tool_result", tool=tool, ok=result.get("ok", False),
+                                      result=redact_event_payload(result),
                                       call_event_id=call_event.get("t"), via="agent")
                     return result
                 if tool == "researcher_submit":
@@ -5063,13 +5086,24 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             )
 
             def current_pinned_context() -> str:
+                # Re-read the tiny shared memory block so a note written during
+                # this turn is visible to the next model round. The larger
+                # pinned guide files remain locally cheap and provider-cacheable.
+                refreshed_pinned_context, _ = self.load_pinned_context()
+                refreshed_base_context = refreshed_pinned_context
+                if goal_context:
+                    refreshed_base_context = (
+                        f"{goal_context}\n\n{refreshed_pinned_context}"
+                        if refreshed_pinned_context
+                        else goal_context
+                    )
                 active_guide_context, active_guide_metadata = self.load_turn_guide_expansions(guide_context_state["paths"])
                 guide_context_state["paths"] = self.effective_guide_paths(active_guide_metadata)
                 guide_context_state["last_request_paths"] = list(guide_context_state["paths"])
                 guide_declaration_context = self.guide_declaration_context(guide_declaration_state)
                 return "\n\n".join(
                     section
-                    for section in [pinned_context, active_guide_context, guide_declaration_context]
+                    for section in [refreshed_base_context, active_guide_context, guide_declaration_context]
                     if section
                 )
 

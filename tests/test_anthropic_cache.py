@@ -272,6 +272,51 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'"generation": {index}', request["messages"][-1]["content"][-1]["text"])
             self.assertTrue(complete_transcript(request["messages"]))
 
+    async def test_compacted_context_survives_provider_restart_between_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.json"
+            captures, compacted = [], []
+
+            async def post(payload, **_kwargs):
+                captures.append(deepcopy(payload))
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": "Waiting for user confirmation before the next physical step. " + ("context " * 10_000),
+                    }]
+                }
+
+            async def tool(*_args):
+                self.fail("No hardware tool should be replayed")
+
+            async def on_compacted(details):
+                compacted.append(details)
+
+            options = {
+                "response_session_key": "persistent-run:profile",
+                "response_session_path": path,
+                "response_session_profile_id": "profile",
+                "current_state_provider": lambda: {
+                    "PENDING_OBJECTIVE": {"status": "active", "objective": "Continue protocol"},
+                    "ACTIVE_EVENT_WAITS": {"count": 0},
+                },
+                "on_context_compacted": on_compacted,
+            }
+            first = self.provider(max_context_tokens=12_000)
+            first._post_anthropic_message = post
+            for index in range(5):
+                await first.ask_with_tools(f"Run segment {index}", [], [], tool, **options)
+
+            second = self.provider(max_context_tokens=12_000)
+            second._post_anthropic_message = post
+            result = await second.ask_with_tools("Resume next run", [], [], tool, **options)
+
+            self.assertTrue(compacted)
+            self.assertTrue(result["anthropic_context"]["loaded_from_disk"])
+            self.assertTrue(result["anthropic_context"]["reused"])
+            self.assertLessEqual(len(json.dumps(captures[-1])), 24_000)
+            self.assertTrue(complete_transcript(captures[-1]["messages"]))
+
     def test_corrupt_or_unpaired_session_rebuilds(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "session.json"

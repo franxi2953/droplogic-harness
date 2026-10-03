@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "active_profile": "dgx-gateway",
+  "active_profile": "gpt-5-6-sol",
   "max_context_tokens": 122000,
   "anthropic_prompt_cache_enabled": true,
   "anthropic_cache_mode": "automatic",

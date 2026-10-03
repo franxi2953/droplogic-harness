@@ -203,7 +203,15 @@ class LiveSnapshotMixin:
                     frames = dict(live.get("frames") or {})
                     frames.pop("streamer", None)
                     outbound = {**live, "frames": frames}
-                await self.broadcast_live_json({"type": "live", "live": outbound})
+                if isinstance(outbound.get("scene"), dict) and outbound["scene"].get("available"):
+                    await self.broadcast_live_json({
+                        "type": "live_state",
+                        "live": {key: outbound.get(key) for key in (
+                            "updated_at", "runtime", "state", "visualizers", "live_poll_degraded", "live_poll_error"
+                        )},
+                    })
+                else:
+                    await self.broadcast_live_json({"type": "live", "live": outbound})
             except Exception as exc:
                 await self.record_live_loop_error("live_poll_error", exc)
             await asyncio.sleep(max(0.05, self.config.live_frame_interval_seconds))
@@ -328,9 +336,22 @@ class LiveSnapshotMixin:
         visualizer_status = previous.get("visualizers")
         scene = None
         if prefer_scene_file:
-            scene = await self.read_dashboard_scene_snapshot_async(
-                runtime_session_id=live_runtime_session_id(runtime),
-            )
+            cached_scene = previous.get("scene") if isinstance(previous.get("scene"), dict) else None
+            cached_mtime = number_or_none(cached_scene.get("dashboard_snapshot_mtime")) if cached_scene else None
+            if (
+                cached_scene and cached_scene.get("available")
+                and cached_mtime is not None
+                and (
+                    not live_runtime_session_id(runtime)
+                    or scene_session_id(cached_scene) == live_runtime_session_id(runtime)
+                )
+                and 0 <= time.time() - cached_mtime <= self.live_scene_snapshot_max_age_seconds()
+            ):
+                scene = cached_scene
+            else:
+                scene = await self.read_dashboard_scene_snapshot_async(
+                    runtime_session_id=live_runtime_session_id(runtime),
+                )
         if include_state:
             runtime_result = None
             runtime_captured_ts = time.time()
@@ -512,6 +533,8 @@ class LiveSnapshotMixin:
             return scene
         timeline = scene.get("timeline")
         if not isinstance(timeline, dict):
+            return scene
+        if timeline.get("live_frames_compacted") is True:
             return scene
         frames = timeline.get("frames")
         if not isinstance(frames, list) or not frames:
@@ -705,6 +728,21 @@ class LiveSnapshotMixin:
         last_error: Exception | None = None
         scene: Any = None
         snapshot_stat = None
+        try:
+            snapshot_stat = scene_path.stat()
+            cache = getattr(self, "_scene_file_cache", None)
+            if (
+                isinstance(cache, dict)
+                and cache.get("path") == scene_path
+                and cache.get("mtime_ns") == snapshot_stat.st_mtime_ns
+            ):
+                cached_scene = cache.get("scene")
+                snapshot_age = max(0.0, time.time() - snapshot_stat.st_mtime)
+                if snapshot_age <= self.live_scene_snapshot_max_age_seconds():
+                    if not runtime_session_id or scene_session_id(cached_scene) == runtime_session_id:
+                        return {**cached_scene, "dashboard_snapshot_age_seconds": round(snapshot_age, 3)}
+        except OSError:
+            pass
         for attempt in range(4):
             try:
                 snapshot_stat = scene_path.stat()
@@ -756,6 +794,12 @@ class LiveSnapshotMixin:
                     scene["coordinate_mapping"] = mapping
             scene = self.attach_cartridge_metadata(scene)
             scene["transport"] = "dashboard_scene_file"
+            if snapshot_stat is not None:
+                self._scene_file_cache = {
+                    "path": scene_path,
+                    "mtime_ns": snapshot_stat.st_mtime_ns,
+                    "scene": scene,
+                }
             return scene
         except Exception as exc:
             return {"available": False, "reason": "scene_snapshot_read_error", "error": str(exc)}
@@ -1165,6 +1209,8 @@ def scene_snapshot_key(scene: Any) -> str:
     frame = scene.get("frame") if isinstance(scene.get("frame"), dict) else {}
     summary = frame.get("summary") if isinstance(frame.get("summary"), dict) else {}
     executor = scene.get("executor") if isinstance(scene.get("executor"), dict) else {}
+    timeline = scene.get("timeline") if isinstance(scene.get("timeline"), dict) else {}
+    control = timeline.get("control") if isinstance(timeline.get("control"), dict) else {}
     return ":".join(
         str(item)
         for item in (
@@ -1176,7 +1222,11 @@ def scene_snapshot_key(scene: Any) -> str:
             summary.get("matrix_values_sha256"),
             executor.get("current_frame"),
             executor.get("frames_executed"),
-            scene.get("updated_at"),
+            executor.get("is_executing"),
+            scene.get("revision"),
+            control.get("paused"),
+            control.get("paused_at"),
+            len(control.get("intervals") or []),
         )
     )
 

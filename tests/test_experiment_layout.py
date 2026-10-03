@@ -29,6 +29,23 @@ def test_run_folder_uses_title_and_collision_resistant_id() -> None:
         assert run_log_dir(root, first.run_id) == first.run_dir / "logs"
 
 
+def test_shared_memory_directory_is_not_discovered_as_a_run() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "Experiments"
+        run = RunRecorder(root, name="Real experiment")
+        memory = root / ".agent-memory"
+        memory.mkdir()
+        (memory / "calibration.md").write_text("stable fact", encoding="utf-8")
+        unrelated = root / "analysis-cache"
+        unrelated.mkdir()
+        (unrelated / "notes.txt").write_text("support data", encoding="utf-8")
+
+        assert RunRecorder.latest_run_id(root) == run.run_id
+        assert [item["run_id"] for item in run.list_runs()] == [run.run_id]
+        (root / ".last_run").write_text(".agent-memory", encoding="utf-8")
+        assert RunRecorder.open_latest_or_create(root).run_id == run.run_id
+
+
 def test_mcp_changes_run_output_before_each_cross_run_tool_call() -> None:
     calls = []
 

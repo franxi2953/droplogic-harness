@@ -12,6 +12,7 @@ from backend.context_builder import (
     latest_tool_results_by_tool,
     old_tool_event_indices,
     project_current_state_section,
+    project_tool_result,
 )
 from backend.config import DROPLOGIC_ROOT
 from backend.pinned_context import (
@@ -133,6 +134,35 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_continuation")
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
         self.assertIn("run_execution_rule", current["PENDING_OBJECTIVE"])
+
+    def test_droplet_names_stay_in_state_but_descriptions_require_targeted_detail(self) -> None:
+        summary = {
+            "total_droplets": 1,
+            "active_droplet_ids": [7],
+            "droplets": [{
+                "id": 7,
+                "name": "DNA",
+                "description": "Template DNA in TE",
+                "parent": 2,
+                "parent_ids": [2],
+                "verified": None,
+                "current_position": [10, 10],
+            }],
+        }
+        compact = project_current_state_section("droplets", summary)
+        self.assertEqual(compact["droplets"][0]["name"], "DNA")
+        self.assertNotIn("description", compact["droplets"][0])
+
+        detailed = project_tool_result(
+            "droplets_summary",
+            {
+                **summary,
+                "detail_scope": "requested_droplets",
+                "requested_droplet_ids": [7],
+                "missing_droplet_ids": [],
+            },
+        )
+        self.assertEqual(detailed["droplets"]["droplets"][0]["description"], "Template DNA in TE")
 
     def test_current_state_supersedes_run_start_false_after_successful_load(self) -> None:
         events = [
@@ -322,7 +352,17 @@ class ContextCompactionPolicyTests(unittest.TestCase):
                     "total_droplets": 5,
                     "active_droplet_ids": [5, 6, 7, 9, 10],
                     "droplets": [
-                        {"id": 5, "active": True, "current_position": [60, 60], "shape_size": 4}
+                        {
+                            "id": 5,
+                            "active": True,
+                            "name": "DNA",
+                            "description": "Template DNA in TE",
+                            "parent": 2,
+                            "parent_ids": [2],
+                            "verified": True,
+                            "current_position": [60, 60],
+                            "shape_size": 4,
+                        }
                     ],
                 },
                 "visualizers": {"streamer": {"available": True, "is_running": True, "source": "camera"}},
@@ -345,6 +385,11 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(essential["machine"]["executor"]["value"]["current_frame"], 500)
         self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 755)
         self.assertEqual(essential["machine"]["droplets"]["value"]["active_droplet_ids"], [5, 6, 7, 9, 10])
+        compact_droplet = essential["machine"]["droplets"]["value"]["droplets"][0]
+        self.assertEqual(compact_droplet["name"], "DNA")
+        self.assertEqual(compact_droplet["parent_ids"], [2])
+        self.assertTrue(compact_droplet["verified"])
+        self.assertNotIn("description", compact_droplet)
         self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")

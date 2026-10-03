@@ -19,12 +19,14 @@ if __package__ in {None, ""}:
     from backend.server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from backend.tool_payloads import mcp_tool_call_succeeded
     from backend.agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from backend.long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.reporting import generate_run_report
 else:
     from .config import load_config
     from .server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from .tool_payloads import mcp_tool_call_succeeded
     from .agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from .long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .reporting import generate_run_report
 
 
@@ -34,7 +36,9 @@ DropLogic Dashboard MCP proxy.
 Use the exposed DropLogic tools normally. This proxy forwards calls to the real
 DropLogic MCP server, records the run, and renders the matrix/streamer visualizers
 in the dashboard browser. In dashboard mode, OpenCV visualizer windows are disabled;
-use visualizer_status and visualizer_frame for visual feedback.
+use visualizer_status and visualizer_frame for visual feedback. A bounded
+LONG_TERM_MEMORY scratchpad is available through the long_term_memory_* tools;
+use it only for durable, high-value facts and keep notes very short.
 """.strip()
 
 
@@ -88,10 +92,26 @@ async def run_proxy(config_path: str | None = None) -> None:
         await app.record_mcp_connection_event(via="cockpit_proxy", tool="list_tools")
         tools = [types.Tool.model_validate(item) for item in result.get("tools", [])]
         tools.extend(types.Tool.model_validate(item) for item in report_tools())
+        tools.extend(types.Tool.model_validate(item) for item in long_term_memory_tools())
         return tools
 
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        memory_tools = {item["name"] for item in long_term_memory_tools()}
+        if name in memory_tools:
+            call_event = await app.record(
+                "dashboard_tool_call", tool=name,
+                arguments=redact_event_payload(arguments), via="cockpit_proxy",
+            )
+            try:
+                result = await asyncio.to_thread(execute_long_term_memory, app.long_term_memory, name, arguments)
+            except (ValueError, OSError, UnicodeError) as exc:
+                result = {"ok": False, "error": str(exc)}
+            await app.record("dashboard_tool_result", tool=name, ok=result.get("ok", False),
+                             result=redact_event_payload(result),
+                             call_event_id=call_event.get("t"), via="cockpit_proxy")
+            return as_call_tool_result(result)
+
         mcp_auto_started = await ensure_mcp_started(app)
         actual_name = name
         actual_arguments = arguments

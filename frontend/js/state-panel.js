@@ -3,6 +3,10 @@ let pendingMetricEdit = null;
 let lastStateGridRenderKey = "";
 let pendingStreamerSource = "";
 let pendingStreamerSourceAt = 0;
+let lastObservedStagePosition = null;
+let lastObservedStageSessionId = "";
+let lastObservedStageAt = 0;
+const STAGE_POSITION_HOLD_MS = 15000;
 
 const STAGE_SPEED_PRESETS = {
   slow: { label: "Slow", velocity: 1000, acceleration: 10000 },
@@ -30,6 +34,7 @@ function renderStateGrid(live) {
   container.innerHTML = "";
 
   const value = live?.state?.value || live?.state?.result?.value || live?.state;
+  const stage = stageForDisplay(live);
   const streamerStatus = streamerStatusFromLive(live);
   const queueSummary = queueSummaryFromLive(live);
   const rows = [
@@ -46,7 +51,7 @@ function renderStateGrid(live) {
     {
       kind: "stage",
       label: "Stage",
-      content: renderStageCard(getPath(value, "xy_stage")),
+      content: renderStageCard(stage),
       span: true,
     },
     {
@@ -90,7 +95,7 @@ function renderStateGrid(live) {
 
 function stateGridRenderKey(live) {
   const value = live?.state?.value || live?.state?.result?.value || live?.state || {};
-  const stage = getPath(value, "xy_stage") || {};
+  const stage = stageForDisplay(live);
   const matrix = getPath(value, "electrode_matrix") || {};
   const matrixSummary = matrix?.matrix && typeof matrix.matrix === "object" ? matrix.matrix : {};
   const microscope = getPath(value, "microscope_settings") || {};
@@ -1038,12 +1043,44 @@ function currentLiveState() {
   return live?.state?.value || live?.state?.result?.value || live?.state || {};
 }
 
+function stageForDisplay(live = state.live || {}) {
+  const value = live?.state?.value || live?.state?.result?.value || live?.state || {};
+  const stage = getPath(value, "xy_stage") || {};
+  const sessionId = runtimeSessionIdFromLive(live);
+  const unloaded = systemInitializationState(live) === false;
+  if (unloaded
+      || (sessionId && lastObservedStageSessionId && sessionId !== lastObservedStageSessionId)) {
+    lastObservedStagePosition = null;
+    lastObservedStageSessionId = "";
+    lastObservedStageAt = 0;
+  }
+  if (unloaded) return { ...stage, position: {} };
+  if (sessionId) lastObservedStageSessionId = sessionId;
+
+  const position = stage.position;
+  const observed = {};
+  for (const axis of ["X", "Y", "Z"]) {
+    const raw = position?.[axis];
+    const number = raw === null || raw === undefined || raw === "" ? NaN : Number(raw);
+    if (Number.isFinite(number)) observed[axis] = Math.trunc(number);
+  }
+  if (Number.isFinite(observed.X) && Number.isFinite(observed.Y)) {
+    lastObservedStagePosition = { ...(lastObservedStagePosition || {}), ...observed };
+    const timestamp = Number(live?.state?.stage_observed_at || live?.state?.captured_at);
+    lastObservedStageAt = Number.isFinite(timestamp) && timestamp > 0
+      ? timestamp * (timestamp > 1e12 ? 1 : 1000)
+      : Date.now();
+  }
+  const recent = Date.now() - lastObservedStageAt <= STAGE_POSITION_HOLD_MS;
+  return { ...stage, position: recent ? (lastObservedStagePosition || {}) : {} };
+}
+
 function currentStagePosition() {
   if (typeof stageMotionPosition === "function") {
     const animated = stageMotionPosition();
     if (animated) return animated;
   }
-  return getPath(currentLiveState(), "xy_stage.position") || {};
+  return stageForDisplay().position || {};
 }
 
 function appendStateEditError(message) {

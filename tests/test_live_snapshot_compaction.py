@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import json
 import tempfile
+import time
+from pathlib import Path
 import types
 import unittest
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ sys.modules.setdefault("httpx", types.ModuleType("httpx"))
 from backend.live_snapshot import (
     LIVE_TIMELINE_FRAME_SAMPLE_LIMIT,
     LiveSnapshotMixin,
+    scene_snapshot_key,
     scene_session_mismatch_fallback_is_fresh,
 )
 
@@ -21,6 +24,57 @@ class FakeLiveSnapshot(LiveSnapshotMixin):
 
 
 class StreamerSnapshotLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_state_poll_reuses_recent_scene_from_scene_loop(self) -> None:
+        app = FakeLiveSnapshot()
+        app.config = SimpleNamespace(live_state_interval_seconds=1.0, live_scene_interval_seconds=0.1)
+        scene = {"available": True, "session_id": "s",
+                 "dashboard_snapshot_mtime": time.time(), "timeline": {"frames": []}}
+        app.live = {"runtime": {"session_id": "s"}, "scene": scene, "frames": {}}
+
+        async def unexpected_read(**_kwargs):
+            raise AssertionError("recent scene should be reused")
+
+        app.read_dashboard_scene_snapshot_async = unexpected_read
+        snapshot = await app.collect_live_snapshot(include_state=False, include_streamer_frame=False,
+                                                   prefer_scene_file=True)
+
+        self.assertIs(snapshot["scene"], scene)
+
+    async def test_available_scene_sends_lightweight_state(self) -> None:
+        class RunningOnce:
+            checks = 0
+
+            @property
+            def running(self) -> bool:
+                self.checks += 1
+                return self.checks == 1
+
+        app = FakeLiveSnapshot()
+        app.mcp = RunningOnce()
+        app.config = SimpleNamespace(live_state_interval_seconds=1.0, live_frame_interval_seconds=0.05)
+        app.live = {}
+        app._direct_stream_available = True
+        app._streamer_snapshot_clients = set()
+        sent = []
+        app.collect_live_snapshot = lambda **_kwargs: self._snapshot()
+        app.merge_newer_live_frames = lambda live, _previous: live
+        app.record_live_temperature_sample = lambda _live: self._snapshot()
+        app.broadcast_live_json = lambda message: self._capture(sent, message)
+
+        await app.live_poll_loop()
+
+        self.assertEqual(sent[0]["type"], "live_state")
+        self.assertNotIn("scene", sent[0]["live"])
+        self.assertEqual(sent[0]["live"]["state"], {"temperature": 27})
+
+    @staticmethod
+    async def _snapshot():
+        return {"scene": {"available": True, "plan": {"actions": [1]}}, "state": {"temperature": 27}}
+
+    @staticmethod
+    async def _capture(sent, message):
+        sent.append(message)
+
     async def test_direct_stream_does_not_repeat_base64_in_live_state(self) -> None:
         class RunningOnce:
             checks = 0
@@ -81,6 +135,33 @@ class StreamerSnapshotLoopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveSceneMergeTests(unittest.TestCase):
+    def test_unchanged_scene_file_is_parsed_once(self) -> None:
+        app = FakeLiveSnapshot()
+        app.config = SimpleNamespace(mcp=SimpleNamespace(env={}),
+                                     live_state_interval_seconds=1.0, live_scene_interval_seconds=0.1)
+        app.attach_cartridge_metadata = lambda scene: scene
+        app.dashboard_coordinate_mapping = lambda: None
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "dashboard_scene.json"
+            path.write_text(json.dumps({"available": True, "session_id": "s", "revision": "r1"}),
+                            encoding="utf-8")
+            app.config.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(path)
+            with patch("backend.live_snapshot.json.load", wraps=json.load) as load:
+                first = app.read_dashboard_scene_snapshot(runtime_session_id="s")
+                second = app.read_dashboard_scene_snapshot(runtime_session_id="s")
+
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(first["revision"], second["revision"])
+
+    def test_scene_key_ignores_publisher_timestamp_but_tracks_revision(self) -> None:
+        scene = {"session_id": "s", "revision": "r1", "updated_at": 1.0,
+                 "frame": {"index": 3, "summary": {"active_mask_sha256": "mask"}}}
+        later = {**scene, "updated_at": 2.0}
+        changed = {**later, "revision": "r2"}
+
+        self.assertEqual(scene_snapshot_key(scene), scene_snapshot_key(later))
+        self.assertNotEqual(scene_snapshot_key(scene), scene_snapshot_key(changed))
+
     def test_live_scene_merge_uses_runtime_state_and_visualizers_from_scene(self) -> None:
         scene = {
             "available": True,
@@ -98,6 +179,13 @@ class LiveSceneMergeTests(unittest.TestCase):
 
 
 class LiveSceneCompactionTests(unittest.TestCase):
+    def test_compacted_scene_keeps_original_frame_count_on_reuse(self) -> None:
+        scene = {"timeline": {"frames": [{"index": i} for i in range(160)],
+                              "live_frames_compacted": True, "live_frame_count": 1600}}
+
+        self.assertIs(FakeLiveSnapshot().compact_live_scene(scene), scene)
+        self.assertEqual(scene["timeline"]["live_frame_count"], 1600)
+
     def test_heavy_timeline_frames_are_sampled_for_live_scene(self) -> None:
         frames = [
             {

@@ -28,6 +28,7 @@ const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
 const eventPayloadCache = new WeakMap();
+const matrixPathRevisionCache = new WeakMap();
 let timelineHistoryIndex = null;
 const TEMPERATURE_LIVE_MAX_POINTS = 6000;
 
@@ -68,6 +69,7 @@ const state = {
   selectedRunId: "",
   forceConversationRender: false,
   liveRenderQueued: false,
+  liveRenderNeedsMatrix: false,
   liveRenderTimer: null,
   lastLiveRenderAt: 0,
   selectedRuns: new Set(),
@@ -167,6 +169,7 @@ const state = {
       staticKey: "",
       staticActions: [],
     },
+    layerCache: null,
     renderKey: "",
   },
   matrixPaint: {
@@ -404,6 +407,7 @@ const state = {
   typewriter: new Map(),
   typewriterTimer: null,
   typewriterVersion: 0,
+  contextViewerListenersBound: false,
   conversationAtLatest: true,
   audio: {
     modelLoadSupported: false,
@@ -871,12 +875,6 @@ function stageMotionPosition(options = {}) {
       : 1;
     return interpolateStagePosition(motion.start, motion.target, eased);
   }
-  if (options.includeFreshFinal !== false && motion.lastPosition && Date.now() - Number(motion.lastPositionAt || 0) < 5000) {
-    return normalizeStagePosition(motion.lastPosition);
-  }
-  if (options.includeEvent !== false && motion.eventPosition) {
-    return normalizeStagePosition(motion.eventPosition);
-  }
   return null;
 }
 
@@ -905,7 +903,10 @@ function beginStageMotionFromCommand(command = {}) {
     || normalizeStagePosition(state.calibration.localPosition)
     || target;
   const durationMs = estimateStageMotionDurationMs(start, target, command);
-  state.stageMotion.active = true;
+  // A command target is intent, not a hardware readback. Keep the live stage
+  // position visible until the runtime reports that the hardware has moved.
+  state.stageMotion.active = false;
+  state.stageMotion.awaitingReadback = true;
   state.stageMotion.start = start;
   state.stageMotion.target = target;
   state.stageMotion.startedAt = performance.now();
@@ -915,8 +916,6 @@ function beginStageMotionFromCommand(command = {}) {
   state.stageMotion.callEventId = String(command.call_event_id || command.callEventId || "");
   state.stageMotion.source = String(command.source || command.via || "");
   state.stageMotion.lastRenderAt = 0;
-  scheduleStageMotionAnimation();
-  renderMatrixPanel(state.live || {});
   return true;
 }
 
@@ -926,12 +925,11 @@ function finishStageMotionFromPayload(payload = {}) {
     || stageMotionTargetFromPayload(payload)
     || normalizeStagePosition(state.stageMotion.target);
   if (actual) {
-    state.stageMotion.lastPosition = actual;
-    state.stageMotion.lastPositionAt = Date.now();
     state.stageMotion.eventPosition = actual;
     state.stageMotion.eventPositionAt = Date.now();
   }
   state.stageMotion.active = false;
+  state.stageMotion.awaitingReadback = false;
   state.stageMotion.start = null;
   state.stageMotion.target = null;
   if (state.stageMotion.raf !== null) {
@@ -1124,18 +1122,15 @@ function syncStageMotionWithLive() {
     finishStageMotionFromPayload({ actual_position: livePosition });
     return;
   }
-  if (state.stageMotion.lastPosition && stagePositionsClose(livePosition, state.stageMotion.lastPosition)) {
-    state.stageMotion.eventPosition = livePosition;
-    state.stageMotion.eventPositionAt = Date.now();
-    state.stageMotion.lastPosition = null;
-    state.stageMotion.lastPositionAt = 0;
-    return;
-  }
-  if (state.stageMotion.lastPosition && !observedAt) {
-    return;
-  }
   state.stageMotion.eventPosition = livePosition;
   state.stageMotion.eventPositionAt = Date.now();
+  if (state.stageMotion.awaitingReadback) {
+    const start = state.stageMotion.start;
+    const target = state.stageMotion.target;
+    if (start && target && !stagePositionsClose(livePosition, start)) {
+      state.stageMotion.awaitingReadback = false;
+    }
+  }
 }
 
 function stagePositionsClose(a, b) {
@@ -1798,6 +1793,11 @@ function renderConversation() {
     if (meta.childElementCount) li.appendChild(meta);
     const body = document.createElement("span");
     body.className = "conversation-text";
+    const activeTypewriter = state.typewriter.get(eventKey(event));
+    if (activeTypewriter) {
+      activeTypewriter.node = body;
+      activeTypewriter.blockStrong = event.type === "agent_thinking";
+    }
     const fullDisplay = conversationDisplay(event);
     const display = {
       ...fullDisplay,
@@ -2049,19 +2049,26 @@ function advanceTypewriter() {
   let changed = false;
   for (const [key, item] of state.typewriter.entries()) {
     const target = String(item.target || "");
-    if (item.count >= target.length) {
-      state.typewriter.delete(key);
-      changed = true;
-      continue;
-    }
     item.count = Math.min(target.length, item.count + typewriterStep());
+    const complete = item.count >= target.length;
+    if (item.node?.isConnected) {
+      item.node.replaceChildren();
+      appendRichText(item.node, target.slice(0, item.count), { blockStrong: item.blockStrong });
+      if (!complete) {
+        const cursor = document.createElement("span");
+        cursor.className = "typewriter-cursor";
+        cursor.setAttribute("aria-hidden", "true");
+        item.node.appendChild(cursor);
+      }
+    }
+    if (complete) state.typewriter.delete(key);
     changed = true;
   }
   if (!changed) return;
   state.typewriterVersion += 1;
   state.lastRenderedConversationKey = "";
-  if (!state.conversationAtLatest) return;
-  renderConversation();
+  if (state.conversationAtLatest) scrollConversationToLatest(false);
+  if (!state.typewriter.size) stopTypewriterAnimation();
 }
 
 function typewriterStep() {
@@ -3499,6 +3506,12 @@ function handleRealtimeMessage(data) {
     bootstrapTimelineLiveFromScene(state.live?.scene?.result || state.live?.scene);
     syncStageMotionWithLive();
     scheduleLiveOnlyRender();
+    return true;
+  }
+  if (data.type === "live_state") {
+    state.live = { ...(state.live || {}), ...(data.live || {}) };
+    syncStageMotionWithLive();
+    scheduleLiveOnlyRender(false);
     return true;
   }
   if (data.type === "live_scene") {
@@ -5970,14 +5983,15 @@ function stopThinkingAnimation() {
   state.thinkingTick = 0;
 }
 
-function renderLiveOnly() {
+function renderLiveOnly(options = {}) {
   state.lastLiveRenderAt = performance.now();
   setText("liveState", state.live?.updated_at || state.status?.live?.updated_at || "-");
   setText("liveStateAdvanced", state.live?.updated_at || state.status?.live?.updated_at || "-");
-  renderLive();
+  renderLive(options);
 }
 
-function scheduleLiveOnlyRender() {
+function scheduleLiveOnlyRender(needsMatrix = true) {
+  state.liveRenderNeedsMatrix ||= needsMatrix;
   if (state.liveRenderQueued || state.liveRenderTimer !== null) return;
   const now = performance.now();
   const nextAt = Number(state.lastLiveRenderAt || 0) + LIVE_RENDER_MIN_INTERVAL_MS;
@@ -5997,7 +6011,9 @@ function queueLiveOnlyRenderFrame() {
   state.liveRenderQueued = true;
   requestAnimationFrame(() => {
     state.liveRenderQueued = false;
-    renderLiveOnly();
+    const needsMatrix = state.liveRenderNeedsMatrix;
+    state.liveRenderNeedsMatrix = false;
+    renderLiveOnly({ skipMatrix: !needsMatrix });
   });
 }
 
@@ -6169,11 +6185,11 @@ function formatRunDate(value) {
   });
 }
 
-function renderLive() {
-  const live = mergeLiveWithMatrixCache(state.live || {});
+function renderLive(options = {}) {
+  const live = options.skipMatrix ? (state.live || {}) : mergeLiveWithMatrixCache(state.live || {});
   state.live = live;
-  syncTimelineSelection(live?.scene?.result || live?.scene);
-  if (shouldRenderMatrixPanel()) renderMatrixPanel(live);
+  if (!options.skipMatrix) syncTimelineSelection(live?.scene?.result || live?.scene);
+  if (!options.skipMatrix && shouldRenderMatrixPanel()) renderMatrixPanel(live);
   const directStreamer = configureDirectStreamer(live);
   if (!directStreamer) {
     renderFrame("streamer", live.frames?.streamer);
@@ -6186,27 +6202,30 @@ function renderLive() {
     renderTemperatureChart();
     compactStatePanel();
   }
-  $("contextCaptureToggle")?.addEventListener("change", (event) => {
-    const enabled = Boolean(event.target.checked);
-    state.contextCaptureEnabled = enabled;
-    send({ type: "set_context_capture", enabled });
-    renderContextCaptureControl();
-  });
-  $("contextViewerClose")?.addEventListener("click", closeContextViewer);
-  document.querySelector("[data-context-viewer-close]")?.addEventListener("click", closeContextViewer);
-  $("contextViewerCopy")?.addEventListener("click", async () => {
-    const text = $("contextViewerContent")?.textContent || "";
-    try {
-      await navigator.clipboard.writeText(text);
-      $("contextViewerCopy").textContent = "Copied";
-      setTimeout(() => { if ($("contextViewerCopy")) $("contextViewerCopy").textContent = "Copy context"; }, 1200);
-    } catch {
-      appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "warning", message: "Could not copy context" });
-    }
-  });
+  if (!state.contextViewerListenersBound) {
+    state.contextViewerListenersBound = true;
+    $("contextCaptureToggle")?.addEventListener("change", (event) => {
+      const enabled = Boolean(event.target.checked);
+      state.contextCaptureEnabled = enabled;
+      send({ type: "set_context_capture", enabled });
+      renderContextCaptureControl();
+    });
+    $("contextViewerClose")?.addEventListener("click", closeContextViewer);
+    document.querySelector("[data-context-viewer-close]")?.addEventListener("click", closeContextViewer);
+    $("contextViewerCopy")?.addEventListener("click", async () => {
+      const text = $("contextViewerContent")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        $("contextViewerCopy").textContent = "Copied";
+        setTimeout(() => { if ($("contextViewerCopy")) $("contextViewerCopy").textContent = "Copy context"; }, 1200);
+      } catch {
+        appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "warning", message: "Could not copy context" });
+      }
+    });
+  }
   ensureStreamerLevelsLiveLoop();
   if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
-  schedulePlanTimelineRender();
+  if (!options.skipMatrix) schedulePlanTimelineRender();
 }
 
 function isMatrixPanelVisible() {
@@ -14413,13 +14432,14 @@ function firstDefined(...values) {
 function drawMicroscopeFoV(ctx, geom, scene) {
   const center = electrodeFromStage(scene, currentStagePosition());
   if (!center) return null;
-  const point = matrixContinuousCellCenter(geom, center.row, center.col);
-  const radius = 2.5 * geom.cell;
+  const fov = microscopeFoVGeometry(geom, center, calibrationStreamerStatus());
+  if (!fov) return null;
+  const point = fov.center;
   const outside = (
-    point.x + radius < geom.originX
-    || point.x - radius > geom.originX + geom.gridWidth
-    || point.y + radius < geom.originY
-    || point.y - radius > geom.originY + geom.gridHeight
+    fov.x + fov.width < geom.originX
+    || fov.x > geom.originX + geom.gridWidth
+    || fov.y + fov.height < geom.originY
+    || fov.y > geom.originY + geom.gridHeight
   );
   if (outside) return null;
 
@@ -14431,8 +14451,7 @@ function drawMicroscopeFoV(ctx, geom, scene) {
   ctx.strokeStyle = "rgba(255, 214, 10, 0.88)";
   ctx.lineWidth = Math.max(1.25, Math.min(3, geom.cell * 0.18));
   ctx.setLineDash([Math.max(3, geom.cell * 0.75), Math.max(2, geom.cell * 0.45)]);
-  ctx.beginPath();
-  ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+  roundedRect(ctx, fov.x, fov.y, fov.width, fov.height, Math.min(6, geom.cell * 0.2));
   ctx.fill();
   ctx.stroke();
 
@@ -14452,11 +14471,37 @@ function drawMicroscopeFoV(ctx, geom, scene) {
     ctx.textAlign = "center";
     ctx.textBaseline = "bottom";
     ctx.fillStyle = "rgba(255, 214, 10, 0.95)";
-    ctx.fillText("FoV", point.x, point.y - radius - 3);
+    ctx.fillText("FoV", point.x, fov.y - 3);
   }
 
   ctx.restore();
   return center;
+}
+
+function microscopeFoVGeometry(geom, center, streamer) {
+  if (streamer?.source && streamer.source !== "microscope") return null;
+  const shape = streamer?.frame_shape;
+  const frameHeight = Number(shape?.[0]);
+  const frameWidth = Number(shape?.[1]);
+  const electrodeWidth = Number(streamer?.electrode_width_px);
+  const electrodeHeight = Number(streamer?.electrode_height_px);
+  const spacingX = Number(streamer?.electrode_spacing_x_px);
+  const spacingY = Number(streamer?.electrode_spacing_y_px);
+  if (![frameWidth, frameHeight, electrodeWidth, electrodeHeight].every((value) => Number.isFinite(value) && value > 0)) return null;
+  if (![spacingX, spacingY].every((value) => Number.isFinite(value) && value >= 0)) return null;
+  const pitchX = electrodeWidth + spacingX;
+  const pitchY = electrodeHeight + spacingY;
+
+  const point = matrixContinuousCellCenter(geom, center.row, center.col);
+  const width = frameWidth / pitchX * geom.cell;
+  const height = frameHeight / pitchY * geom.cell;
+  return {
+    x: point.x - width / 2,
+    y: point.y - height / 2,
+    width,
+    height,
+    center: point,
+  };
 }
 
 function drawMatrixRanges(ctx, geom, summary, color) {
@@ -14900,20 +14945,39 @@ function drawMatrixPaths(ctx, geom, scene, droplets) {
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   const allActions = matrixPathActions(scene);
-  const actions = visibleMatrixPathActions(scene);
   if (allActions.length) {
-    for (const action of actions) {
-      const hovered = state.matrixPaths.hoveredActionId === String(action.id);
-      const dimmed = Boolean(state.matrixPaths.hoveredActionId) && !hovered;
-      for (const pathInfo of action.paths || []) {
-        drawMatrixPathStroke(ctx, geom, pathInfo.path, {
-          color: dropletColor(pathInfo.droplet_id, hovered ? 0.98 : 0.7),
-          alpha: hovered ? 0.98 : dimmed ? 0.16 : 0.58,
-          width: hovered ? 0.44 : 0.24,
-          endpoint: true,
-        });
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const key = [
+      matrixPathRevision(scene), ctx.canvas.width, ctx.canvas.height,
+      geom.originX, geom.originY, geom.cell,
+      [...state.matrixPaths.hiddenActions].sort().join(","),
+      state.matrixPaths.hoveredActionId,
+    ].join("::");
+    let layer = state.matrixPaths.layerCache;
+    if (!layer || layer.key !== key) {
+      const canvas = document.createElement("canvas");
+      canvas.width = ctx.canvas.width;
+      canvas.height = ctx.canvas.height;
+      const layerCtx = canvas.getContext("2d");
+      layerCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      layerCtx.lineCap = "round";
+      layerCtx.lineJoin = "round";
+      for (const action of visibleMatrixPathActions(scene)) {
+        const hovered = state.matrixPaths.hoveredActionId === String(action.id);
+        const dimmed = Boolean(state.matrixPaths.hoveredActionId) && !hovered;
+        for (const pathInfo of action.paths || []) {
+          drawMatrixPathStroke(layerCtx, geom, pathInfo.path, {
+            color: dropletColor(pathInfo.droplet_id, hovered ? 0.98 : 0.7),
+            alpha: hovered ? 0.98 : dimmed ? 0.16 : 0.58,
+            width: hovered ? 0.44 : 0.24,
+            endpoint: true,
+          });
+        }
       }
+      layer = { key, canvas };
+      state.matrixPaths.layerCache = layer;
     }
+    ctx.drawImage(layer.canvas, 0, 0, geom.width, geom.height);
   } else {
     for (const droplet of droplets) {
       drawMatrixPathStroke(ctx, geom, droplet.path, {
@@ -15589,8 +15653,9 @@ function syncMatrixPathState(scene) {
 }
 
 function matrixPathRevision(scene) {
+  if (scene && matrixPathRevisionCache.has(scene)) return matrixPathRevisionCache.get(scene);
   const actions = Array.isArray(scene?.plan?.actions) ? scene.plan.actions : [];
-  return [
+  const revision = [
     scene?.plan?.frame_count || "",
     scene?.plan?.event_count || "",
     scene?.plan?.scene_plan_source || "",
@@ -15600,6 +15665,8 @@ function matrixPathRevision(scene) {
       return `${action?.id}:${action?.frame_span?.join("-") || ""}:${paths.length}:${pathKey}`;
     }).join("|"),
   ].join("::");
+  if (scene) matrixPathRevisionCache.set(scene, revision);
+  return revision;
 }
 
 function matrixPathActions(scene, options = {}) {

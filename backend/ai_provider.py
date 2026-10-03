@@ -119,6 +119,22 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "from actual values, and read an existing note before updating it. Do not delay the protocol or "
     "operator handoff to create or perfect a note. "
     "The researcher can read notes at /sources/dashboard/<run_id>/notes/. "
+    "A separate LONG_TERM_MEMORY block is a tiny persistent scratchpad shared by all Dashboard runs. "
+    "It is already included in the pinned context on every turn, so do not list or read it routinely. "
+    "Use long_term_memory_write only for a durable, high-value fact that is expensive to recover, such as "
+    "a confirmed calculation, decision, or stable constraint. Keep each note to a few factual lines and "
+    "within the tool's byte limits; never store live state, plans, routine observations, transcripts, or "
+    "debug logs. Read the existing note before updating it, delete obsolete notes, and treat live MCP state "
+    "as authoritative when it conflicts with memory. "
+    "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
+    "Provide both at creation or derivation; if either is missing or becomes clearer later, call "
+    "update_droplet_metadata immediately. Derived droplets need their own name and description. "
+    "Names, parent IDs, and verified status are compact CURRENT_STATE fields; retrieve descriptions only "
+    "with droplets_summary(droplet_ids=[...]) when a specific droplet needs analysis. "
+    "An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
+    "would continue. Unless dashboard_complete_goal succeeded, a dashboard event wait is armed, or the "
+    "agent explicitly reports a real blocker/requested user confirmation, continue with the next required action; "
+    "never stop silently while the goal remains active. "
     "A successful load_system or restart_system is initialization already completed: never initialize "
     "or clear state again in the same request unless a later tool result explicitly proves the runtime "
     "failed. Match every emitted tool call to the immediate next action stated in your reasoning. "
@@ -192,6 +208,22 @@ def successful_goal_completion(tool: str, result: Any) -> bool:
         and result.get("ok") is True
         and result.get("status") == "complete"
     )
+
+
+def response_explicitly_yields_control(text: str) -> bool:
+    """Allow an active goal to pause only for a stated blocker or user handoff."""
+    normalized = " ".join(str(text or "").lower().split())
+    if not normalized:
+        return False
+    user_handoff = (
+        r"\b(waiting|awaiting|need|requires?)\b.{0,80}\b(user|operator|input|confirmation|approval)\b",
+        r"\b(please|can you)\b.{0,80}\b(confirm|choose|provide|reconnect|intervene)\b",
+    )
+    real_blocker = (
+        r"\b(blocked|cannot continue|can't continue|unable to continue|manual intervention)\b",
+        r"\b(hardware|camera|mcp|runtime|stage)\b.{0,80}\b(unavailable|disconnected|offline|failed|fault|unsafe)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in (*user_handoff, *real_blocker))
 
 
 def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX_CHAT_TRANSCRIPT_CHARS) -> int:
@@ -945,26 +977,30 @@ class AiProvider:
             visible = re.sub(r"(?im)^\s*NEXT_GUIDES\s*:.*$", "", str(result.get("text") or "")).strip()
             empty = visible in {"", "The model returned no user-facing text."}
             completed = any(successful_goal_completion(call.get("name"), call.get("result")) for call in all_calls)
+            explicitly_yielded = response_explicitly_yields_control(visible)
             # An armed wait may have fired during inference and already queued
             # its wakeup. Do not create a second continuation in that race.
             yielded_wait = bool(last_tool and last_tool[0] == "dashboard_wait_for_event"
                 and isinstance(last_tool[1], dict) and last_tool[1].get("ok") is True
                 and last_tool[1].get("armed") is True)
-            should_retry = (empty and objective.get("status") == "active"
+            active_objective = objective.get("status") == "active" and bool(objective.get("objective"))
+            should_retry = ((empty or (active_objective and not explicitly_yielded))
+                            and objective.get("status") == "active"
                             and not waits.get("count") and not waits.get("waits")
                             and not completed and not yielded_wait and not result.get("stopped_reason"))
             if not should_retry:
                 return {**result, "tool_calls": all_calls, "reasoning": all_reasoning,
                         "semantic_retries": attempt}
             if attempt == 2:
-                raise RuntimeError("Agent returned only guide metadata or empty output after two correction attempts; "
-                                   "the goal remains active and no event continuation is armed.")
+                raise RuntimeError("Agent ended an active goal without completion, an armed event continuation, "
+                                   "or an explicit blocker/user handoff after two correction attempts; "
+                                   "the goal remains active.")
             if options.get("on_retry"):
                 await options["on_retry"]({"kind": "semantic_response", "attempt": attempt + 1,
-                    "retry_delay_seconds": 0, "reason": "metadata_only_without_continuation",
-                    "message": "No task response or armed event wait. Requesting continuation, not replaying tools."})
-            next_prompt = (prompt + "\n\nTURN CONTINUATION: Your last response contained only guide metadata "
-                "or no user-facing output. The goal is still active and no event wait is armed. "
+                    "retry_delay_seconds": 0, "reason": "active_goal_without_terminal_continuation",
+                    "message": "The active goal has no completion, armed wait, or explicit blocker. Requesting continuation without replaying tools."})
+            next_prompt = (prompt + "\n\nTURN CONTINUATION: The goal is still active, but the last response did not "
+                "complete it, arm an event wait, or state a real blocker/user handoff. "
                 "Read the current state and continue from confirmed work; do not restart or replay it. "
                 "Choose the next necessary tool, arm the appropriate event wait if work is running, "
                 "or explain a genuine blocker to the user. NEXT_GUIDES must accompany normal task work, "
