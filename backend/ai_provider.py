@@ -239,7 +239,7 @@ def recover_responses_tool_context(items: list[dict[str, Any]]) -> bool:
     if call_ids != paired_ids:
         return False
     names: dict[str, str] = {}
-    evidence: list[str] = []
+    evidence: list[tuple[str, bool]] = []
     retained: list[dict[str, Any]] = []
     for item in items:
         item_type = item.get("type")
@@ -248,17 +248,40 @@ def recover_responses_tool_context(items: list[dict[str, Any]]) -> bool:
         elif item_type == "function_call_output":
             call_id = str(item.get("call_id") or "")
             output = str(item.get("output") or "")
-            evidence.append(f"{names.get(call_id, 'tool')} [{call_id}]: {output[:6000]}")
+            recent = len(evidence) >= len(pairs) - 8
+            if recent:
+                excerpt = output[:6000]
+            else:
+                excerpt = compact_tool_history_output(output, names.get(call_id, "tool"))
+                excerpt = excerpt if isinstance(excerpt, str) else json.dumps(excerpt, ensure_ascii=True, default=str)
+            evidence.append((f"{names.get(call_id, 'tool')} [{call_id}]: {excerpt}", tool_output_is_error(output)))
         elif item_type not in {"reasoning", "message"}:
             retained.append(item)
     if not evidence:
         return False
+    selected: set[int] = set()
+    available = 23_000
+    # Keep recent causality, then old failures, then as much older evidence as fits.
+    priorities = [*range(len(evidence) - 1, max(0, len(evidence) - 8) - 1, -1),
+                  *(index for index, (_, failed) in enumerate(evidence[:-8]) if failed),
+                  *range(max(0, len(evidence) - 8))]
+    for index in priorities:
+        if index in selected:
+            continue
+        entry = evidence[index][0]
+        if len(entry) + 1 <= available:
+            selected.add(index)
+            available -= len(entry) + 1
+    omitted = len(evidence) - len(selected)
+    recovery_text = "\n".join(evidence[index][0] for index in sorted(selected))
+    if omitted:
+        recovery_text = f"[{omitted} older tool results omitted from this recovery; consult the run event log.]\n" + recovery_text
     recovery = {
         "role": "user",
         "content": (
             "PROVIDER TOOL HISTORY RECOVERY: The preceding tool calls already ran. "
             "Their recorded results follow as evidence; do not repeat physical actions. "
-            "Continue from CURRENT_STATE and these results.\n" + "\n".join(evidence[-8:])[-24000:]
+            "Continue from CURRENT_STATE and these results.\n" + recovery_text
         ),
     }
     state_index = next(
