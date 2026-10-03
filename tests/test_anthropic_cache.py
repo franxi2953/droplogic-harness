@@ -79,7 +79,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                     encoded = json.dumps(payload)
                     self.assertEqual(encoded.count("SNAPSHOT_MARKER:"), 1)
                     self.assertEqual(encoded.count("GUIDE_MARKER:"), 1)
-                    self.assertEqual(payload["system"], requests[0]["system"])
+                    self.assertEqual(payload["system"][0], requests[0]["system"][0])
                     self.assertIn(f'"generation": {i}', payload["messages"][-1]["content"][-1]["text"])
                     self.assertIn("pending-1", encoded)
                     self.assertLessEqual(cache_count(payload), 4)
@@ -388,10 +388,10 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
             suffix = request["messages"][-1]["content"][-1]
             self.assertNotIn("cache_control", suffix)
             self.assertIn(f'"generation": {index}', suffix["text"])
-            self.assertIn("Guide revision", suffix["text"])
-            self.assertEqual(request["system"], requests[0]["system"])
-            self.assertIn(f"Guide revision {index}", suffix["text"])
-            self.assertIn(f"Alert {index}", suffix["text"])
+            self.assertIn("Guide revision", request["system"][1]["text"])
+            self.assertEqual(request["system"][0], requests[0]["system"][0])
+            self.assertIn(f"Guide revision {index}", request["system"][1]["text"])
+            self.assertIn(f"Alert {index}", request["system"][1]["text"])
             current = stable_transcript(request)
             if index:
                 previous = stable_transcript(requests[index - 1])
@@ -474,7 +474,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
         provider._post_anthropic_message = post
         await provider.ask_with_tools("Report status", [], [], no_tools)
         self.assertEqual(cache_count(requests[0]), 0)
-        self.assertIsInstance(requests[0]["system"], str)
+        self.assertIsInstance(requests[0]["system"], list)
         self.assertTrue(requests[0]["messages"][-1]["content"].startswith("CURRENT_STATE"))
 
     async def test_summary_usage_and_payload_are_recorded_for_every_transport(self):

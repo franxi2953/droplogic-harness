@@ -871,6 +871,37 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return "\n\n".join(sections)
 
     @staticmethod
+    def guide_loading_status_context(metadata: dict[str, Any]) -> str:
+        """Tell the agent which requested guide shards were not loaded this turn."""
+        files = [item for item in metadata.get("files") or [] if isinstance(item, dict)]
+        omitted = [
+            str(item.get("path") or "").strip()
+            for item in files
+            if item.get("omitted") and str(item.get("path") or "").strip()
+        ]
+        missing = [
+            str(path).strip()
+            for path in metadata.get("missing") or []
+            if str(path).strip()
+        ]
+        if not omitted and not missing:
+            return ""
+
+        lines = [
+            "## Guide Loading Status",
+            "WARNING: not every requested detailed guide was loaded for this turn.",
+            "Use only the guide text that is present below; do not assume omitted rules are available.",
+        ]
+        if omitted:
+            lines.append("Omitted because the guide expansion budget was reached: " + ", ".join(omitted))
+        if missing:
+            lines.append("Unavailable guide paths: " + ", ".join(missing))
+        lines.append(
+            "Keep the loaded guides in priority order and request omitted paths on the next turn when they are needed."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
     def guide_declaration_alert(
         declaration: dict[str, Any],
         allowed_paths: list[str],
@@ -940,7 +971,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         ):
             return True
         _, guide_metadata = self.load_turn_guide_expansions(ranked_paths)
-        effective_paths = self.effective_guide_paths(guide_metadata)
+        effective_paths = self.effective_guide_paths_or_previous(
+            guide_metadata,
+            list(guide_context_state.get("paths") or []),
+        )
         omitted_paths = [
             str(item.get("path") or "")
             for item in guide_metadata.get("files") or []
@@ -2708,6 +2742,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 original_category=str(message.get("original_category") or "").strip(),
                 original_name=str(message.get("original_name") or "").strip(),
             )
+            if self.mcp.running:
+                reload_result = await self.safe_tool("reload_presets")
+                result["reload"] = compact_tool_payload(reload_result)
+                if not mcp_tool_call_succeeded(reload_result):
+                    result["ok"] = False
+                    result["error"] = "Preset saved, but the running MCP could not reload it."
             await self.record(
                 "preset_saved",
                 category=result.get("category"),
@@ -3970,6 +4010,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             imaging.setdefault(key, self.default_microscope_preset(data, channel))
         if imaging:
             normalized["imaging"] = imaging
+        matrix = normalized.get("electrode_matrix")
+        if not isinstance(matrix, dict):
+            matrix = {}
+        matrix = dict(matrix)
+        initial = (data.get("electrode_matrix") or {}).get("initial_voltages")
+        run_values = initial if isinstance(initial, list) and len(initial) == 9 else [60, 55, 0, 0, 55, 55, 55, 55, 55]
+        matrix.setdefault("RunVoltage", {
+            "values": run_values,
+            "notes": "Normal matrix operation and restoration after verification.",
+        })
+        matrix.setdefault("StillVoltage", {
+            "values": [40, 40] + run_values[2:],
+            "notes": "Whole-board holding profile for stationary incubation.",
+        })
+        normalized["electrode_matrix"] = matrix
         return normalized
 
     @staticmethod
@@ -4019,8 +4074,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> dict[str, Any]:
         category = self.normalize_preset_key(category, "category")
         name = self.normalize_preset_key(name, "name")
+        original_category = str(original_category or "").strip()
+        original_name = str(original_name or "").strip()
+        if (original_category == "electrode_matrix"
+                and original_name in {"RunVoltage", "StillVoltage"}
+                and (original_category, original_name) != (category, name)):
+            raise ValueError(f"The required {original_name} preset cannot be renamed.")
         if not isinstance(value, dict):
             raise ValueError("Preset value must be a JSON object.")
+        if category == "electrode_matrix":
+            values = value.get("values")
+            if (not isinstance(values, list) or len(values) != 9
+                    or any(type(item) is not int or item < 0 or item > 255 for item in values)):
+                raise ValueError("Voltage presets require nine integer values from 0 to 255.")
+            if name in {"RunVoltage", "StillVoltage"} and values[2:4] != [0, 0]:
+                raise ValueError(f"{name} must keep V3 and V4 at 0 V.")
 
         config_path = resolve_config_path()
         data = load_droplogic_config(config_path)
@@ -4029,8 +4097,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             presets = {}
             data["presets"] = presets
 
-        original_category = str(original_category or "").strip()
-        original_name = str(original_name or "").strip()
         if original_category and original_name and (original_category != category or original_name != name):
             old_entries = presets.get(original_category)
             if isinstance(old_entries, dict):
@@ -4169,6 +4235,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="preset.imaging",
                 )
                 actions.append({"tool": "configure_microscope_imaging", "arguments": args, "result": compact_tool_payload(result)})
+        elif category == "electrode_matrix":
+            result = await self.guarded_safe_tool(
+                "apply_voltage_preset",
+                {"name": name},
+                via="preset.electrode_matrix",
+            )
+            actions.append({"tool": "apply_voltage_preset", "arguments": {"name": name}, "result": compact_tool_payload(result)})
         else:
             return {
                 "ok": False,
@@ -4521,7 +4594,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             }
 
         _, guide_metadata = self.load_turn_guide_expansions(selected)
-        effective_paths = self.effective_guide_paths(guide_metadata)
+        effective_paths = self.effective_guide_paths_or_previous(guide_metadata, previous)
         missing_effective = [path for path in required if path not in effective_paths]
         if missing_effective:
             return {
@@ -4576,6 +4649,29 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if path and path not in paths:
                 paths.append(path)
         return paths
+
+    @classmethod
+    def effective_guide_paths_or_previous(
+        cls,
+        guide_metadata: dict[str, Any],
+        previous_paths: list[str],
+    ) -> list[str]:
+        """Keep usable prior guides when a replacement fits no guide at all.
+
+        Expansion is an ordered prefix: once the character budget is full,
+        lower-priority paths are omitted individually. A transient budget or
+        file-resolution failure must not erase the guides already loaded for
+        the current operational phase.
+        """
+        effective = cls.effective_guide_paths(guide_metadata)
+        if effective or not previous_paths:
+            return effective
+        files = [item for item in guide_metadata.get("files") or [] if isinstance(item, dict)]
+        if not files or not all(item.get("omitted") for item in files):
+            return effective
+        return list(dict.fromkeys(
+            str(path).strip() for path in previous_paths if str(path).strip()
+        ))
 
     async def complete_goal_from_agent(self, arguments: dict[str, Any]) -> dict[str, Any]:
         goal = self.goal_status()
@@ -4852,9 +4948,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             result = {"ok": False, "error": "MCP returned an invalid guide selection payload.", "isError": True}
                         selected = result.get("selected_paths") if result.get("ok") else None
                         if isinstance(selected, list) and all(isinstance(path, str) for path in selected):
-                            _, guide_metadata = self.load_turn_guide_expansions(selected)
-                            effective_paths = self.effective_guide_paths(guide_metadata)
                             previous = list(guide_context_state["paths"])
+                            _, guide_metadata = self.load_turn_guide_expansions(selected)
+                            effective_paths = self.effective_guide_paths_or_previous(guide_metadata, previous)
                             guide_context_state["paths"] = effective_paths
                             guide_context_state["reason"] = str(result.get("reason") or "")
                             guide_context_state["revision"] = int(
@@ -5323,12 +5419,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         else goal_context
                     )
                 active_guide_context, active_guide_metadata = self.load_turn_guide_expansions(guide_context_state["paths"])
-                guide_context_state["paths"] = self.effective_guide_paths(active_guide_metadata)
+                guide_context_state["paths"] = self.effective_guide_paths_or_previous(
+                    active_guide_metadata,
+                    guide_context_state["paths"],
+                )
                 guide_context_state["last_request_paths"] = list(guide_context_state["paths"])
+                guide_loading_status = self.guide_loading_status_context(active_guide_metadata)
                 guide_declaration_context = self.guide_declaration_context(guide_declaration_state)
                 return "\n\n".join(
                     section
-                    for section in [refreshed_base_context, active_guide_context, guide_declaration_context]
+                    for section in [
+                        refreshed_base_context,
+                        active_guide_context,
+                        guide_loading_status,
+                        guide_declaration_context,
+                    ]
                     if section
                 )
 

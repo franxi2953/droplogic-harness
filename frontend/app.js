@@ -7123,7 +7123,7 @@ function renderPresetCard(category, name, value) {
 
 function presetCanApply(category, value) {
   if (!value || typeof value !== "object") return false;
-  return category === "stage" || category === "imaging";
+  return category === "stage" || category === "imaging" || category === "electrode_matrix";
 }
 
 function presetCardControlClicked(target) {
@@ -7133,6 +7133,7 @@ function presetCardControlClicked(target) {
 function presetActionPlan(category, value) {
   if (!value || typeof value !== "object") return ["Save only"];
   if (category === "stage") return ["Move stage"];
+  if (category === "electrode_matrix") return ["Apply voltage and verify readback"];
   if (category !== "imaging") return ["Save only"];
 
   const actions = [];
@@ -7289,6 +7290,9 @@ function addPresetDraft() {
 }
 
 function defaultPresetForCategory(category) {
+  if (category === "electrode_matrix") {
+    return { values: [40, 40, 0, 0, 55, 55, 55, 55, 55], notes: "" };
+  }
   if (category === "stage") {
     return {
       position: { X: 0, Y: 0, Z: 0 },

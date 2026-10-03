@@ -8,7 +8,7 @@ import unittest
 
 sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
 
-from backend.ai_provider import AiProvider
+from backend.ai_provider import AiProvider, recover_responses_tool_context
 from backend.config import AiConfig
 from backend.context_builder import build_authoritative_current_state
 
@@ -32,6 +32,36 @@ class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["text"], "Droplet 24 is not visually confirmed.")
         self.assertEqual(result["semantic_retries"], 0)
         self.assertEqual(len(attempts), 1)
+
+    async def test_recovery_keeps_old_failures_and_recent_results_with_context(self) -> None:
+        checkpoint = "HISTORICAL_TIMELINE (past events only, compactable):\n" + (
+            '{"events":[{"type":"run_context_checkpoint","text":"six sections"}]}'
+        )
+        state = "CURRENT_STATE (authoritative, replaceable):\n" + (
+            '{"PENDING_OBJECTIVE":{"objective":"finish run"}}'
+        )
+        items = [{"role": "user", "content": checkpoint},
+                 {"role": "user", "content": "CURRENT_USER_REQUEST:\nfinish run"}]
+        for index in range(12):
+            items.extend([
+                {"type": "function_call", "call_id": f"call_{index}",
+                 "name": "physical_action", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": f"call_{index}",
+                 "output": '{"ok":false,"error":"critical old failure"}' if index == 1
+                 else f'{{"ok":true,"step":{index}}}'},
+            ])
+        items.append({"role": "user", "content": state})
+
+        self.assertTrue(recover_responses_tool_context(items))
+        self.assertEqual(items[0]["content"], checkpoint)
+        self.assertEqual(items[-1]["content"], state)
+        self.assertFalse(any(item.get("type") in {"function_call", "function_call_output"} for item in items))
+        recovery = items[-2]["content"]
+        self.assertIn("critical old failure", recovery)
+        self.assertIn("call_0", recovery)
+        self.assertIn("call_11", recovery)
+        self.assertLess(recovery.index("call_0"), recovery.index("call_11"))
+        self.assertNotIn("omitted", recovery)
 
     async def test_handoff_stops_before_later_physical_calls_in_every_transport(self) -> None:
         for transport in ("responses", "chat_completions", "anthropic_messages"):
