@@ -2,7 +2,8 @@
 
 The dashboard owns context assembly and the same state-authority rules for all
 providers. Claude Messages uses a cached conversation prefix plus a replaceable
-state suffix; Responses and Chat Completions retain their existing layout. See
+state suffix; Responses and Chat Completions use the same replaceable current
+state suffix after each tool round. See
 [Claude caching](anthropic-prompt-caching.md) for ordering, compaction and billing.
 
 ## Priority order
@@ -12,12 +13,21 @@ semantic priority, not necessarily their physical position in the request.
 For Claude, only the final `CURRENT_STATE` block is authoritative; selected guides
 appear once in the same replaceable suffix, outside the cached conversation
 prefix. Changing the selected guides does not invalidate that prefix.
+The same replaceable suffix is refreshed after each MCP tool round, and the
+current state block is kept at the end of the model input so changing droplet
+positions and statuses supersede older snapshots.
 
 1. `CURRENT_STATE_ESSENTIAL`
    - Fresh MCP/runtime health and loaded-system facts.
    - A lifecycle invariant stating whether initialization already completed.
    - Compact executor, plan, droplet, visualizer, view, temperature, and routine
-     state.
+     state. The droplet section includes a refreshed `active_droplets` inventory
+     with IDs, origin/top-left positions, targets, compact geometry, status,
+     names, descriptions, parent IDs, and `verified` state when MCP supplies
+     them. `verified` is `true` when the latest visual check found the droplet,
+     `false` when it did not, and `null` when unchecked or invalidated. Historical or
+     omitted records remain available through `droplets_summary` or
+     `droplet_info`.
 2. `COMPLETED_STEPS`
    - A bounded chronological ledger of successful, meaningful tool calls in the
      current dashboard run.
@@ -111,7 +121,14 @@ active. Model requests, captures, usage and retry attempts remain recorded.
     "machine": {
       "executor": {"value": {"current_frame": 500, "total_frames": 500}},
       "plan": {"value": {"frame_count": 755}},
-      "droplets": {"value": {"active_droplet_ids": [5, 6, 7, 9, 10]}}
+      "droplets": {"value": {
+        "active_droplet_ids": [5, 6, 7, 9, 10],
+        "active_droplets": [
+          {"id": 5, "top_left_corner": [60, 60], "shape_dimensions": [2, 2],
+           "shape_cell_count": 4, "name": "template", "parent_ids": []}
+        ],
+        "inventory_complete": true
+      }}
     }
   },
   "COMPLETED_STEPS": {

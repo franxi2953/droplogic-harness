@@ -8,9 +8,11 @@ already bounded request and do not decide which dashboard history to retain.
 `ai.max_context_tokens` / top-level `max_context_tokens` in `apis.local.json`
 is one dashboard-wide estimated input-token ceiling. It applies to every
 profile and wire format: OpenAI Responses, Anthropic Messages, and OpenAI Chat
-Completions. The default is 122,000 tokens so the same dashboard request remains
-comfortably below the DGX GPT-OSS 131,072-token model window after gateway-added
-instructions and generation headroom.
+Completions. The default is 130,000 tokens, approximately 8,000 more than the
+previous default, while staying just below the DGX GPT-OSS 131,072-token model
+window. The complete request still passes through the final payload guard before
+it is sent; deployments that need more generation headroom can set a smaller
+profile limit.
 
 A profile may declare a smaller `max_context_tokens`; the effective ceiling is
 the smaller of the dashboard and profile values. Selecting a profile never

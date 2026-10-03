@@ -1527,6 +1527,64 @@ class GuideContextBudgetTests(unittest.IsolatedAsyncioTestCase):
             ["agent-guide/06-planning-execution-rhythm.md"],
         )
 
+    def test_empty_replacement_keeps_previous_context(self) -> None:
+        metadata = {
+            "files": [
+                {
+                    "path": "agent-guide/11-temperature.md",
+                    "omitted": True,
+                    "reason": "guide_priority_budget_exhausted",
+                },
+            ]
+        }
+
+        self.assertEqual(
+            CockpitApp.effective_guide_paths_or_previous(
+                metadata,
+                ["agent-guide/08-reservoir-extraction.md"],
+            ),
+            ["agent-guide/08-reservoir-extraction.md"],
+        )
+
+    def test_partial_replacement_keeps_only_loaded_prefix(self) -> None:
+        metadata = {
+            "files": [
+                {"path": "agent-guide/08-reservoir-extraction.md"},
+                {
+                    "path": "agent-guide/06-planning-execution-rhythm.md",
+                    "omitted": True,
+                    "reason": "guide_priority_budget_exhausted",
+                },
+            ]
+        }
+
+        self.assertEqual(
+            CockpitApp.effective_guide_paths_or_previous(
+                metadata,
+                ["agent-guide/10-imaging-light-vision.md"],
+            ),
+            ["agent-guide/08-reservoir-extraction.md"],
+        )
+
+    def test_guide_loading_status_warns_about_omitted_and_missing_paths(self) -> None:
+        status = CockpitApp.guide_loading_status_context(
+            {
+                "files": [
+                    {"path": "agent-guide/08-reservoir-extraction.md"},
+                    {
+                        "path": "agent-guide/06-planning-execution-rhythm.md",
+                        "omitted": True,
+                    },
+                ],
+                "missing": ["agent-guide/14-routing-collisions-recovery.md"],
+            }
+        )
+
+        self.assertIn("WARNING: not every requested detailed guide was loaded", status)
+        self.assertIn("agent-guide/06-planning-execution-rhythm.md", status)
+        self.assertIn("agent-guide/14-routing-collisions-recovery.md", status)
+        self.assertIn("do not assume omitted rules are available", status)
+
     def test_agent_tool_catalog_hides_internal_guide_selector(self) -> None:
         tools = filter_agent_tools(
             [

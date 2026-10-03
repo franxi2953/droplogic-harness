@@ -85,7 +85,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CURRENT_OPERATING_GUIDES", guides_cleared)
         self.assertIn("(none)", guides_cleared)
 
-    async def test_responses_appends_mcp_rounds_and_replaces_state_only_next_turn(self) -> None:
+    async def test_responses_refreshes_replaceable_state_after_each_mcp_round(self) -> None:
         provider = AiProvider(
             AiConfig(
                 base_url="https://example.invalid/v1",
@@ -125,8 +125,12 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         await provider.ask_with_tools("Review the completed operations", **options)
 
         self.assertEqual(len(requests), 4)
-        self.assertEqual(requests[1]["input"][: len(requests[0]["input"])], requests[0]["input"])
-        self.assertEqual(requests[2]["input"][: len(requests[1]["input"])], requests[1]["input"])
+        self.assertEqual(requests[1]["input"][:2], requests[0]["input"][:2])
+        self.assertTrue(requests[1]["input"][-1]["content"].startswith("CURRENT_STATE ("))
+        self.assertIn('"generation": 1', requests[1]["input"][-1]["content"])
+        self.assertIn('"generation": 2', requests[2]["input"][-1]["content"])
+        self.assertEqual(requests[2]["input"][:2], requests[0]["input"][:2])
+        self.assertTrue(requests[2]["input"][-1]["content"].startswith("CURRENT_STATE ("))
         self.assertEqual(len({request["prompt_cache_key"] for request in requests}), 1)
         self.assertEqual([state_turn(request) for request in requests], [1, 1, 1, 2])
         first_turn_results = response_tool_results(requests[2])

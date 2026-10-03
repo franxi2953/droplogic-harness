@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from backend.context_builder import (
     build_authoritative_current_state,
@@ -180,8 +181,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             }],
         }
         compact = project_current_state_section("droplets", summary)
-        self.assertEqual(compact["droplets"][0]["name"], "DNA")
-        self.assertNotIn("description", compact["droplets"][0])
+        self.assertEqual(compact["active_droplets"][0]["name"], "DNA")
+        self.assertEqual(compact["active_droplets"][0]["description"], "Template DNA in TE")
 
         detailed = project_tool_result(
             "droplets_summary",
@@ -415,14 +416,85 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(essential["machine"]["executor"]["value"]["current_frame"], 500)
         self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 755)
         self.assertEqual(essential["machine"]["droplets"]["value"]["active_droplet_ids"], [5, 6, 7, 9, 10])
-        compact_droplet = essential["machine"]["droplets"]["value"]["droplets"][0]
+        compact_droplet = essential["machine"]["droplets"]["value"]["active_droplets"][0]
         self.assertEqual(compact_droplet["name"], "DNA")
         self.assertEqual(compact_droplet["parent_ids"], [2])
         self.assertTrue(compact_droplet["verified"])
-        self.assertNotIn("description", compact_droplet)
+        self.assertEqual(compact_droplet["description"], "Template DNA in TE")
         self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")
+
+    def test_current_state_keeps_compact_active_droplet_inventory(self) -> None:
+        events = []
+        live = {
+            "updated_at": "2026-09-15T10:00:00+00:00",
+            "runtime": {
+                "droplets": {
+                    "total_droplets": 3,
+                    "active_droplet_ids": [2, 3],
+                    "droplets": [
+                        {
+                            "id": 1,
+                            "active": False,
+                            "name": "old",
+                            "description": "Historical droplet.",
+                        },
+                        {
+                            "id": 2,
+                            "active": True,
+                            "current_position": [10, 11],
+                            "top_left_corner": [9, 10],
+                            "target_position": [20, 21],
+                            "shape": [[0, 0], [0, 1], [1, 0]],
+                            "name": "DNA",
+                            "description": "Template DNA in TE.",
+                            "verified": True,
+                            "parent_ids": [1],
+                        },
+                        {
+                            "id": 3,
+                            "active": True,
+                            "current_position": [30, 31],
+                            "shape": [[0, 0], [0, 1], [1, 0], [1, 1]],
+                            "name": "Salt",
+                            "description": "NaCl condition.",
+                            "parent_ids": [],
+                        },
+                    ],
+                }
+            },
+        }
+
+        current = build_authoritative_current_state(events, live)
+        droplets = current["CURRENT_STATE_ESSENTIAL"]["machine"]["droplets"]["value"]
+
+        self.assertEqual([item["id"] for item in droplets["active_droplets"]], [2, 3])
+        self.assertEqual(droplets["active_droplets"][0]["name"], "DNA")
+        self.assertTrue(droplets["active_droplets"][0]["verified"])
+        self.assertEqual(droplets["active_droplets"][0]["top_left_corner"], [9, 10])
+        self.assertEqual(droplets["active_droplets"][0]["parent_ids"], [1])
+        self.assertEqual(droplets["active_droplets"][0]["shape_dimensions"], [2, 2])
+        self.assertEqual(droplets["active_droplets"][0]["shape_cell_count"], 3)
+        self.assertEqual(droplets["active_droplets"][1]["shape_cell_count"], 4)
+        self.assertNotIn("old", json.dumps(droplets))
+        self.assertTrue(droplets["inventory_complete"])
+
+    def test_active_droplet_inventory_reports_omitted_ids(self) -> None:
+        from backend import context_builder
+
+        value = {
+            "active_droplet_ids": [1, 2],
+            "droplets": [
+                {"id": 1, "active": True, "description": "x" * 500},
+                {"id": 2, "active": True, "description": "y" * 500},
+            ],
+        }
+        with patch.object(context_builder, "MAX_ACTIVE_DROPLET_STATE_CHARS", 100):
+            projected = project_current_state_section("droplets", value)
+
+        self.assertFalse(projected["inventory_complete"])
+        self.assertEqual(projected["inventory_omitted_ids"], [1, 2])
 
     def test_completed_steps_are_bounded_chronological_and_evidence_backed(self) -> None:
         events = []

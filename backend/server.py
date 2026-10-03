@@ -871,6 +871,37 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return "\n\n".join(sections)
 
     @staticmethod
+    def guide_loading_status_context(metadata: dict[str, Any]) -> str:
+        """Tell the agent which requested guide shards were not loaded this turn."""
+        files = [item for item in metadata.get("files") or [] if isinstance(item, dict)]
+        omitted = [
+            str(item.get("path") or "").strip()
+            for item in files
+            if item.get("omitted") and str(item.get("path") or "").strip()
+        ]
+        missing = [
+            str(path).strip()
+            for path in metadata.get("missing") or []
+            if str(path).strip()
+        ]
+        if not omitted and not missing:
+            return ""
+
+        lines = [
+            "## Guide Loading Status",
+            "WARNING: not every requested detailed guide was loaded for this turn.",
+            "Use only the guide text that is present below; do not assume omitted rules are available.",
+        ]
+        if omitted:
+            lines.append("Omitted because the guide expansion budget was reached: " + ", ".join(omitted))
+        if missing:
+            lines.append("Unavailable guide paths: " + ", ".join(missing))
+        lines.append(
+            "Keep the loaded guides in priority order and request omitted paths on the next turn when they are needed."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
     def guide_declaration_alert(
         declaration: dict[str, Any],
         allowed_paths: list[str],
@@ -940,7 +971,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         ):
             return True
         _, guide_metadata = self.load_turn_guide_expansions(ranked_paths)
-        effective_paths = self.effective_guide_paths(guide_metadata)
+        effective_paths = self.effective_guide_paths_or_previous(
+            guide_metadata,
+            list(guide_context_state.get("paths") or []),
+        )
         omitted_paths = [
             str(item.get("path") or "")
             for item in guide_metadata.get("files") or []
@@ -4560,7 +4594,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             }
 
         _, guide_metadata = self.load_turn_guide_expansions(selected)
-        effective_paths = self.effective_guide_paths(guide_metadata)
+        effective_paths = self.effective_guide_paths_or_previous(guide_metadata, previous)
         missing_effective = [path for path in required if path not in effective_paths]
         if missing_effective:
             return {
@@ -4615,6 +4649,29 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if path and path not in paths:
                 paths.append(path)
         return paths
+
+    @classmethod
+    def effective_guide_paths_or_previous(
+        cls,
+        guide_metadata: dict[str, Any],
+        previous_paths: list[str],
+    ) -> list[str]:
+        """Keep usable prior guides when a replacement fits no guide at all.
+
+        Expansion is an ordered prefix: once the character budget is full,
+        lower-priority paths are omitted individually. A transient budget or
+        file-resolution failure must not erase the guides already loaded for
+        the current operational phase.
+        """
+        effective = cls.effective_guide_paths(guide_metadata)
+        if effective or not previous_paths:
+            return effective
+        files = [item for item in guide_metadata.get("files") or [] if isinstance(item, dict)]
+        if not files or not all(item.get("omitted") for item in files):
+            return effective
+        return list(dict.fromkeys(
+            str(path).strip() for path in previous_paths if str(path).strip()
+        ))
 
     async def complete_goal_from_agent(self, arguments: dict[str, Any]) -> dict[str, Any]:
         goal = self.goal_status()
@@ -4891,9 +4948,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             result = {"ok": False, "error": "MCP returned an invalid guide selection payload.", "isError": True}
                         selected = result.get("selected_paths") if result.get("ok") else None
                         if isinstance(selected, list) and all(isinstance(path, str) for path in selected):
-                            _, guide_metadata = self.load_turn_guide_expansions(selected)
-                            effective_paths = self.effective_guide_paths(guide_metadata)
                             previous = list(guide_context_state["paths"])
+                            _, guide_metadata = self.load_turn_guide_expansions(selected)
+                            effective_paths = self.effective_guide_paths_or_previous(guide_metadata, previous)
                             guide_context_state["paths"] = effective_paths
                             guide_context_state["reason"] = str(result.get("reason") or "")
                             guide_context_state["revision"] = int(
@@ -5362,12 +5419,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         else goal_context
                     )
                 active_guide_context, active_guide_metadata = self.load_turn_guide_expansions(guide_context_state["paths"])
-                guide_context_state["paths"] = self.effective_guide_paths(active_guide_metadata)
+                guide_context_state["paths"] = self.effective_guide_paths_or_previous(
+                    active_guide_metadata,
+                    guide_context_state["paths"],
+                )
                 guide_context_state["last_request_paths"] = list(guide_context_state["paths"])
+                guide_loading_status = self.guide_loading_status_context(active_guide_metadata)
                 guide_declaration_context = self.guide_declaration_context(guide_declaration_state)
                 return "\n\n".join(
                     section
-                    for section in [refreshed_base_context, active_guide_context, guide_declaration_context]
+                    for section in [
+                        refreshed_base_context,
+                        active_guide_context,
+                        guide_loading_status,
+                        guide_declaration_context,
+                    ]
                     if section
                 )
 
