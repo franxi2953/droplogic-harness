@@ -35,6 +35,7 @@ const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
 const eventPayloadCache = new WeakMap();
 const timelineRangeEventCache = new WeakMap();
 const matrixPathRevisionCache = new WeakMap();
+const matrixSceneRenderIdentityCache = new WeakMap();
 let timelineHistoryIndex = null;
 const TEMPERATURE_LIVE_MAX_POINTS = 6000;
 
