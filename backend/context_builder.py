@@ -16,6 +16,8 @@ DEFAULT_TOOL_OUTPUT_CHARS = 6_000
 FORCED_EVENT_SUMMARY_CHARS = 1_500
 MAX_STRING_CHARS = 2_000
 MAX_COLLECTION_ITEMS = 12
+MAX_ACTIVE_DROPLETS_IN_STATE = 128
+MAX_ACTIVE_DROPLET_STATE_CHARS = 40_000
 STATE_SNAPSHOT_TOOLS = {
     "runtime_status",
     "health_check",
@@ -588,6 +590,132 @@ def selected_fields(value: dict[str, Any], fields: tuple[str, ...]) -> dict[str,
     }
 
 
+def droplet_shape_state_projection(shape: Any) -> tuple[list[list[int]] | None, list[int] | None, int | None]:
+    """Keep useful droplet geometry without copying large rectangular cell lists."""
+    if not isinstance(shape, list):
+        return None, None, None
+    cells: list[list[int]] = []
+    for item in shape:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None, None, None
+        try:
+            cell = [int(item[0]), int(item[1])]
+        except (TypeError, ValueError):
+            return None, None, None
+        cells.append(cell)
+    if not cells:
+        return [], [0, 0], 0
+    height = max(cell[0] for cell in cells) + 1
+    width = max(cell[1] for cell in cells) + 1
+    dimensions = [height, width]
+    rectangular = len(cells) == height * width and len({tuple(cell) for cell in cells}) == len(cells)
+    if rectangular or len(cells) > 64:
+        return None, dimensions, len(cells)
+    return cells, dimensions, len(cells)
+
+
+def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
+    """Project the current active droplet registry for every model turn."""
+    raw_ids = value.get("active_droplet_ids")
+    active_ids: list[int] = []
+    if isinstance(raw_ids, list):
+        for raw_id in raw_ids:
+            try:
+                droplet_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if droplet_id not in active_ids:
+                active_ids.append(droplet_id)
+    active_id_set = set(active_ids)
+    raw_droplets = value.get("droplets")
+    candidates = raw_droplets if isinstance(raw_droplets, list) else []
+    records: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id", item.get("droplet_id"))
+        try:
+            droplet_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if active_id_set:
+            if droplet_id not in active_id_set:
+                continue
+        elif item.get("active") is not True:
+            continue
+        if droplet_id in seen_ids:
+            continue
+        seen_ids.add(droplet_id)
+        record = selected_fields(
+            item,
+            (
+                "id",
+                "droplet_id",
+                "active",
+                "current_position",
+                "registered_position",
+                "top_left_corner",
+                "target_position",
+                "at_target",
+                "shape_size",
+                "width",
+                "height",
+                "priority",
+                "vital_space",
+                "name",
+                "description",
+                "parent",
+                "parent_ids",
+                "verified",
+                "metadata",
+            ),
+        )
+        record["id"] = droplet_id
+        if "droplet_id" in record:
+            record["droplet_id"] = droplet_id
+        if "top_left_corner" not in record and "current_position" in record:
+            # DropLogic's current_position is the registered origin corner.
+            record["top_left_corner"] = record["current_position"]
+        shape, dimensions, cell_count = droplet_shape_state_projection(item.get("shape"))
+        if shape is not None and shape:
+            record["shape"] = shape
+        if dimensions is not None:
+            record["shape_dimensions"] = dimensions
+        if cell_count is not None:
+            record["shape_cell_count"] = cell_count
+        elif record.get("height") is not None and record.get("width") is not None:
+            try:
+                record["shape_dimensions"] = [int(record["height"]), int(record["width"])]
+            except (TypeError, ValueError):
+                pass
+        if "shape_cell_count" not in record and record.get("shape_size") is not None:
+            record["shape_cell_count"] = record["shape_size"]
+        records.append(record)
+
+    records.sort(key=lambda item: int(item.get("id", item.get("droplet_id", 0))))
+    omitted_ids = [droplet_id for droplet_id in active_ids if droplet_id not in seen_ids]
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    for record in records:
+        record_chars = encoded_json_length(record) + 1
+        if len(selected) >= MAX_ACTIVE_DROPLETS_IN_STATE or used_chars + record_chars > MAX_ACTIVE_DROPLET_STATE_CHARS:
+            record_id = record.get("id", record.get("droplet_id"))
+            if isinstance(record_id, int) and record_id not in omitted_ids:
+                omitted_ids.append(record_id)
+            continue
+        selected.append(record)
+        used_chars += record_chars
+
+    return {
+        "active_droplets": selected,
+        "inventory_complete": not omitted_ids,
+        "inventory_count": len(selected),
+        "inventory_omitted_ids": omitted_ids,
+        "inventory_budget_chars": MAX_ACTIVE_DROPLET_STATE_CHARS,
+    }
+
+
 def compact_queue_wait_state(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
@@ -720,29 +848,10 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
         return projected or None
     if name == "droplets":
         projected = selected_fields(value, ("total_droplets", "active_droplet_ids", "has_plan"))
-        droplets = value.get("droplets")
-        if isinstance(droplets, list):
-            projected["droplets"] = [
-                selected_fields(
-                    item,
-                    (
-                        "id",
-                        "droplet_id",
-                        "active",
-                        "current_position",
-                        "target_position",
-                        "at_target",
-                        "shape",
-                        "shape_size",
-                        "width",
-                        "height",
-                        "priority",
-                        "vital_space",
-                    ),
-                )
-                for item in droplets[:32]
-                if isinstance(item, dict)
-            ]
+        # Keep the complete active registry available in the replaceable state
+        # suffix. Historical/inactive droplets remain available on demand via
+        # droplet_info and droplets_summary.
+        projected.update(compact_active_droplet_inventory(value))
         return projected or None
     if name == "visualizers":
         projected: dict[str, Any] = {}

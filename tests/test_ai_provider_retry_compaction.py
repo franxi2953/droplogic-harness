@@ -459,12 +459,10 @@ class RetryPayloadCompactionTests(unittest.TestCase):
                 first_items = requests[0][item_key]
                 second_items = requests[1][item_key]
                 if transport == "responses":
-                    self.assertEqual(second_items[:len(first_items)], first_items)
                     self.assertIn('"generation": 0', str(first_items[-1]))
                     self.assertIn("Guide revision 1", str(second_items[-1]))
-                    self.assertTrue(
-                        second_items[-1]["content"].startswith("CONVERSATION_UPDATE")
-                    )
+                    self.assertTrue(second_items[-1]["content"].startswith("CURRENT_STATE"))
+                    self.assertIn('"generation": 1', str(second_items[-1]))
                     self.assertEqual(
                         sum(
                             "CURRENT_STATE (authoritative" in str(item)
@@ -1189,7 +1187,8 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 3)
         self.assertEqual(requests[0]["reasoning"]["context"], "all_turns")
-        self.assertEqual(requests[1]["input"][:len(requests[0]["input"])], requests[0]["input"])
+        self.assertEqual(requests[1]["input"][:2], requests[0]["input"][:2])
+        self.assertTrue(requests[1]["input"][-1]["content"].startswith("CURRENT_STATE"))
         self.assertEqual(requests[0]["prompt_cache_key"], requests[1]["prompt_cache_key"])
         self.assertEqual(requests[1]["prompt_cache_key"], requests[2]["prompt_cache_key"])
         first_state = next(

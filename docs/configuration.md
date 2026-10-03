@@ -29,7 +29,7 @@ The example and migration use unquoted keys and inline kwargs for readability:
 [ai]
 active_profile = "local"
 external_files_enabled = false
-max_context_tokens = 122000
+max_context_tokens = 130000
 
 [[ai.profiles]]
 id = "local"

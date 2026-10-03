@@ -80,7 +80,13 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "not as proof that this run performed an action objective. If the user repeats an action goal in a new "
     "run, execute it again unless the user explicitly asked only to verify or continue the inherited work. "
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
-    "CURRENT_STATE is replaced between dashboard conversation turns. Within one turn, read later "
+    "The machine.droplets value includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
+    "positions, targets, geometry, status, names, descriptions, parent IDs and verified state when supplied by MCP. "
+    "In that field true means the last visual check found it, false means it did not, and null means unchecked or "
+    "invalidated. Use that "
+    "inventory before calling droplets_summary; request droplets_summary(droplet_ids=[...]) or droplet_info for "
+    "specific missing or historical details. "
+    "CURRENT_STATE is replaced after each MCP round and between dashboard conversation turns. Within one turn, read later "
     "RECENT_TOOL_TRANSCRIPT results in order: they supersede snapshot facts only when they explicitly "
     "report a newer value. HISTORICAL_TIMELINE contains timestamped past events only "
     "and must never override CURRENT_STATE. Narrative memory is orientation only. If a fact needed "
@@ -1224,6 +1230,19 @@ class AiProvider:
             # Results are already compacted before their first submission.
             # Rewrite historical evidence only at the full-request budget gate.
             compacted_tool_history = compacted_tools = 0
+            # CURRENT_STATE is a replaceable suffix. Refresh it after every
+            # MCP round so changed droplet positions and statuses are visible
+            # without asking the model to rediscover them with another summary.
+            effective_instructions, refreshed_volatile_message = stable_instructions_and_volatile_message(
+                instructions,
+                pinned_context,
+                current,
+                conversation_turn=conversation_turn,
+            )
+            input_list = [
+                item for item in input_list
+                if not is_dashboard_current_state_message(item)
+            ]
             next_turn_context = turn_scoped_context(pinned_context)
             if next_turn_context != last_turn_context:
                 previous_stable, previous_guides, previous_feedback = last_turn_context
@@ -1244,6 +1263,7 @@ class AiProvider:
                     )
                 )
                 last_turn_context = next_turn_context
+            input_list.append(refreshed_volatile_message)
             followup = {
                 "model": self.config.model,
                 "instructions": effective_instructions,
