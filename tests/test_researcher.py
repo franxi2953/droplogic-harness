@@ -58,6 +58,25 @@ class ResearcherTests(unittest.TestCase):
         self.assertIn("concentrations.md", prompt)
         self.assertIn("verify measurements against original data", prompt)
 
+    def test_dashboard_delegation_uses_current_compatible_model(self):
+        run_dir = self.root / "dashboard" / "run-a"
+        run_dir.mkdir(parents=True)
+        bridge = ResearcherBridge(SimpleNamespace(researcher={"active_profile": "claude", "default_permission": "read"}), run_dir.parent)
+        bridge.api = MagicMock(return_value={"task_id": "task-a", "session_id": self.sid})
+        app = SimpleNamespace(
+            ai=SimpleNamespace(status=lambda: {"active_profile": "sol", "profiles": [
+                {"id": "sol", "wire_api": "responses", "configured": True}]}),
+            record_for_run=MagicMock(side_effect=lambda *args, **kwargs: asyncio.sleep(0)),
+        )
+        asyncio.run(bridge.submit(app, "run-a", "Analyze", self.sid))
+        self.assertEqual(bridge.api.call_args.args[3]["profile_id"], "sol")
+
+        app.ai.status = lambda: {"active_profile": "dgx", "profiles": [
+            {"id": "dgx", "wire_api": "chat_completions", "configured": True},
+            {"id": "gpt-5-6-sol", "wire_api": "responses", "configured": True}]}
+        asyncio.run(bridge.submit(app, "run-a", "Analyze", self.sid))
+        self.assertEqual(bridge.api.call_args.args[3]["profile_id"], "gpt-5-6-sol")
+
     def test_docker_diagnostics_distinguish_credential_session_failure(self):
         error = DockerCommandError(
             ["build", "--tag", "researcher", "."], 1,
@@ -323,6 +342,9 @@ class ResearcherTests(unittest.TestCase):
         self.assertEqual([p["harness"] for p in exported["profiles"]], ["claude", "codex"])
         with self.assertRaisesRegex(ValueError, "Claude"):
             resolve_settings({"active_profile": "dgx"}, self.root, cfg)
+        cfg.ai.profiles.append(AiProfile(id="gpt-5-6-sol", label="Sol", model="gpt-5.6-sol",
+                                         wire_api="responses", api_key="key"))
+        self.assertEqual(resolve_settings({}, self.root, cfg)["active_profile"], "gpt-5-6-sol")
 
     def test_export_toml_and_mount_boundaries(self):
         cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))

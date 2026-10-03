@@ -14,7 +14,9 @@ const TIMELINE_TELEMETRY_RENDER_MS = 900;
 const TEMPERATURE_HISTORY_PERSIST_MS = 2500;
 const WAKE_RECOGNITION_RESTART_MS = 360;
 const AUDIO_AUTO_VOICE_THRESHOLD = 0.032;
-const LIVE_RENDER_MIN_INTERVAL_MS = 120;
+const LIVE_RENDER_MIN_INTERVAL_MS = 50;
+const CONVERSATION_RENDER_BATCH = 40;
+const CONVERSATION_BODY_PREVIEW_CHARS = 2000;
 const TIMELINE_ACTIVE_EXECUTION_AUTO_FOLLOW_GRACE_MS = 1200;
 const WS_HEARTBEAT_INTERVAL_MS = 5000;
 const WS_STALE_TIMEOUT_MS = 15000;
@@ -22,6 +24,9 @@ const WS_HEARTBEAT_GRACE_MS = 5000;
 const LIVE_WS_HEARTBEAT_INTERVAL_MS = 3000;
 const LIVE_WS_STALE_TIMEOUT_MS = 8000;
 const LIVE_WS_HEARTBEAT_GRACE_MS = 3000;
+// Readback is controller measured; allow transport latency while rejecting stale samples.
+const STAGE_READBACK_MAX_AGE_MS = 1000;
+const STAGE_READBACK_DISPLAY_HOLD_MS = 15000;
 const STREAMER_HISTOGRAM_BINS = 256;
 const STREAMER_HISTOGRAM_SAMPLE_EDGE = 256;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
@@ -35,6 +40,11 @@ const TEMPERATURE_LIVE_MAX_POINTS = 6000;
 const state = {
   ws: null,
   liveWs: null,
+  stageWs: null,
+  stageWsCanMove: false,
+  stageWsReconnectTimer: null,
+  stageWsLastMessageAt: 0,
+  stageWsLastHeartbeatAt: 0,
   liveWsConnected: false,
   liveWsReconnectTimer: null,
   realtimeWatchdogTimer: null,
@@ -44,6 +54,10 @@ const state = {
   liveWsLastHeartbeatAt: 0,
   lastLiveFallbackRequestAt: 0,
   events: [],
+  runHistoryLoading: false,
+  pendingRunId: "",
+  previousRunId: "",
+  conversationVisibleLimit: CONVERSATION_RENDER_BATCH,
   eventKeys: new Set(),
   timelinePhotoEvents: [],
   timelinePhotoKeys: new Set(),
@@ -94,6 +108,7 @@ const state = {
   timelineHitboxes: [],
   timelineOverlayHitboxes: [],
   matrixSceneCache: null,
+  matrixSceneCacheWriteQueued: false,
   matrixView: {
     zoom: 1,
     panX: 0,
@@ -230,6 +245,18 @@ const state = {
     options: {},
     fallbackScene: null,
   },
+  matrixStaticLayer: {
+    scene: null,
+    width: 0,
+    height: 0,
+    pixelWidth: 0,
+    pixelHeight: 0,
+    fovBounds: null,
+    meshCanvas: null,
+    meshKey: "",
+  },
+  matrixLastLiveRenderIdentity: "",
+  matrixLiveRenderQueued: false,
   presets: {
     loaded: false,
     loading: false,
@@ -284,6 +311,8 @@ const state = {
     callEventId: "",
     source: "",
   },
+  stageReadback: null,
+  stageReadbackExpiryTimer: null,
   timeline: {
     followLive: true,
     liveBootstrappedRunId: "",
@@ -615,11 +644,23 @@ function persistMatrixScene(scene, live = {}) {
   };
   state.matrixSceneCache = cached;
   if (Date.now() - (state.lastPhysicalCacheWriteAt || 0) < 1000) return;
-  state.lastPhysicalCacheWriteAt = Date.now();
-  try {
-    window.localStorage?.setItem(MATRIX_SCENE_STORAGE_KEY, JSON.stringify(cached));
-  } catch {
-    // Scene persistence is a convenience cache; skip if storage is full.
+  if (state.matrixSceneCacheWriteQueued) return;
+  state.matrixSceneCacheWriteQueued = true;
+  const write = () => {
+    state.matrixSceneCacheWriteQueued = false;
+    const latest = state.matrixSceneCache;
+    if (!latest?.scene?.available || latest.scene.recovery_preview) return;
+    state.lastPhysicalCacheWriteAt = Date.now();
+    try {
+      window.localStorage?.setItem(MATRIX_SCENE_STORAGE_KEY, JSON.stringify(latest));
+    } catch {
+      // Scene persistence is a convenience cache; skip if storage is full.
+    }
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(write);
+  } else {
+    window.setTimeout(write, 200);
   }
 }
 
@@ -858,10 +899,21 @@ function firstNonEmptyString(...values) {
 }
 
 function rawLiveStagePosition() {
-  const root = typeof currentLiveState === "function"
-    ? currentLiveState()
-    : (state.live?.state?.value || state.live?.state?.result?.value || state.live?.state || {});
-  return normalizeStagePosition(getPath(root, "xy_stage.position"));
+  return verifiedStagePosition();
+}
+
+function verifiedStagePosition() {
+  const readback = state.stageReadback;
+  const sessionId = runtimeSessionIdFromLive();
+  if (!readback || !sessionId || readback.session_id !== sessionId) return null;
+  if (!["X", "Y", "Z"].every((axis) =>
+    typeof readback.position?.[axis] === "number" && Number.isFinite(readback.position[axis]))) return null;
+  const observedAt = Number(readback.observed_at);
+  const readStartedAt = readback.read_started_at == null ? NaN : Number(readback.read_started_at);
+  const freshnessOrigin = Number.isFinite(readStartedAt) ? readStartedAt : observedAt;
+  const ageMs = Date.now() / 1000 - freshnessOrigin;
+  return freshnessOrigin <= observedAt && ageMs >= 0 && ageMs * 1000 <= STAGE_READBACK_DISPLAY_HOLD_MS
+    ? normalizeStagePosition(readback.position) : null;
 }
 
 function stageMotionPosition(options = {}) {
@@ -898,7 +950,6 @@ function beginStageMotionFromCommand(command = {}) {
   const target = stageMotionTargetFromPayload(command);
   if (!target || !Number.isFinite(Number(target.X)) || !Number.isFinite(Number(target.Y))) return false;
   const start = normalizeStagePosition(command.start_position)
-    || stageMotionPosition()
     || rawLiveStagePosition()
     || normalizeStagePosition(state.calibration.localPosition)
     || target;
@@ -910,7 +961,6 @@ function beginStageMotionFromCommand(command = {}) {
   state.stageMotion.start = start;
   state.stageMotion.target = target;
   state.stageMotion.startedAt = performance.now();
-  state.stageMotion.durationMs = durationMs;
   state.stageMotion.lastPosition = null;
   state.stageMotion.lastPositionAt = 0;
   state.stageMotion.callEventId = String(command.call_event_id || command.callEventId || "");
@@ -933,51 +983,9 @@ function finishStageMotionFromPayload(payload = {}) {
   state.stageMotion.start = null;
   state.stageMotion.target = null;
   if (state.stageMotion.raf !== null) {
-    cancelAnimationFrame(state.stageMotion.raf);
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.stageMotion.raf);
     state.stageMotion.raf = null;
   }
-  renderMatrixPanel(state.live || {});
-  renderStateGrid(state.live || {});
-}
-
-function scheduleStageMotionAnimation() {
-  if (state.stageMotion.raf !== null) return;
-  const step = () => {
-    state.stageMotion.raf = null;
-    if (!state.stageMotion.active) return;
-    const now = performance.now();
-    if (now - Number(state.stageMotion.lastRenderAt || 0) >= 80) {
-      state.stageMotion.lastRenderAt = now;
-      renderMatrixPanel(state.live || {});
-    }
-    const elapsed = now - Number(state.stageMotion.startedAt || now);
-    if (elapsed >= Math.max(1, Number(state.stageMotion.durationMs) || 1)) {
-      finishStageMotionFromPayload({
-        actual_position: state.stageMotion.target,
-        motion_complete: true,
-      });
-      return;
-    }
-    state.stageMotion.raf = requestAnimationFrame(step);
-  };
-  state.stageMotion.raf = requestAnimationFrame(step);
-}
-
-function estimateStageMotionDurationMs(start, target, payload = {}) {
-  const explicit = firstFiniteNumber(payload.duration_seconds, payload.estimated_seconds, payload.estimate_seconds);
-  const timeout = firstFiniteNumber(payload.wait_timeout_seconds, payload.arguments?.wait_timeout_seconds);
-  if (Number.isFinite(explicit) && explicit > 0) {
-    return Math.round(clamp(explicit, 0.25, Math.max(0.3, timeout || 12)) * 1000);
-  }
-  const dx = Number(target?.X) - Number(start?.X);
-  const dy = Number(target?.Y) - Number(start?.Y);
-  const dz = Number.isFinite(Number(target?.Z)) && Number.isFinite(Number(start?.Z))
-    ? Number(target.Z) - Number(start.Z)
-    : 0;
-  const distance = Math.hypot(Number.isFinite(dx) ? dx : 0, Number.isFinite(dy) ? dy : 0) + Math.abs(dz) * 0.25;
-  const seconds = distance > 0 ? distance / 35000 : 0.35;
-  const capped = Number.isFinite(timeout) && timeout > 0 ? Math.min(seconds, timeout) : seconds;
-  return Math.round(clamp(capped, 0.35, 12) * 1000);
 }
 
 function stageMotionTargetFromPayload(payload = {}) {
@@ -1400,6 +1408,7 @@ function updateTimelineLightweightControls(scene = state.live?.scene?.result || 
 
 function resetRunEvents(events = [], eventWindow = {}) {
   state.events = [];
+  state.conversationVisibleLimit = CONVERSATION_RENDER_BATCH;
   state.eventKeys = new Set();
   for (const event of events || []) {
     if (isFrontendTelemetryOnlyEvent(event)) {
@@ -1418,6 +1427,18 @@ function resetRunEvents(events = [], eventWindow = {}) {
     loadedEventCount: Number(eventWindow?.loaded_event_count || state.events.length) || state.events.length,
     totalEventCount: Number(eventWindow?.total_event_count || state.events.length) || state.events.length,
   };
+}
+
+function beginRunHistoryLoad(runId = "") {
+  state.previousRunId = state.selectedRunId || state.status?.run_id || "";
+  state.pendingRunId = runId;
+  state.runHistoryLoading = true;
+  resetRunEvents();
+  state.typewriter.clear();
+  stopTypewriterAnimation();
+  state.forceConversationRender = true;
+  state.lastRenderedConversationKey = "";
+  renderConversation();
 }
 
 function prependOlderRunEvents(events = [], eventWindow = {}) {
@@ -1498,6 +1519,7 @@ function syncSpeechConfig(speech) {
 }
 
 function render() {
+  window.ResultsAnalysis?.setDashboardModel(state.status?.ai?.active_profile || "");
   window.ResultsAnalysis?.setRun(state.selectedRunId || state.status?.run_id || "");
   setText("runId", state.status?.run_id || "-");
   setText("runIdAdvanced", state.status?.run_id || "-");
@@ -1748,11 +1770,18 @@ function setText(id, text) {
 function renderConversation() {
   const list = $("conversation");
   if (!list) return;
-  const events = conversationRenderItems();
+  if (state.runHistoryLoading) {
+    list.innerHTML = '<li class="conversation-load-more">Loading conversation…</li>';
+    return;
+  }
+  const allEvents = conversationRenderItems();
+  const hiddenCount = Math.max(0, allEvents.length - state.conversationVisibleLimit);
+  const events = hiddenCount ? allEvents.slice(hiddenCount) : allEvents;
   const renderKey = [
     state.selectedRunId || state.status?.run_id || "",
     state.events.length,
     events.length,
+    hiddenCount,
     eventKey(events[0] || {}),
     eventKey(events[events.length - 1] || {}),
     state.eventWindow.hasMore ? "more" : "start",
@@ -1767,8 +1796,24 @@ function renderConversation() {
   state.forceConversationRender = false;
   state.lastRenderedConversationKey = renderKey;
   list.innerHTML = "";
-  if (state.eventWindow.hasMore || state.eventWindow.loading) {
-    list.appendChild(renderConversationHistoryLoader());
+  const fragment = document.createDocumentFragment();
+  if (hiddenCount) {
+    const loader = renderConversationHistoryLoader(() => {
+      state.conversationVisibleLimit += CONVERSATION_RENDER_BATCH;
+      state.lastRenderedConversationKey = "";
+      const previousHeight = list.scrollHeight;
+      const previousTop = list.scrollTop;
+      state.conversationAtLatest = false;
+      renderConversation();
+      list.scrollTop = list.scrollHeight - previousHeight + previousTop;
+    });
+    const button = loader.querySelector("button");
+    button.disabled = false;
+    button.textContent = "Show previous";
+    loader.querySelector("code").textContent = `${hiddenCount} earlier messages`;
+    fragment.appendChild(loader);
+  } else if (state.eventWindow.hasMore || state.eventWindow.loading) {
+    fragment.appendChild(renderConversationHistoryLoader());
   }
   for (const event of events) {
     const li = document.createElement("li");
@@ -1823,13 +1868,29 @@ function renderConversation() {
       details.append(summary, body);
       li.appendChild(details);
     } else {
-      appendRichText(body, display.body);
+      const longBody = display.body.length > CONVERSATION_BODY_PREVIEW_CHARS;
+      appendRichText(body, longBody
+        ? `${display.body.slice(0, CONVERSATION_BODY_PREVIEW_CHARS)}...`
+        : display.body);
       const type = document.createElement("strong");
       type.textContent = conversationTitle(event);
       li.append(type, body);
+      if (longBody) {
+        const expand = document.createElement("button");
+        expand.type = "button";
+        expand.className = "conversation-expand";
+        expand.textContent = "Show full result";
+        expand.addEventListener("click", () => {
+          body.replaceChildren();
+          appendRichText(body, display.body);
+          expand.remove();
+        });
+        li.appendChild(expand);
+      }
     }
-    list.appendChild(li);
+    fragment.appendChild(li);
   }
+  list.appendChild(fragment);
   if (shouldFollowLatest) {
     scrollConversationToLatest(false);
   } else {
@@ -1842,7 +1903,7 @@ function renderConversation() {
   updateJumpToBottomButton();
 }
 
-function renderConversationHistoryLoader() {
+function renderConversationHistoryLoader(onClick = loadOlderConversationEvents) {
   const item = document.createElement("li");
   item.className = "conversation-load-more";
   const button = document.createElement("button");
@@ -1853,7 +1914,7 @@ function renderConversationHistoryLoader() {
   const total = Number(state.eventWindow.totalEventCount || 0);
   const meta = document.createElement("code");
   meta.textContent = total > loaded ? `${loaded}/${total} events` : `${loaded} events`;
-  button.addEventListener("click", loadOlderConversationEvents);
+  button.addEventListener("click", onClick);
   item.append(button, meta);
   return item;
 }
@@ -2215,7 +2276,7 @@ function setGoalFromPrompt() {
     });
     return;
   }
-  const maxChars = Number(state.status?.goal?.max_chars || 4000);
+  const maxChars = Number(state.status?.goal?.max_chars || 6000);
   if (trimmed.length > maxChars) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -2308,7 +2369,7 @@ function renderAiProfilePicker() {
   const select = $("aiProfileSelect");
   if (!select) return;
   const ai = state.status?.ai || {};
-  const profiles = Array.isArray(ai.profiles) ? ai.profiles : [];
+  const profiles = Array.isArray(ai.profiles) ? [...ai.profiles].reverse() : [];
   const active = ai.active_profile || ai.profile?.id || "";
   const key = JSON.stringify(
     profiles.map((profile) => [
@@ -3498,6 +3559,15 @@ function send(message) {
   state.ws.send(JSON.stringify(message));
 }
 
+function sendStageMotionTool(message) {
+  const stageSocket = state.stageWs;
+  if (stageSocket?.readyState === WebSocket.OPEN && state.stageWsCanMove) {
+    stageSocket.send(JSON.stringify(message));
+    return;
+  }
+  send(message);
+}
+
 function handleRealtimeMessage(data) {
   if (data.type === "live") {
     state.live = mergeLiveWithMatrixCache(data.live, {
@@ -3527,6 +3597,69 @@ function handleRealtimeMessage(data) {
     return true;
   }
   return false;
+}
+
+function stageReadbackIsCurrent(readback, sessionId, lastReadbackAt, nowSeconds) {
+  const observedAt = Number(readback.observed_at);
+  const startedAt = readback.read_started_at == null ? observedAt : Number(readback.read_started_at);
+  return Boolean(sessionId && readback.session_id === sessionId)
+    && Number.isFinite(observedAt) && Number.isFinite(startedAt)
+    && startedAt <= observedAt && observedAt > lastReadbackAt
+    && observedAt <= nowSeconds
+    && (nowSeconds - startedAt) * 1000 <= STAGE_READBACK_MAX_AGE_MS;
+}
+
+function clearStageReadbackOnSessionChange(previousSession) {
+  if (!state.stageReadback || previousSession === runtimeSessionIdFromLive()) return;
+  state.stageReadback = null;
+  if (state.stageReadbackExpiryTimer !== null) clearTimeout(state.stageReadbackExpiryTimer);
+  state.stageReadbackExpiryTimer = null;
+  const layer = state.matrixStaticLayer;
+  if (layer.scene && layer.geom) paintMatrixFoV(layer.scene, layer.geom);
+  const meta = $("matrixMeta");
+  if (meta) meta.textContent = meta.textContent.replace(/ fov [^ ]+/, "");
+  refreshStageReadbackView();
+}
+
+function refreshStageReadbackView() {
+  if (!verifiedStagePosition() && state.live?.state?.value?.xy_stage) {
+    state.live.state.value.xy_stage = {
+      ...state.live.state.value.xy_stage,
+      position: {},
+    };
+  }
+  if (shouldRenderMatrixPanel()) {
+    const scene = state.live?.scene?.result || state.live?.scene;
+    const layer = state.matrixStaticLayer;
+    const queued = state.matrixRenderQueue;
+    if (scene?.available && layer.scene && layer.scene.session_id === scene.session_id
+        && layer.pixelWidth === $("matrixScene")?.width
+        && layer.pixelHeight === $("matrixScene")?.height) {
+      renderMatrixSceneNow(scene, { stageOnly: true, skipPathPanel: true });
+    } else if (scene?.available && queued.raf === null && queued.timer === null) {
+      scheduleMatrixSceneRender(scene, { stageOnly: true, skipPathPanel: true });
+    }
+    else if (!scene?.available) renderMatrixPanel(state.live || {});
+  }
+  if (isStatePanelVisible()) refreshStageCardReadback();
+}
+
+function preserveNewerStagePosition(incoming, current) {
+  if (!incoming || !current?.value?.xy_stage?.position || !incoming?.value
+      || Number(incoming.stage_observed_at || 0) >= Number(current.stage_observed_at || 0)) {
+    return incoming;
+  }
+  return {
+    ...incoming,
+    stage_observed_at: current.stage_observed_at,
+    value: {
+      ...incoming.value,
+      xy_stage: {
+        ...(incoming.value.xy_stage || {}),
+        position: current.value.xy_stage.position,
+      },
+    },
+  };
 }
 
 function connectLive() {
@@ -3705,6 +3838,47 @@ function contextValueType(value) {
   if (Array.isArray(value)) return `array · ${value.length}`;
   if (typeof value === "object") return `object · ${Object.keys(value).length}`;
   return typeof value;
+}
+
+function connectStage() {
+  if (state.stageWs && [WebSocket.OPEN, WebSocket.CONNECTING].includes(state.stageWs.readyState)) return;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const basePort = Number(location.port || (location.protocol === "https:" ? 443 : 80));
+  const ws = new WebSocket(`${proto}://${location.hostname}:${basePort + 2}/stage`);
+  state.stageWs = ws;
+  state.stageWsCanMove = false;
+  ws.onopen = () => {
+    if (state.stageWsReconnectTimer) window.clearTimeout(state.stageWsReconnectTimer);
+    state.stageWsReconnectTimer = null;
+    state.stageWsLastMessageAt = Date.now();
+    state.stageWsLastHeartbeatAt = 0;
+    ws.send(JSON.stringify({ type: "get_stage" }));
+  };
+  ws.onmessage = (message) => {
+    state.stageWsLastMessageAt = Date.now();
+    try {
+      const data = JSON.parse(message.data);
+      if (data.type === "stage_capabilities") {
+        state.stageWsCanMove = data.move_stage === true;
+      } else if (data.type === "tool_result" && data.event?.tool === "move_stage") {
+        appendEvent(data.event);
+        const resultNode = $("toolResult");
+        if (resultNode) resultNode.textContent = JSON.stringify(data.result, null, 2);
+      } else {
+        handleRealtimeMessage(data);
+      }
+    } catch {}
+  };
+  ws.onclose = () => {
+    if (state.stageWs === ws) {
+      state.stageWs = null;
+      state.stageWsCanMove = false;
+      state.stageWsLastMessageAt = 0;
+      state.stageWsLastHeartbeatAt = 0;
+    }
+    if (state.stageWsReconnectTimer) window.clearTimeout(state.stageWsReconnectTimer);
+    state.stageWsReconnectTimer = window.setTimeout(connectStage, 500);
+  };
 }
 
 function systemInitializationState(live = state.live || {}) {
@@ -4022,6 +4196,14 @@ function ensureRealtimeWatchdogs() {
     } else {
       requestLiveFallbackSnapshot();
     }
+    if (state.stageWs?.readyState === WebSocket.OPEN) {
+      if (now - state.stageWsLastHeartbeatAt >= LIVE_WS_HEARTBEAT_INTERVAL_MS) {
+        state.stageWsLastHeartbeatAt = now;
+        try { state.stageWs.send(JSON.stringify({ type: "get_stage" })); } catch {}
+      }
+    } else {
+      connectStage();
+    }
   }, 1000);
 }
 
@@ -4033,12 +4215,14 @@ function connect() {
     state.wsLastMessageAt = Date.now();
     state.wsLastHeartbeatAt = 0;
     appendEvent({ ts: new Date().toISOString(), type: "ui_connected" });
-    send({ type: "get_status" });
+    beginRunHistoryLoad();
+    send({ type: "get_run_loaded" });
     state.streamerLevels.snapshotDemand = null;
     syncStreamerSnapshotDemand(true);
     state.streamerView.lastRequestKey = "";
     requestStreamerResolutionUpdate();
     connectLive();
+    connectStage();
     ensureRealtimeWatchdogs();
   };
   state.ws.onclose = () => {
@@ -4067,6 +4251,7 @@ function connect() {
         renderInitializationState();
       }
     } else if (data.type === "status") {
+      if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
       if (data.status?.run_id) state.selectedRunId = data.status.run_id;
@@ -4080,6 +4265,8 @@ function connect() {
       }
       render();
     } else if (data.type === "event") {
+      if (state.runHistoryLoading) return;
+      if (data.event?.run_id && data.event.run_id !== (state.selectedRunId || state.status?.run_id)) return;
       if (data.event?.type === "agent_started") state.agentBusy = true;
       if (data.event?.type === "agent_finished") state.agentBusy = false;
       appendEvent(data.event, {
@@ -4250,7 +4437,18 @@ function connect() {
       state.status = data.status || state.status;
       state.namingRuns.delete(data.run_id);
       render();
+    } else if (data.type === "status_error") {
+      if (data.source === "run_history") {
+        state.runHistoryLoading = false;
+        state.pendingRunId = "";
+        state.selectedRunId = state.status?.run_id || state.previousRunId || "";
+      }
+      appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "error", message: data.error || "Could not load run history" });
     } else if (data.type === "run_loaded") {
+      if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
+      if (state.pendingRunId === "__new__" && data.status?.run_id === state.previousRunId) return;
+      state.runHistoryLoading = false;
+      state.pendingRunId = "";
       state.status = data.status;
       syncSpeechConfig(data.status?.speech);
       state.runs = data.runs || [];
@@ -4843,6 +5041,16 @@ window.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", handleSelectedDropletKeydown);
   $("downloadStreamer").onclick = () => downloadVisualizerFrame("streamer");
   $("downloadMatrix").onclick = () => downloadVisualizerFrame("matrix");
+  $("matrixLineageToggle").onclick = () => {
+    const panel = $("matrixLineagePanel");
+    panel.hidden = !panel.hidden;
+    $("matrixLineageToggle").setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) renderMatrixLineage(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
+  };
+  $("matrixLineageClose").onclick = () => {
+    $("matrixLineagePanel").hidden = true;
+    $("matrixLineageToggle").setAttribute("aria-expanded", "false");
+  };
   $("matrixPathToggle").onclick = () => {
     state.matrixPaths.collapsed = !state.matrixPaths.collapsed;
     renderMatrixPathPanel(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
@@ -5010,6 +5218,10 @@ window.addEventListener("DOMContentLoaded", () => {
   updateStreamerOverlayControl(state.live);
   renderStreamerHistogram(null);
   if (state.matrixSceneCache) renderLiveOnly();
+  // Start the lightweight physical-position channel independently of the
+  // history/control websocket so a busy dashboard cannot delay XYZ readback.
+  connectLive();
+  connectStage();
   connect();
   renderFilters();
 });
@@ -5071,6 +5283,7 @@ function queueAgentPrompt() {
 
 function createAndJoinNewRun() {
   try {
+    beginRunHistoryLoad("__new__");
     state.runsOpen = false;
     const prompt = $("agentPrompt");
     if (prompt) prompt.value = "";
@@ -6078,6 +6291,7 @@ function renderRuns() {
     const main = document.createElement("button");
     main.className = "run-select";
     main.onclick = () => {
+      beginRunHistoryLoad(run.run_id);
       state.selectedRunId = run.run_id;
       state.conversationAtLatest = true;
       resetTimelineLiveBootstrap();
@@ -6278,21 +6492,38 @@ function applyLiveFrame(data) {
 function applyLiveScene(data) {
   const scene = data?.scene?.result || data?.scene;
   if (!scene?.available) return;
+  const previousSession = runtimeSessionIdFromLive();
   const live = state.live && typeof state.live === "object" ? { ...state.live } : {};
   if (data?.runtime && typeof data.runtime === "object") live.runtime = data.runtime;
-  if (data?.state && typeof data.state === "object") live.state = data.state;
+  if (data?.state && typeof data.state === "object") {
+    live.state = preserveNewerStagePosition(data.state, live.state);
+  }
   if (data?.visualizers && typeof data.visualizers === "object") live.visualizers = data.visualizers;
   live.scene = scene;
   live.updated_at = data.updated_at || live.updated_at || new Date().toISOString();
   state.live = mergeLiveWithMatrixCache(live, {
     resetSceneFreshness: state.liveSceneFreshnessReset === true,
   });
+  clearStageReadbackOnSessionChange(previousSession);
   syncStageMotionWithLive();
   bootstrapTimelineLiveFromScene(state.live?.scene?.result || state.live?.scene);
   setText("liveState", state.live.updated_at || state.status?.live?.updated_at || "-");
   setText("liveStateAdvanced", state.live.updated_at || state.status?.live?.updated_at || "-");
-  if (shouldRenderMatrixPanel()) renderMatrixPanel(state.live || {});
+  scheduleLiveMatrixPanelRender();
   schedulePlanTimelineRender();
+}
+
+function scheduleLiveMatrixPanelRender() {
+  if (state.matrixLiveRenderQueued) return;
+  state.matrixLiveRenderQueued = true;
+  requestAnimationFrame(() => {
+    state.matrixLiveRenderQueued = false;
+    if (!shouldRenderMatrixPanel()) return;
+    const renderScene = matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene);
+    if (matrixSceneRenderIdentity(renderScene) !== state.matrixLastLiveRenderIdentity) {
+      renderMatrixPanel(state.live || {});
+    }
+  });
 }
 
 function configureDirectStreamer(live) {
@@ -6412,7 +6643,9 @@ function renderMatrixPanel(live) {
   const scene = effectiveLive?.scene?.result || effectiveLive?.scene;
   if (scene?.available) {
     try {
-      renderMatrixScene(matrixSceneForTimeline(scene));
+      const renderScene = matrixSceneForTimeline(scene);
+      renderMatrixScene(renderScene);
+      state.matrixLastLiveRenderIdentity = matrixSceneRenderIdentity(renderScene);
     } catch (error) {
       renderMatrixSceneError(error);
     }
@@ -6422,6 +6655,7 @@ function renderMatrixPanel(live) {
   if (cartridgeScene) {
     try {
       renderMatrixScene(cartridgeScene);
+      state.matrixLastLiveRenderIdentity = matrixSceneRenderIdentity(cartridgeScene);
     } catch (error) {
       renderMatrixSceneError(error);
     }
@@ -6430,9 +6664,11 @@ function renderMatrixPanel(live) {
   const viewer = $("matrixScene")?.closest(".viewer");
   if (viewer) viewer.classList.remove("has-scene");
   state.matrixSceneHitboxes = [];
+  state.matrixDropletCatalog = [];
   updateMatrixHover(null);
   updateMatrixCursorHud(null);
   renderMatrixPaintPanel();
+  renderMatrixLineage(null);
   renderMatrixPathPanel(null);
   renderMatrixMinimap(null);
   renderMatrixCommandPanel();
@@ -6941,6 +7177,70 @@ function syncTimelineSelection(scene) {
   state.timeline.selectedFrameCoordinate = liveCoordinate;
   state.timeline.selectedTime = timelineTimeForFrameFromScene(scene, liveCoordinate);
   ensureTimelineFrameVisible(liveCoordinate, timelineFrameCount(scene));
+}
+
+function matrixSceneRenderIdentity(scene) {
+  if (!scene?.available) return "unavailable";
+  if (matrixSceneRenderIdentityCache.has(scene)) return matrixSceneRenderIdentityCache.get(scene);
+  const frame = scene.frame || {};
+  const summary = frame.summary || scene.matrix || {};
+  const plan = scene.plan || {};
+  const droplets = Array.isArray(scene.droplets) ? scene.droplets : [];
+  const pathRevision = matrixPathRevision(scene);
+  const dropletState = droplets.map((droplet) => [
+    droplet?.id,
+    droplet?.position,
+    droplet?.origin,
+    droplet?.current_position,
+    droplet?.target,
+    droplet?.shape_size,
+    droplet?.bbox,
+    droplet?.path,
+  ]);
+  const identity = JSON.stringify([
+    scene.session_id,
+    frame.source,
+    frame.index,
+    frame.count,
+    matrixSummaryRenderIdentity(summary),
+    matrixShape(scene),
+    cartridgeMetadata(scene)?.axis_tick_every,
+    cartridgeInputHoles(scene),
+    scene.revision,
+    plan.scene_plan_source,
+    plan.frame_count,
+    plan.event_count,
+    plan.revision,
+    pathRevision,
+    dropletState,
+  ]);
+  matrixSceneRenderIdentityCache.set(scene, identity);
+  return identity;
+}
+
+function matrixSummaryRenderIdentity(summary) {
+  const valueHash = summary?.matrix_values_sha256 || summary?.values_sha256;
+  const valueRanges = valueHash || JSON.stringify(
+    summary?.values || summary?.ranges_by_value || summary?.rows_by_value || summary?.rows || null,
+  );
+  return [summary?.active_mask_sha256 || null, valueRanges];
+}
+
+function matrixMeshRenderIdentity(scene, summary, geom, canvas) {
+  const shape = matrixShape(scene);
+  const cartridge = cartridgeMetadata(scene);
+  return JSON.stringify([
+    scene?.session_id,
+    matrixSummaryRenderIdentity(summary),
+    shape,
+    cartridge?.axis_tick_every,
+    cartridgeInputHoles(scene),
+    Math.round(geom.originX * 100) / 100,
+    Math.round(geom.originY * 100) / 100,
+    Math.round(geom.cell * 100) / 100,
+    canvas.width,
+    canvas.height,
+  ]);
 }
 
 function liveFrameIndex(scene) {
@@ -9380,6 +9680,8 @@ function timelineOverlayTimeRange(scene = null, markerData = null) {
   }
   const times = [];
   const markers = markerData || timelineStaticOverlayData(scene, effectiveTimeline(scene));
+  const stopMarkers = markers.timelineStops;
+  const stopIntervals = timelineMergedStopIntervals(stopMarkers);
   for (const stop of markers.timelineStops) {
     if (Number.isFinite(Number(stop.startTime))) times.push(Number(stop.startTime));
     if (!stop.active && Number.isFinite(Number(stop.endTime))) times.push(Number(stop.endTime));
@@ -9388,20 +9690,32 @@ function timelineOverlayTimeRange(scene = null, markerData = null) {
     if (Number.isFinite(photo.time)) times.push(photo.time);
   }
   for (const event of state.events || []) {
-    const eventTime = eventTimeSeconds(event);
-    if (timelineTimeIsStopped(eventTime, scene)) continue;
-    if (timelineEventIsSemantic(event) && Number.isFinite(eventTime)) {
+    let facts = timelineRangeEventCache.get(event);
+    if (!facts) {
+      facts = {
+        time: eventTimeSeconds(event),
+        semantic: timelineEventIsSemantic(event),
+        target: targetTemperatureFromEvent(event),
+        measured: measuredTemperatureFromEvent(event),
+        stage: Boolean(stagePositionFromEvent(event)),
+        photo: Boolean(photoInfoFromEvent(event)),
+      };
+      timelineRangeEventCache.set(event, facts);
+    }
+    const eventTime = facts.time;
+    if (timelineTimeIsStoppedInIntervals(eventTime, stopIntervals)) continue;
+    if (facts.semantic && Number.isFinite(eventTime)) {
       times.push(eventTime);
     }
-    const target = targetTemperatureFromEvent(event);
+    const target = facts.target;
     if (Number.isFinite(target) && Number.isFinite(eventTime)) {
       times.push(eventTime);
     }
     if (
-      !Number.isFinite(measuredTemperatureFromEvent(event))
+      !Number.isFinite(facts.measured)
       && !Number.isFinite(target)
-      && !stagePositionFromEvent(event)
-      && !photoInfoFromEvent(event)
+      && !facts.stage
+      && !facts.photo
     ) {
       continue;
     }
@@ -9409,7 +9723,7 @@ function timelineOverlayTimeRange(scene = null, markerData = null) {
     if (Number.isFinite(t)) times.push(t);
   }
   for (const marker of markers.targetTemperature) {
-    if (Number.isFinite(Number(marker.time)) && !timelineTimeIsStopped(marker.time, scene)) {
+    if (Number.isFinite(Number(marker.time)) && !timelineTimeIsStoppedInIntervals(marker.time, stopIntervals)) {
       times.push(Number(marker.time));
     }
   }
@@ -12151,6 +12465,40 @@ function streamerSnapshotDemanded() {
   );
 }
 
+function timelineMergedStopIntervals(markers) {
+  const intervals = (markers || []).map((marker) => ({
+    start: Number(marker.startTime),
+    end: marker.active || !Number.isFinite(Number(marker.endTime))
+      ? Infinity : Number(marker.endTime),
+  })).filter((item) => Number.isFinite(item.start))
+    .sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const interval of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && interval.start <= last.end) {
+      last.end = Math.max(last.end, interval.end);
+    } else {
+      merged.push({ ...interval });
+    }
+  }
+  return merged;
+}
+
+function timelineTimeIsStoppedInIntervals(time, intervals) {
+  const value = Number(time);
+  if (!Number.isFinite(value)) return false;
+  let low = 0;
+  let high = intervals.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const interval = intervals[middle];
+    if (value <= interval.start) high = middle - 1;
+    else if (value >= interval.end) low = middle + 1;
+    else return true;
+  }
+  return false;
+}
+
 function syncStreamerSnapshotDemand(force = false) {
   const enabled = streamerSnapshotDemanded();
   if (!force && state.streamerLevels.snapshotDemand === enabled) return;
@@ -13335,26 +13683,74 @@ function renderMatrixSceneNow(scene, options = {}) {
   const viewer = canvas?.closest(".viewer");
   if (!canvas || !viewer || !meta) return;
 
+  const staticLayer = state.matrixStaticLayer;
+  const sourceScene = state.live?.scene?.result || state.live?.scene || scene;
+  const renderedSummary = scene.frame?.summary || scene.matrix;
+  if (options.stageOnly && staticLayer.scene
+      && staticLayer.scene.session_id === scene.session_id
+      && staticLayer.pixelWidth === canvas.width && staticLayer.pixelHeight === canvas.height
+      && staticLayer.geom) {
+    const fov = paintMatrixFoV(scene, staticLayer.geom);
+    const withoutFov = meta.textContent.replace(/ fov [^ ]+/, "");
+    meta.textContent = fov
+      ? `${withoutFov} fov ${formatElectrodeCoordinate(fov.row)},${formatElectrodeCoordinate(fov.col)}`
+      : withoutFov;
+    if (state.stageReadbackPerf) {
+      const paintedAt = performance.now();
+      state.stageReadbackPerf.paintedAt = paintedAt;
+      state.stageReadbackPerf.transportMs = Math.max(
+        0,
+        state.stageReadbackPerf.receivedWallAt * 1000
+          - (state.stageReadbackPerf.readStartedAt || state.stageReadbackPerf.observedAt) * 1000,
+      );
+      state.stageReadbackPerf.renderMs = Math.max(
+        0,
+        paintedAt - state.stageReadbackPerf.receivedAt,
+      );
+      state.stageReadbackPerf.totalMs = Math.max(
+        0,
+        state.stageReadbackPerf.transportMs + state.stageReadbackPerf.renderMs,
+      );
+    }
+    return;
+  }
+
   viewer.classList.add("has-scene");
   viewer.classList.remove("has-frame");
   img?.removeAttribute("src");
   syncMatrixViewerSize();
 
   const { ctx, width, height } = prepareCanvas(canvas);
-  ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#050607";
-  ctx.fillRect(0, 0, width, height);
+  staticLayer.scene = null;
 
   const shape = matrixShape(scene);
   const rows = Math.max(1, Number(shape?.[0] || 128));
   const cols = Math.max(1, Number(shape?.[1] || 128));
   const geom = matrixSceneGeometry(width, height, rows, cols);
 
-  drawMatrixBackground(ctx, geom);
-  const renderedSummary = scene.frame?.summary || scene.matrix;
-  drawMatrixRanges(ctx, geom, renderedSummary, "rgba(100, 210, 255, 0.45)");
+  const meshKey = matrixMeshRenderIdentity(scene, renderedSummary, geom, canvas);
+  if (!staticLayer.meshCanvas || staticLayer.meshKey !== meshKey) {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const meshCanvas = document.createElement("canvas");
+    meshCanvas.width = canvas.width;
+    meshCanvas.height = canvas.height;
+    const meshCtx = meshCanvas.getContext("2d");
+    meshCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    meshCtx.clearRect(0, 0, width, height);
+    meshCtx.fillStyle = "#050607";
+    meshCtx.fillRect(0, 0, width, height);
+    drawMatrixBackground(meshCtx, geom);
+    drawMatrixRanges(meshCtx, geom, renderedSummary, "rgba(100, 210, 255, 0.45)");
+    drawMatrixCoordinateAxes(meshCtx, geom, scene);
+    drawCartridgeInputHoles(meshCtx, geom, scene);
+    staticLayer.meshCanvas = meshCanvas;
+    staticLayer.meshKey = meshKey;
+    state.matrixRenderStats = state.matrixRenderStats || {};
+    state.matrixRenderStats.meshRebuilds = Number(state.matrixRenderStats.meshRebuilds || 0) + 1;
+  }
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(staticLayer.meshCanvas, 0, 0, width, height);
   drawMatrixPaintOverlay(ctx, geom);
-  const microscopeFoV = drawMicroscopeFoV(ctx, geom, scene);
   const droplets = matrixDropletsWithOverrides(scene.droplets || [])
     .map((droplet) => dynamicDropletForSceneFrame(scene, droplet));
   syncMatrixPathState(scene);
@@ -13363,13 +13759,23 @@ function renderMatrixSceneNow(scene, options = {}) {
   const hitboxes = drawMatrixDroplets(ctx, geom, droplets);
   drawMatrixMovePreview(ctx, geom, scene, droplets);
   drawMatrixSelectionBox(ctx);
-  drawMatrixCoordinateAxes(ctx, geom, scene);
-  drawCartridgeInputHoles(ctx, geom, scene);
   const renderStats = recordMatrixRenderStats(scene);
   drawMatrixOverlay(ctx, width, height, scene, renderStats);
+  staticLayer.scene = scene;
+  staticLayer.sourceScene = sourceScene;
+  staticLayer.summary = renderedSummary;
+  staticLayer.frameIndex = scene.frame?.index;
+  staticLayer.geom = geom;
+  staticLayer.width = width;
+  staticLayer.height = height;
+  staticLayer.pixelWidth = canvas.width;
+  staticLayer.pixelHeight = canvas.height;
+  const microscopeFoV = paintMatrixFoV(scene, geom, true);
   state.matrixSceneHitboxes = hitboxes;
+  state.matrixDropletCatalog = Array.isArray(scene.droplet_catalog) ? scene.droplet_catalog : [];
   renderMatrixMinimap(scene, geom);
   renderMatrixPaintPanel();
+  renderMatrixLineage(scene);
   updateMatrixHover(state.matrixHover);
   updateMatrixCursorHud(state.matrixHover);
   if (!options.skipPathPanel) renderMatrixPathPanel(scene);
@@ -14519,23 +14925,40 @@ function drawMatrixRanges(ctx, geom, summary, color) {
 
 function drawMatrixRangeRows(ctx, geom, rows, color, glowColor) {
   if (!rows || typeof rows !== "object") return;
+  const displayColMin = Math.floor(-geom.originX / geom.cell);
+  const displayColMax = Math.ceil((geom.width - geom.originX) / geom.cell) - 1;
+  const rowMin = Math.max(0, geom.rows - 1 - displayColMax);
+  const rowMax = Math.min(geom.rows - 1, geom.rows - 1 - displayColMin);
+  const colMin = Math.max(0, Math.floor(-geom.originY / geom.cell));
+  const colMax = Math.min(geom.cols - 1, Math.ceil((geom.height - geom.originY) / geom.cell) - 1);
+  if (rowMin > rowMax || colMin > colMax) return;
   ctx.save();
   ctx.fillStyle = color;
   ctx.shadowColor = glowColor || color;
   ctx.shadowBlur = Math.max(0, geom.cell * 0.8);
+  // At overview zoom, contiguous cells are rendered as coarse spans. Paths,
+  // droplets and the FoV marker remain full fidelity over this mesh.
+  const compactMesh = geom.cell < 7;
   for (const [rowKey, ranges] of Object.entries(rows)) {
     const row = Number(rowKey);
-    if (!Number.isFinite(row) || !Array.isArray(ranges)) continue;
+    if (!Number.isFinite(row) || row < rowMin || row > rowMax || !Array.isArray(ranges)) continue;
     for (const range of ranges) {
       if (!Array.isArray(range) || range.length < 2) continue;
       const c0 = Number(range[0]);
       const c1 = Number(range[1]);
       if (!Number.isFinite(c0) || !Number.isFinite(c1)) continue;
-      const cStart = Math.min(c0, c1);
-      const cEnd = Math.max(c0, c1);
-      for (let col = cStart; col <= cEnd; col += 1) {
-        const rect = matrixCellRect(geom, row, col);
-        ctx.fillRect(rect.x, rect.y, Math.max(geom.cell, 1), Math.max(geom.cell, 1));
+      const cStart = Math.max(colMin, Math.min(c0, c1));
+      const cEnd = Math.min(colMax, Math.max(c0, c1));
+      if (cStart > cEnd) continue;
+      if (compactMesh) {
+        const rect = matrixCellRect(geom, row, cStart);
+        const endRect = matrixCellRect(geom, row, cEnd);
+        ctx.fillRect(rect.x, rect.y, Math.max(geom.cell, 1), Math.max(endRect.y + geom.cell - rect.y, 1));
+      } else {
+        for (let col = cStart; col <= cEnd; col += 1) {
+          const rect = matrixCellRect(geom, row, col);
+          ctx.fillRect(rect.x, rect.y, Math.max(geom.cell, 1), Math.max(geom.cell, 1));
+        }
       }
     }
   }
@@ -15710,7 +16133,8 @@ function matrixPathInfoSignature(pathInfo) {
   const start = Array.isArray(pathInfo.start) ? pathInfo.start.join(",") : "";
   const end = Array.isArray(pathInfo.end) ? pathInfo.end.join(",") : "";
   const length = pathInfo.path_length ?? (Array.isArray(pathInfo.path) ? pathInfo.path.length : "");
-  return `${pathInfo.key || ""}:${pathInfo.droplet_id ?? ""}:${length}:${start}:${end}`;
+  const points = Array.isArray(pathInfo.path) ? JSON.stringify(pathInfo.path) : "";
+  return `${pathInfo.key || ""}:${pathInfo.droplet_id ?? ""}:${length}:${start}:${end}:${points}`;
 }
 
 function visibleMatrixPathActions(scene) {
@@ -16199,12 +16623,12 @@ function handleMatrixSceneClick(event) {
 }
 
 function moveStageToMatrixPoint(point) {
-  const target = matrixTargetForPoint(point);
+  const target = matrixTargetForPoint(point, false);
   if (!target) return;
   moveStageToTarget(target);
 }
 
-function matrixTargetForPoint(point) {
+function matrixTargetForPoint(point, includeDroplet = true) {
   const scene = state.live?.scene?.result || state.live?.scene;
   if (!scene?.available) return null;
   const canvas = $("matrixScene");
@@ -16220,7 +16644,7 @@ function matrixTargetForPoint(point) {
   const electrode = canvasPointToElectrode(geom, point.x, point.y);
   if (!electrode) return null;
   const stage = stageFromElectrode(scene, electrode.row, electrode.col);
-  const hit = topMatrixHitboxAt(point);
+  const hit = includeDroplet ? topMatrixHitboxAt(point) : null;
   return { point, electrode, stage, droplet: hit?.droplet || null };
 }
 
@@ -16249,12 +16673,7 @@ function moveStageToTarget(target) {
   } else if (Number.isFinite(Number(current?.Z))) {
     position.Z = Math.trunc(Number(current.Z));
   }
-  beginStageMotionFromCommand({
-    position,
-    source: "matrix",
-    wait_timeout_seconds: 20,
-  });
-  send({
+  sendStageMotionTool({
     type: "mcp_tool",
     tool: "move_stage",
     arguments: {
@@ -16264,6 +16683,11 @@ function moveStageToTarget(target) {
       wait_for_queue: false,
       wait_for_completion: false,
     },
+  });
+  beginStageMotionFromCommand({
+    position,
+    source: "matrix",
+    wait_timeout_seconds: 20,
   });
 }
 
@@ -16351,9 +16775,12 @@ function updateMatrixHover(hover) {
     return;
   }
   const droplet = hit.droplet;
+  const catalog = state.matrixDropletCatalog || [];
+  const metadata = catalog.find((item) => Number(item.id) === Number(droplet.id)) || droplet;
   tooltip.hidden = false;
   tooltip.innerHTML = [
-    `<strong>Droplet ${escapeHtml(String(droplet.id))}</strong>`,
+    `<strong>Droplet ${escapeHtml(String(droplet.id))}${metadata.name ? ` · ${escapeHtml(metadata.name)}` : ""}</strong>`,
+    metadata.description ? `<span>${escapeHtml(metadata.description)}</span>` : "",
     `<span>pos ${formatPoint(droplet.position)} - target ${formatPoint(droplet.target)}</span>`,
     `<span>${droplet.shape_size || 0} electrodes - path ${droplet.path_length || 0}</span>`,
   ].join("");
@@ -16548,6 +16975,43 @@ function temperatureStorageSamplesFromEvents(events) {
     });
   }
   return compactTemperatureHistorySamplesForStorage(samples);
+}
+
+function renderMatrixLineage(scene) {
+  const panel = $("matrixLineagePanel");
+  const list = $("matrixLineageList");
+  if (!panel || !list || panel.hidden) return;
+  const catalog = Array.isArray(scene?.droplet_catalog) ? scene.droplet_catalog : [];
+  const revision = JSON.stringify(catalog);
+  if (list.dataset.revision === revision) return;
+  list.dataset.revision = revision;
+  if (!catalog.length) {
+    list.innerHTML = '<p class="matrix-lineage-empty">No droplets recorded</p>';
+    return;
+  }
+  const byId = new Map(catalog.map((item) => [Number(item.id), item]));
+  const children = new Map();
+  for (const item of catalog) {
+    for (const parentId of item.parent_ids || []) {
+      const key = Number(parentId);
+      if (!children.has(key)) children.set(key, []);
+      children.get(key).push(item);
+    }
+  }
+  const renderItem = (item, ancestors = new Set()) => {
+    const id = Number(item.id);
+    const descendants = ancestors.has(id) ? [] : (children.get(id) || []);
+    const label = `#${id}${item.name ? ` ${item.name}` : ""}`;
+    const parentLabel = (item.parent_ids || []).length
+      ? `from ${(item.parent_ids || []).map((parentId) => `#${parentId}`).join(", ")}` : "";
+    const content = `<span class="matrix-lineage-item ${item.active ? "active" : "inactive"}" title="${escapeHtml(item.description || label)}"><span class="matrix-lineage-label">${escapeHtml(label)}</span><small>${escapeHtml(parentLabel || (item.active ? "Active" : "Inactive"))}</small>${item.description ? `<span class="matrix-lineage-details">${escapeHtml(item.description)}</span>` : ""}</span>`;
+    if (!descendants.length) return `<li>${content}</li>`;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(id);
+    return `<li><details open><summary>${content}</summary><ul>${descendants.map((child) => renderItem(child, nextAncestors)).join("")}</ul></details></li>`;
+  };
+  const roots = catalog.filter((item) => !(item.parent_ids || []).some((parentId) => byId.has(Number(parentId))));
+  list.innerHTML = `<ul>${(roots.length ? roots : catalog).map((item) => renderItem(item)).join("")}</ul>`;
 }
 
 function ingestTemperatureHistoryEvent(event) {

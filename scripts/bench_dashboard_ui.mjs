@@ -148,6 +148,11 @@ function fakeWebSocketScript(fixture) {
   window.__DROPOLOGIC_BENCHMARK_EVENTS = [];
   window.__DROPOLOGIC_BENCHMARK_LONG_TASKS = [];
   window.__DROPOLOGIC_BENCHMARK_EVENT_LATENCIES = [];
+  window.addEventListener("pointerup", (event) => {
+    if (event.target?.id === "matrixScene" && event.shiftKey) {
+      window.__DROPOLOGIC_BENCHMARK_SHIFT_UP_AT = performance.now();
+    }
+  }, true);
 
   try {
     const observer = new PerformanceObserver((list) => {
@@ -181,15 +186,20 @@ function fakeWebSocketScript(fixture) {
     constructor(url) {
       this.readyState = FixtureWebSocket.CONNECTING;
       this.sent = [];
-      this.isLiveSocket = new URL(url, window.location.href).pathname === "/live";
+      const pathname = new URL(url, window.location.href).pathname;
+      this.isLiveSocket = pathname === "/live";
+      this.isStageSocket = pathname === "/stage";
       if (this.isLiveSocket) {
         window.__DROPOLOGIC_BENCHMARK_LIVE_SOCKET = this;
+      } else if (this.isStageSocket) {
+        window.__DROPOLOGIC_BENCHMARK_STAGE_SOCKET = this;
       } else {
         window.__DROPOLOGIC_BENCHMARK_CONTROL_SOCKET = this;
       }
       setTimeout(() => {
         this.readyState = FixtureWebSocket.OPEN;
         this.onopen?.({ type: "open" });
+        if (this.isStageSocket) this.emit({ type: "stage_capabilities", move_stage: true });
       }, 0);
     }
 
@@ -198,9 +208,13 @@ function fakeWebSocketScript(fixture) {
       try {
         message = JSON.parse(raw);
       } catch {}
-      this.sent.push(message);
+      this.sent.push({ ...message, __sentAt: performance.now() });
       if (this.isLiveSocket) {
         if (message.type === "get_live") this.emitLive();
+        return;
+      }
+      if (this.isStageSocket) {
+        if (message.type === "get_stage") this.emitStageReadback();
         return;
       }
       if (message.type === "get_status") {
@@ -258,6 +272,7 @@ function fakeWebSocketScript(fixture) {
           updated_at: fixture.lastTs,
           scene: fixture.scene,
           runtime: {
+            session_id: fixture.scene.session_id,
             system: {
               queue_summary: {
                 pending_commands: 10,
@@ -284,6 +299,20 @@ function fakeWebSocketScript(fixture) {
         },
       });
     }
+
+    emitStageReadback() {
+      const position = fixture.scene?.state?.value?.xy_stage?.position
+        || fixture.scene?.state?.result?.value?.xy_stage?.position;
+      if (!position || !fixture.scene?.session_id) return;
+      this.emit({
+        type: "stage_readback",
+        readback: {
+          session_id: fixture.scene.session_id,
+          observed_at: Date.now() / 1000,
+          position,
+        },
+      });
+    }
   }
 
   FixtureWebSocket.prototype.addEventListener = function addEventListener(type, handler) {
@@ -296,6 +325,7 @@ function fakeWebSocketScript(fixture) {
   window.WebSocket = FixtureWebSocket;
   window.__DROPOLOGIC_BENCHMARK_LOAD_RUN = () => window.__DROPOLOGIC_BENCHMARK_CONTROL_SOCKET?.emitRunLoaded();
   window.__DROPOLOGIC_BENCHMARK_EMIT_LIVE = () => window.__DROPOLOGIC_BENCHMARK_LIVE_SOCKET?.emitLive();
+  window.__DROPOLOGIC_BENCHMARK_EMIT_STAGE = () => window.__DROPOLOGIC_BENCHMARK_STAGE_SOCKET?.emitStageReadback();
   window.__DROPOLOGIC_BENCHMARK_EMIT_CONVERSATION_EVENT = () => {
     window.__DROPOLOGIC_BENCHMARK_CONTROL_SOCKET?.emit({
       type: "event",
@@ -408,6 +438,8 @@ async function installPageInstrumentation(page) {
           timeline_overlay_hitboxes: window.__droplogicDebug?.state?.timelineOverlayHitboxes?.length ?? null,
           event_count: window.__droplogicDebug?.state?.events?.length ?? null,
           temperature_samples: window.__droplogicDebug?.state?.temperatureSamples?.length ?? null,
+          matrix_render_stats: window.__droplogicDebug?.state?.matrixRenderStats || null,
+          stage_readback_perf: window.__droplogicDebug?.state?.stageReadbackPerf || null,
           queue_card: document.querySelector('.state-card[data-kind="queues"]')?.innerText?.trim() || "",
           conversation_anchor: window.__DROPOLOGIC_BENCHMARK_CONVERSATION_ANCHOR || null,
         };
@@ -594,6 +626,62 @@ async function main() {
       }
       await afterNextPaint(page);
     }));
+    const stageMove = await page.evaluate(() => {
+      const initial = window.__droplogicDebug.state.live?.scene?.state?.value?.xy_stage?.position
+        || window.__DROPOLOGIC_BENCHMARK_FIXTURE.scene?.state?.value?.xy_stage?.position;
+      if (!initial) throw new Error("Matrix fixture has no stage readback");
+      const stageState = { value: { xy_stage: { position: initial } }, stage_observed_at: Date.now() / 1000 };
+      window.__DROPOLOGIC_BENCHMARK_LIVE_SOCKET.emit({
+        type: "live_scene", scene: { ...window.__DROPOLOGIC_BENCHMARK_FIXTURE.scene, state: stageState },
+        state: stageState,
+      });
+      return { initial };
+    });
+    await page.waitForTimeout(50);
+    timings.push(await timed("matrix_shift_click_stage", async () => {
+      await page.locator("#matrixScene").click({ position: { x: 180, y: 180 }, modifiers: ["Shift"] });
+    }));
+    const stageMotion = await page.evaluate(async ({ initial }) => {
+      const socket = window.__DROPOLOGIC_BENCHMARK_STAGE_SOCKET;
+      const command = [...socket.sent].reverse().find((item) => item.type === "mcp_tool" && item.tool === "move_stage");
+      if (!command) throw new Error("Shift-click did not send move_stage");
+      const latency = command.__sentAt - window.__DROPOLOGIC_BENCHMARK_SHIFT_UP_AT;
+      const target = command.arguments.position;
+      const labels = [];
+      const readbackPaintMs = [];
+      for (const progress of [0.25, 0.5, 0.75, 1]) {
+        const position = Object.fromEntries(["X", "Y", "Z"].map((axis) => [
+          axis, Math.round(Number(initial[axis]) + (Number(target[axis]) - Number(initial[axis])) * progress),
+        ]));
+        const emitReadback = () => window.__DROPOLOGIC_BENCHMARK_STAGE_SOCKET.emit({
+          type: "stage_readback", readback: {
+            session_id: window.__DROPOLOGIC_BENCHMARK_FIXTURE.scene.session_id,
+            observed_at: Date.now() / 1000, position,
+          },
+        });
+        emitReadback();
+        const heartbeat = setInterval(emitReadback, 50);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 180));
+        } finally {
+          clearInterval(heartbeat);
+        }
+        labels.push(document.querySelector("#matrixMeta")?.textContent || "");
+        const perf = window.__droplogicDebug.state.stageReadbackPerf;
+        readbackPaintMs.push(perf?.paintedAt ? +perf.totalMs.toFixed(2) : null);
+      }
+      const scene = window.__droplogicDebug.state.live?.scene;
+      return { target, latency_ms: Number(latency.toFixed(2)), fov_labels: labels,
+        readback_paint_ms: readbackPaintMs,
+        observed_position: window.__droplogicDebug.state.live?.state?.value?.xy_stage?.position,
+        fov_center: window.electrodeFromStage?.(scene, window.currentStagePosition?.()),
+        mapping: Boolean(scene?.coordinate_mapping),
+        follow_live: window.__droplogicDebug.state.timeline.followLive };
+    }, stageMove);
+    if (stageMotion.latency_ms > 50 || new Set(stageMotion.fov_labels).size < 2
+        || stageMotion.readback_paint_ms.some((ms) => ms === null || ms > 100)) {
+      throw new Error(`Stage interaction failed: ${JSON.stringify(stageMotion)}`);
+    }
 
     await page.screenshot({ path: screenshotPath, fullPage: true });
     const pageMetrics = await page.evaluate(() => window.__DROPOLOGIC_BENCHMARK.summary());
@@ -606,6 +694,7 @@ async function main() {
         scene_bytes: Buffer.byteLength(JSON.stringify(fixture.scene)),
       },
       timings,
+      stage_motion: stageMotion,
       page: pageMetrics,
       screenshot: path.relative(repoRoot, screenshotPath),
     };

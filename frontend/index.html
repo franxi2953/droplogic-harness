@@ -138,6 +138,7 @@
                     </div>
                     <div class="visual-actions">
                       <code id="matrixMeta">waiting</code>
+                      <button id="matrixLineageToggle" type="button" title="Droplet history" aria-label="Droplet history" aria-expanded="false">Droplets</button>
                       <button id="downloadMatrix" class="frame-download download-frame" type="button" title="Download matrix snapshot" aria-label="Download matrix snapshot">
                         <svg class="download-icon" viewBox="0 0 24 24" aria-hidden="true">
                           <circle class="download-icon-ring" cx="12" cy="12" r="8.25"></circle>
@@ -149,6 +150,7 @@
                   </header>
                   <div class="viewer matrix">
                     <canvas id="matrixScene" aria-label="Matrix plan scene"></canvas>
+                    <canvas id="matrixFoV" aria-hidden="true"></canvas>
                     <img id="matrixFrame" alt="Matrix visualizer frame" />
                     <div id="matrixEmpty" class="empty">No matrix frame yet</div>
                     <div id="matrixInitializationOverlay" class="matrix-initialization-overlay" hidden>
@@ -170,6 +172,10 @@
                     </button>
                     <div id="matrixCursorHud" class="matrix-cursor-hud" hidden></div>
                     <div id="matrixHover" class="matrix-hover" hidden></div>
+                    <aside id="matrixLineagePanel" class="matrix-lineage-panel" aria-label="Droplet history" hidden>
+                      <header><strong>Droplet history</strong><button id="matrixLineageClose" type="button" aria-label="Close droplet history">×</button></header>
+                      <div id="matrixLineageList" class="matrix-lineage-list"></div>
+                    </aside>
                     <div id="matrixContextMenu" class="matrix-context-menu" hidden></div>
                     <div id="matrixPaintCursor" class="matrix-paint-cursor" hidden><span aria-hidden="true"></span></div>
                     <canvas id="matrixMinimap" class="matrix-minimap" width="180" height="180" aria-label="Matrix minimap"></canvas>

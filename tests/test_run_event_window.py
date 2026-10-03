@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.recorder import RunRecorder
+from backend.recorder import RunRecorder, read_run_text
 from backend.server import CockpitApp, FRONTEND_OMITTED_EVENT_TYPES
 
 
@@ -32,7 +32,7 @@ def test_long_run_window_keeps_messages_and_compact_photo_history() -> None:
 
         app = object.__new__(CockpitApp)
         app.recorder = recorder
-        app.status = lambda: {"run_id": recorder.run_id}
+        app.status = lambda recorder=None: {"run_id": recorder.run_id}
         app.historical_scene_for_run = lambda _run_id: None
         with patch.object(recorder, "read_temperature_history", return_value={"samples": [{"t": 1}]}):
             payload = app.run_loaded_payload()
@@ -91,3 +91,74 @@ def test_stopped_mcp_exposes_only_current_runs_saved_scene_as_preview() -> None:
             "plan": {"frame_count": 997, "updated_at": created_at - 100},
         }), encoding="utf-8")
         assert app.historical_scene_for_run(app.recorder.run_id) is None
+
+
+def test_run_log_reader_retries_transient_windows_sharing_lock() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "events.jsonl"
+        path.write_text('{"type":"ok"}\n', encoding="utf-8")
+        real_read = path.read_text
+        attempts = 0
+
+        def flaky_read(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                error = PermissionError("sharing violation")
+                error.winerror = 32
+                raise error
+            return real_read(*args, **kwargs)
+
+        with patch("backend.recorder.Path.read_text", autospec=True, side_effect=lambda target, *args, **kwargs: flaky_read(*args, **kwargs)), patch("backend.recorder._is_windows_sharing_lock", return_value=True), patch("backend.recorder.time.sleep") as sleep:
+            assert read_run_text(path) == '{"type":"ok"}\n'
+        assert attempts == 2
+        sleep.assert_called_once_with(0.02)
+
+
+def test_run_summary_cache_reuses_unchanged_log_and_refreshes_after_append() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        recorder = RunRecorder(Path(directory) / "runs")
+        recorder.append("agent_prompt", prompt="Before")
+        original_read = read_run_text
+        reads = []
+
+        def counted_read(path):
+            reads.append(path)
+            return original_read(path)
+
+        with patch("backend.recorder.read_run_text", side_effect=counted_read):
+            first = recorder.list_runs()[0]
+            second = recorder.list_runs()[0]
+            assert first == second
+            assert len(reads) == 1
+            recorder.append("agent_response", text="After")
+            third = recorder.list_runs()[0]
+
+        assert len(reads) == 2
+        assert third["event_count"] == 2
+        assert third["preview"] == "After"
+
+
+def test_run_loaded_payload_stays_on_original_run_during_switch() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        runs_dir = Path(directory) / "runs"
+        first = RunRecorder(runs_dir, name="First")
+        first.append("agent_message", text="First run")
+        second = RunRecorder(runs_dir, name="Second")
+        second.append("agent_message", text="Second run")
+        app = object.__new__(CockpitApp)
+        app.recorder = first
+        app.status = lambda recorder=None: {"run_id": recorder.run_id}
+        app.historical_scene_for_run = lambda _run_id: None
+        original_read = first.read_temperature_history
+
+        def switch_during_read(*args, **kwargs):
+            app.recorder = second
+            return original_read(*args, **kwargs)
+
+        with patch.object(first, "read_temperature_history", side_effect=switch_during_read):
+            payload = app.run_loaded_payload()
+
+        assert payload["status"]["run_id"] == first.run_id
+        assert payload["event_window"]["run_id"] == first.run_id
+        assert [event["text"] for event in payload["events"]] == ["First run"]

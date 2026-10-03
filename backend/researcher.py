@@ -67,7 +67,9 @@ def resolve_settings(raw, base, config):
         raise ValueError("researcher.active_profile must select Claude (anthropic_messages) or Codex (responses)")
     if not active_profile:
         active_profile = config.ai.active_profile if config.ai.active_profile in available else next(
-            (p["id"] for p in profiles if p.get("api_key")), profiles[0]["id"] if profiles else None)
+            (p["id"] for p in profiles if p["id"].lower().endswith("-sol") and p.get("api_key")), None)
+        if not active_profile:
+            active_profile = next((p["id"] for p in profiles if p.get("api_key")), profiles[0]["id"] if profiles else None)
     timeout = int(raw.get("request_timeout_seconds", 7200))
     if timeout < 0:
         raise ValueError("researcher.request_timeout_seconds must be nonnegative (0 means unlimited)")
@@ -162,8 +164,19 @@ class ResearcherBridge:
             else:
                 created = await asyncio.to_thread(self.request, "POST", "/sessions", {"run_id": run_id})
                 session_id = created["session_id"]
+        profile_id = self.settings["active_profile"]
+        ai = getattr(app, "ai", None)
+        if ai is not None:
+            dashboard = ai.status()
+            active = dashboard.get("active_profile")
+            supported = [profile for profile in dashboard.get("profiles", [])
+                         if profile.get("configured") and profile.get("wire_api") in {"responses", "anthropic_messages"}]
+            matching = next((profile for profile in supported if profile.get("id") == active), None)
+            fallback = next((profile for profile in supported
+                             if str(profile.get("id") or "").lower().endswith("-sol")), None)
+            profile_id = (matching or fallback or {}).get("id") or profile_id
         body = {"task_id": uuid.uuid4().hex, "session_id": session_id, "run_id": run_id, "prompt": prompt,
-                "profile_id": self.settings["active_profile"], "permission": self.settings["default_permission"]}
+                "profile_id": profile_id, "permission": self.settings["default_permission"]}
         result = await asyncio.to_thread(self.api, "POST", "/tasks", {}, body)
         await app.record_for_run(run_id, "researcher_task_submitted", **result)
         return {**result, "dashboard_operation": {"event_types": ["researcher_task_finished"], "filter": {"task_id": result["task_id"]},

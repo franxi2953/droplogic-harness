@@ -364,6 +364,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             )
         self.clients: set[Any] = set()
         self.live_clients: set[Any] = set()
+        self.stage_clients: set[Any] = set()
         self._client_send_locks: dict[Any, asyncio.Lock] = {}
         self.now = "Idle"
         self.live: dict[str, Any] = {}
@@ -489,8 +490,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return 30.0
         return DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS
 
-    def status(self) -> dict[str, Any]:
-        recorder = self._selected_recorder
+    def status(self, recorder: RunRecorder | None = None) -> dict[str, Any]:
+        recorder = recorder or self._selected_recorder
         try:
             connection_generation = self.mcp.connection_generation
         except Exception:
@@ -511,7 +512,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "run_id": recorder.run_id,
             "runs": recorder.list_runs(),
             "now": self.now,
-            "goal": self.goal_status(run_id=recorder.run_id),
+            "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder),
             "calibration": self.calibration.state() if self.calibration else {"active": False},
             "mcp": {
                 "running": self.mcp.running,
@@ -644,10 +645,39 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> dict[str, Any] | None:
         if not self.mcp_tool_requires_health(tool, arguments) or not self.mcp.running:
             return None
+        # Live snapshots carry the queue worker summary. A stage move uses the
+        # CRITICAL worker, so pending work in lower-priority queues need not
+        # delay it behind a separate health RPC.
+        live_value = getattr(self, "live", {})
+        live = live_value if isinstance(live_value, dict) else {}
+        runtime = live.get("runtime") if isinstance(live.get("runtime"), dict) else {}
+        system = runtime.get("system") if isinstance(runtime.get("system"), dict) else {}
+        queue = system.get("queue_summary") if isinstance(system.get("queue_summary"), dict) else {}
+        queues = queue.get("queues") if isinstance(queue.get("queues"), dict) else {}
+        critical = queues.get("CRITICAL") if isinstance(queues.get("CRITICAL"), dict) else None
+        updated_at = live.get("updated_at")
+        try:
+            snapshot_age = time.time() - datetime.fromisoformat(str(updated_at).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            snapshot_age = float("inf")
+        try:
+            queue_idle = int(queue.get("pending_commands", 0) or 0) == 0
+        except (TypeError, ValueError, OverflowError):
+            queue_idle = False
+        motion_worker_ready = critical.get("worker_alive") is True if critical is not None else queue_idle
+        if (
+            via == "dashboard_user"
+            and system.get("loaded") is True
+            and (snapshot_age <= 2.0 or tool == "move_stage")
+            and (motion_worker_ready if tool == "move_stage" else queue_idle)
+        ):
+            return None
         health = None
         health_attempts: list[dict[str, Any]] = []
         for attempt, timeout_seconds in enumerate(MCP_HEALTH_CHECK_TIMEOUTS_SECONDS, start=1):
-            health_result = await self.safe_tool("health_check", timeout_seconds=timeout_seconds)
+            health_result = await self.safe_tool(
+                "health_check", {"detail": "guard"}, timeout_seconds=timeout_seconds
+            )
             health = self.normalized_health_payload(health_result)
             attempt_record: dict[str, Any] = {
                 "attempt": attempt,
@@ -1009,16 +1039,31 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         for client in stale:
             self.clients.discard(client)
 
-    async def record(self, event_type: str, **fields: Any) -> dict[str, Any]:
+    async def record(self, event_type: str, *, defer_notifications: bool = False, **fields: Any) -> dict[str, Any]:
         recorder = self.recorder
         fields.setdefault("run_id", recorder.run_id)
         event = recorder.append(event_type, **fields)
+        if defer_notifications:
+            asyncio.create_task(self.notify_recorded_event(recorder, event))
+            return event
+        await self.notify_recorded_event(recorder, event)
+        return event
+
+    async def record_stage_tool_call(self, call_event_id: float, **fields: Any) -> dict[str, Any]:
+        recorder = self.recorder
+        fields.setdefault("run_id", recorder.run_id)
+        event = await asyncio.to_thread(
+            recorder.append, "mcp_tool_call", t=call_event_id, **fields
+        )
+        asyncio.create_task(self.notify_recorded_event(recorder, event))
+        return event
+
+    async def notify_recorded_event(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
         # Do not inject an event from an in-flight agent/background run into a
         # different run currently displayed in the UI.
         if recorder.run_id == self._selected_recorder.run_id:
             await self.broadcast_event(event)
         await self._dispatch_event_wakeups(event)
-        return event
 
     async def record_for_run(self, run_id: str, event_type: str, **fields: Any) -> dict[str, Any]:
         """Record a background event in the run that created the work.
@@ -1031,7 +1076,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         target_recorder = (
             self.recorder
             if target_run_id == self.recorder.run_id
-            else self.recorder.open_run(target_run_id)
+            else self.recorder.open_run(target_run_id, remember_active=False)
         )
         fields.setdefault("run_id", target_run_id)
         event = target_recorder.append(event_type, **fields)
@@ -2047,7 +2092,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         error: str | None = None,
     ) -> None:
         target = self.stage_motion_target_from_arguments(arguments, preset_category=preset_category)
-        actual = self.stage_position_from_result(result) or target
+        actual = self.stage_position_from_result(result)
         if not actual and not error:
             return
         result_payload = compact_tool_payload(result)
@@ -2062,7 +2107,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "call_event_id": call_event_id,
             "target_position": target,
             "actual_position": actual,
-            "position": actual or target,
+            "position": actual,
             "ok": not error and mcp_tool_call_succeeded(result),
         }
         if error:
@@ -2192,9 +2237,24 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         call_event: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload = compact_tool_payload(result)
+        call_at = parse_optional_float((call_event or {}).get("t"))
+        update_result = self.deep_get(payload, "update_result") or self.deep_get(payload, "result.update_result")
+        if isinstance(update_result, dict) and update_result.get("success") is True:
+            enqueued_at = parse_optional_float(update_result.get("enqueued_at"))
+            path = str(update_result.get("key") or "")
+            if enqueued_at is not None and path.startswith("xy_stage.position"):
+                timing: dict[str, Any] = {
+                    "stage_queue_path": path,
+                    "stage_queue_priority": update_result.get("priority"),
+                    "stage_queue_enqueued_at": enqueued_at,
+                }
+                if call_at is not None:
+                    timing["stage_call_to_queue_seconds"] = round(max(0.0, enqueued_at - call_at), 4)
+                return timing
         queue_wait = self.deep_get(payload, "queue_wait") or self.deep_get(payload, "result.queue_wait")
+        critical_queue = self.deep_get(queue_wait, "queues.CRITICAL")
         high_queue = self.deep_get(queue_wait, "queues.HIGH")
-        last_command = self.deep_get(high_queue, "last_command")
+        last_command = self.deep_get(critical_queue, "last_command") or self.deep_get(high_queue, "last_command")
         if not isinstance(last_command, dict):
             return {}
         path = str(last_command.get("path") or "")
@@ -2202,11 +2262,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return {}
         queued_at = parse_optional_float(last_command.get("queued_at"))
         processed_at = parse_optional_float(last_command.get("processed_at"))
-        call_at = parse_optional_float((call_event or {}).get("t"))
         now = time.time()
-        timing: dict[str, Any] = {"stage_queue_path": path}
+        if call_at is not None and (queued_at is None or queued_at < call_at):
+            return {}
+        timing: dict[str, Any] = {"stage_queue_path": path, "stage_queue_priority": last_command.get("priority")}
         if queued_at is not None and call_at is not None:
             timing["stage_call_to_queue_seconds"] = round(max(0.0, queued_at - call_at), 4)
+        if queued_at is not None:
+            timing["stage_queue_enqueued_at"] = queued_at
         if queued_at is not None and processed_at is not None:
             timing["stage_queue_processing_seconds"] = round(max(0.0, processed_at - queued_at), 4)
         if processed_at is not None:
@@ -2216,6 +2279,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     async def handle_ws(self, websocket: Any) -> None:
         self.clients.add(websocket)
         message_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        background_tasks: set[asyncio.Task[Any]] = set()
+
+        def spawn_background(coro: Any) -> None:
+            task = asyncio.create_task(coro)
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
 
         async def process_messages() -> None:
             while True:
@@ -2229,19 +2298,48 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         return
                     event = await self.record("ui_error", level="error", message=str(exc))
                     await self.safe_send(websocket, {"type": "event", "event": event})
+                    if message.get("type") in {"new_run", "select_run"}:
+                        await self.safe_send(websocket, {
+                            "type": "status_error",
+                            "source": "run_history",
+                            "error": str(exc),
+                        })
 
         message_task = asyncio.create_task(process_messages())
         try:
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
-            await self.safe_send(websocket, self.run_loaded_payload())
+            await websocket.send(json.dumps({
+                "type": "status",
+                "status": {
+                    "run_id": self.recorder.run_id,
+                    "now": getattr(self, "now", ""),
+                    "mcp": {"running": bool(getattr(getattr(self, "mcp", None), "running", False))},
+                    "live": {
+                        "has_runtime": bool((self.live or {}).get("runtime")),
+                        "has_state": bool((self.live or {}).get("state")),
+                        "has_scene": bool((self.live or {}).get("scene", {}).get("available")),
+                    },
+                    "loading_dashboard_history": True,
+                },
+            }))
             if self.live:
-                await self.safe_send(websocket, {"type": "live", "live": self.live})
+                asyncio.create_task(self.safe_send(websocket, {"type": "live", "live": self.live}))
 
             async for raw in websocket:
                 try:
                     message = json.loads(raw)
                     if message.get("type") == "get_status":
-                        await self.safe_send(websocket, {"type": "status", "status": self.status()})
+                        spawn_background(self.send_dashboard_status(websocket))
+                    elif message.get("type") == "get_run_loaded":
+                        # History is intentionally lazy; it can contain tens of
+                        # thousands of events and temperature samples.
+                        spawn_background(self.send_initial_dashboard_payload(websocket))
+                    elif (
+                        message.get("type") == "mcp_tool"
+                        and str(message.get("tool") or "").strip() == "move_stage"
+                    ):
+                        # Stage commands are latency critical. Do not queue a
+                        # click behind transcript, snapshot, or planning work.
+                        asyncio.create_task(self.handle_message(websocket, message))
                     else:
                         await message_queue.put(message)
                 except Exception as exc:
@@ -2257,15 +2355,44 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await message_task
             except asyncio.CancelledError:
                 pass
+            if background_tasks:
+                await asyncio.gather(*background_tasks, return_exceptions=True)
             self.clients.discard(websocket)
             getattr(self, "_streamer_snapshot_clients", set()).discard(websocket)
             self._client_send_locks.pop(websocket, None)
 
+    async def send_dashboard_status(self, websocket: Any) -> None:
+        try:
+            status = await asyncio.to_thread(self.status)
+            await self.safe_send(websocket, {"type": "status", "status": status})
+        except Exception as exc:
+            if not websocket_closed_ok(exc):
+                await self.safe_send(websocket, {"type": "status_error", "error": str(exc)})
+
+    async def send_initial_dashboard_payload(self, websocket: Any) -> None:
+        try:
+            payload = await asyncio.to_thread(self.run_loaded_payload)
+            await self.safe_send(websocket, payload)
+        except Exception as exc:
+            if not websocket_closed_ok(exc):
+                await self.safe_send(websocket, {
+                    "type": "status_error",
+                    "source": "run_history",
+                    "error": f"Dashboard history load failed: {exc}",
+                })
+
     async def handle_live_ws(self, websocket: Any) -> None:
+        websocket_path = getattr(websocket, "path", "")
+        if not websocket_path:
+            websocket_path = getattr(getattr(websocket, "request", None), "path", "")
+        if websocket_path == "/stage":
+            await self.handle_stage_ws(websocket)
+            return
         self.live_clients.add(websocket)
         try:
             if self.live:
                 await self.safe_send(websocket, {"type": "live", "live": self.live})
+                await self.send_current_stage_readback(websocket)
             async for raw in websocket:
                 try:
                     message = json.loads(raw)
@@ -2273,11 +2400,32 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     continue
                 if message.get("type") == "get_live" and self.live:
                     await self.safe_send(websocket, {"type": "live", "live": self.live})
+                    await self.send_current_stage_readback(websocket)
         except Exception as exc:
             if not websocket_closed_ok(exc):
                 await self.record("live_ws_error", level="warning", message=str(exc))
         finally:
             self.live_clients.discard(websocket)
+            self._client_send_locks.pop(websocket, None)
+
+    async def handle_stage_ws(self, websocket: Any) -> None:
+        try:
+            await websocket.send('{"type":"stage_capabilities","move_stage":true}')
+            self.stage_clients.add(websocket)
+            async for raw in websocket:
+                try:
+                    message = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("type") == "get_stage":
+                    asyncio.create_task(self.send_current_stage_readback(websocket))
+                elif message.get("type") == "mcp_tool" and message.get("tool") == "move_stage":
+                    asyncio.create_task(self.handle_message(websocket, message))
+        except Exception as exc:
+            if not websocket_closed_ok(exc):
+                await self.record("stage_ws_error", level="warning", message=str(exc))
+        finally:
+            self.stage_clients.discard(websocket)
             self._client_send_locks.pop(websocket, None)
 
     async def run_background_dashboard_message(self, websocket: Any, message: dict[str, Any]) -> None:
@@ -2593,6 +2741,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "mcp_tool":
+            received_at = time.perf_counter()
             tool = str(message.get("tool", "")).strip()
             arguments = message.get("arguments") or {}
             actual_tool = tool
@@ -2602,13 +2751,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 actual_tool = "start_temperature_routine"
                 actual_arguments = self.temperature_hold_as_routine_arguments(arguments)
                 routed_tool = True
-            event = await self.record(
-                "mcp_tool_call",
-                tool=tool,
-                arguments=arguments,
-                via="dashboard_user",
-                called_by_user=True,
-                tool_invocation_origin="dashboard_user",
+            stage_command = actual_tool == "move_stage"
+            call_fields = {
+                "tool": tool,
+                "arguments": arguments,
+                "via": "dashboard_user",
+                "called_by_user": True,
+                "tool_invocation_origin": "dashboard_user",
                 **(
                     {
                         "dashboard_actual_tool": actual_tool,
@@ -2617,8 +2766,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if routed_tool
                     else {}
                 ),
-            )
+            }
+            stage_call_task = None
+            if stage_command:
+                event = {"t": time.time()}
+                stage_call_task = asyncio.create_task(
+                    self.record_stage_tool_call(event["t"], **call_fields)
+                )
+            else:
+                event = await self.record("mcp_tool_call", **call_fields)
             stage_motion_invoked = False
+            mcp_started_at = None
+            if stage_command:
+                self._stage_command_inflight = True
             try:
                 mcp_auto_started = await self.ensure_mcp_started_for_tool(
                     via="dashboard_user",
@@ -2638,11 +2798,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         mcp_timing = {}
                     else:
                         if actual_tool == "move_stage":
-                            await self.broadcast_stage_motion_start(
+                            asyncio.create_task(self.broadcast_stage_motion_start(
                                 actual_arguments,
                                 source="dashboard_user",
                                 call_event_id=event.get("t"),
-                            )
+                            ))
                             stage_motion_invoked = True
                         if actual_tool == "verify_droplets":
                             result, mcp_timing = await self.call_verify_droplets_observed_timed(
@@ -2651,6 +2811,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                 call_event_id=event.get("t"),
                             )
                         else:
+                            mcp_started_at = time.perf_counter()
                             result, mcp_timing = await self._call_mcp_timed_with_initialization_progress(
                                 actual_tool,
                                 actual_arguments,
@@ -2701,7 +2862,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     **tool_context_metrics(event_result),
                 }
                 if dashboard_timing:
+                    if stage_command and mcp_started_at is not None:
+                        dashboard_timing["stage_pre_mcp_seconds"] = round(
+                            max(0.0, mcp_started_at - received_at), 4
+                        )
                     result_fields["dashboard_timing"] = dashboard_timing
+                if stage_call_task is not None:
+                    try:
+                        event = await stage_call_task
+                    except Exception as record_error:
+                        result_fields["call_record_error"] = str(record_error)
                 result_event = await self.record(
                     "mcp_tool_result",
                     **result_fields,
@@ -2717,6 +2887,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     json.dumps({"type": "tool_result", "event": result_event, "result": event_result})
                 )
             except Exception as exc:
+                call_record_error = None
+                if stage_call_task is not None:
+                    try:
+                        event = await stage_call_task
+                    except Exception as record_error:
+                        call_record_error = str(record_error)
                 if actual_tool == "move_stage" and stage_motion_invoked:
                     await self.broadcast_stage_motion_end(
                         actual_arguments,
@@ -2734,6 +2910,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="dashboard_user",
                     called_by_user=True,
                     tool_invocation_origin="dashboard_user",
+                    **({"call_record_error": call_record_error} if call_record_error else {}),
                     **(
                         {
                             "dashboard_actual_tool": actual_tool,
@@ -2746,7 +2923,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await websocket.send(
                     json.dumps({"type": "tool_result", "event": result_event, "result": {"error": str(exc)}})
                 )
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            if stage_command:
+                self._stage_command_inflight = False
+            else:
+                await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
 
         if msg_type == "transcribe_audio":
@@ -4016,8 +4196,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             parsed = default
         return max(minimum, min(maximum, parsed))
 
-    def goal_status(self, run_id: str | None = None) -> dict[str, Any]:
-        recorder = self.recorder
+    def goal_status(self, run_id: str | None = None, recorder: RunRecorder | None = None) -> dict[str, Any]:
+        recorder = recorder or self.recorder
         target_run_id = str(run_id or recorder.run_id)
         return goal_status_from_events(
             recorder.events_for_run(target_run_id),
@@ -4487,7 +4667,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "run_id": run_id,
             }
         )
-        await self.record(
+        await self.record_for_run(
+            run_id,
             "agent_queued",
             prompt=prompt,
             queued_run_id=run_id,
@@ -4547,7 +4728,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         agent_recorder = (
             self._selected_recorder
             if target_run_id == self._selected_recorder.run_id
-            else self._selected_recorder.open_run(target_run_id)
+            else self._selected_recorder.open_run(target_run_id, remember_active=False)
         )
         recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
@@ -5203,7 +5384,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.broadcast_json({"type": "status", "status": self.status()})
 
     def _auxiliary_values(self, run_id: str) -> dict[str, str]:
-        run_dir = self._selected_recorder.open_run(run_id).run_dir
+        run_dir = self._selected_recorder.open_run(run_id, remember_active=False).run_dir
         report_dir = run_dir / "artifacts" / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
         return {
@@ -5999,8 +6180,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
         await self.broadcast_to_clients(self.clients, payload, timeout_seconds=5.0)
 
-    async def broadcast_live_json(self, payload: dict[str, Any]) -> None:
-        await self.broadcast_to_clients(self.live_clients, payload, timeout_seconds=1.0)
+    async def broadcast_live_json(self, payload: dict[str, Any], timeout_seconds: float = 1.0) -> None:
+        await self.broadcast_to_clients(self.live_clients, payload, timeout_seconds=timeout_seconds)
+
+    async def broadcast_stage_json(self, payload: dict[str, Any], timeout_seconds: float = 0.015) -> None:
+        await self.broadcast_to_clients(self.stage_clients, payload, timeout_seconds=timeout_seconds)
 
     async def broadcast_realtime_json(self, payload: dict[str, Any]) -> None:
         await asyncio.gather(
@@ -6014,10 +6198,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         payload: dict[str, Any],
         timeout_seconds: float = 5.0,
     ) -> None:
-        message = json.dumps(payload, ensure_ascii=True)
         snapshot = list(clients)
         if not snapshot:
             return
+        if payload.get("type") in {"live", "live_scene", "live_frame"}:
+            chunks: list[str] = []
+            next_yield = time.perf_counter() + 0.004
+            for index, chunk in enumerate(json.JSONEncoder(ensure_ascii=True).iterencode(payload)):
+                chunks.append(chunk)
+                if index % 64 == 0 and time.perf_counter() >= next_yield:
+                    await asyncio.sleep(0)
+                    next_yield = time.perf_counter() + 0.004
+            message = "".join(chunks)
+        else:
+            message = json.dumps(payload, ensure_ascii=True)
 
         async def send_one(client: Any) -> Any | None:
             try:
@@ -6031,14 +6225,23 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             clients.discard(client)
             self._client_send_locks.pop(client, None)
 
-    async def safe_send(self, websocket: Any, payload: dict[str, Any]) -> None:
+    async def safe_send(
+        self,
+        websocket: Any,
+        payload: dict[str, Any],
+        timeout_seconds: float | None = None,
+    ) -> None:
         # Event wakeups may outlive the browser connection that armed them.
         # The agent still runs and its append-only events remain observable to
         # a later dashboard connection, so there is simply no socket to notify.
         if websocket is None:
             return
         try:
-            await self.send_text(websocket, json.dumps(payload, ensure_ascii=True), timeout_seconds=None)
+            await self.send_text(
+                websocket,
+                json.dumps(payload, ensure_ascii=True),
+                timeout_seconds=timeout_seconds,
+            )
         except Exception as exc:
             if not websocket_closed_ok(exc):
                 raise
@@ -6048,46 +6251,50 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if lock is None:
             lock = asyncio.Lock()
             self._client_send_locks[websocket] = lock
-        async with lock:
-            if timeout_seconds is None:
+        async def send_locked() -> None:
+            async with lock:
                 await websocket.send(message)
-            else:
-                await asyncio.wait_for(websocket.send(message), timeout=max(0.05, float(timeout_seconds)))
+
+        if timeout_seconds is None:
+            await send_locked()
+        else:
+            await asyncio.wait_for(send_locked(), timeout=max(0.001, float(timeout_seconds)))
 
     async def broadcast_run_loaded(self) -> None:
         await self.broadcast_json(self.run_loaded_payload())
 
     def run_loaded_payload(self) -> dict[str, Any]:
-        temperature_history = self.recorder.read_temperature_history(
-            self.recorder.run_id,
+        recorder = self._selected_recorder
+        temperature_history = recorder.read_temperature_history(
+            recorder.run_id,
             max_samples=60000,
         )
         if not temperature_history.get("samples"):
-            all_events = self.recorder.events_for_run(self.recorder.run_id)
-            self.recorder.ensure_temperature_history_from_events(all_events)
-            temperature_history = self.recorder.read_temperature_history(
-                self.recorder.run_id,
+            all_events = recorder.events_for_run(recorder.run_id)
+            recorder.ensure_temperature_history_from_events(all_events)
+            temperature_history = recorder.read_temperature_history(
+                recorder.run_id,
                 max_samples=60000,
             )
-        window = self.recorder.event_window_for_run(
-            self.recorder.run_id,
+        window = recorder.event_window_for_run(
+            recorder.run_id,
             limit=RUN_EVENT_WINDOW_LIMIT,
             omit_types=FRONTEND_OMITTED_EVENT_TYPES,
         )
         window["events"] = attach_saved_model_contexts(
             window["events"],
-            self.recorder.run_dir,
+            recorder.run_dir,
         )
-        historical_scene = self.historical_scene_for_run(self.recorder.run_id)
+        historical_scene = self.historical_scene_for_run(recorder.run_id)
         return {
             "type": "run_loaded",
-            "status": self.status(),
+            "status": self.status(recorder=recorder),
             "events": window["events"],
             "event_window": window["meta"],
-            "timeline_photo_events": self.recorder.timeline_photo_events_for_run(self.recorder.run_id),
+            "timeline_photo_events": recorder.timeline_photo_events_for_run(recorder.run_id),
             "temperature_history": temperature_history,
             "historical_scene": historical_scene,
-            "runs": self.recorder.list_runs(),
+            "runs": recorder.list_runs(),
         }
 
     def historical_scene_for_run(self, run_id: str) -> dict[str, Any] | None:

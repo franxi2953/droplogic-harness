@@ -27,6 +27,7 @@ from .context_builder import (
     compact_value,
     encoded_json_length,
     stale_state_snapshot_indices,
+    unwrap_tool_result,
 )
 
 
@@ -1231,7 +1232,7 @@ class AiProvider:
                 )
                 result, attachments = pop_model_attachments(result)
                 compacted_result = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, round_tool_output_chars),
+                    compact_chat_tool_result(result, round_tool_output_chars, tool=name),
                     current,
                     name,
                     conversation_turn=conversation_turn,
@@ -1488,7 +1489,7 @@ class AiProvider:
                 )
                 result, _attachments = pop_model_attachments(result)
                 compacted_result = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                    compact_chat_tool_result(result, round_tool_output_chars, tool=name), current, name
                 )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 messages.append(
@@ -1700,7 +1701,7 @@ class AiProvider:
                 )
                 result, _attachments = pop_model_attachments(result)
                 compacted_result = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, round_tool_output_chars), current, name
+                    compact_chat_tool_result(result, round_tool_output_chars, tool=name), current, name
                 )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 tool_results.append(
@@ -2037,7 +2038,7 @@ class AiProvider:
                            else build_authoritative_current_state(state_events))
                 result, _attachments = pop_model_attachments(result)
                 compacted = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, output_limit),
+                    compact_chat_tool_result(result, output_limit, tool=name),
                     current,
                     name,
                     conversation_turn=conversation_turn,
@@ -4410,13 +4411,46 @@ def chat_assistant_message(data: dict[str, Any]) -> dict[str, Any]:
     return assistant
 
 
-def compact_chat_tool_result(result: Any, max_chars: int) -> Any:
+def compact_chat_tool_result(result: Any, max_chars: int, *, tool: str = "") -> Any:
     if encoded_json_length(result) <= max_chars:
         return result
+    if tool in {"droplets_summary", "droplet_info"}:
+        droplet_result = compact_droplet_tool_result(result, max_chars, tool)
+        if droplet_result is not None:
+            return droplet_result
     compacted, _details = compact_tool_output_for_model("chat_tool_result", result, max_chars=max_chars)
     if encoded_json_length(compacted) <= max_chars:
         return compacted
     return force_compact_tool_output("chat_tool_result", compacted, max_chars=max_chars)
+
+
+def compact_droplet_tool_result(result: Any, max_chars: int, tool: str) -> dict[str, Any] | None:
+    """Keep exact IDs when the MCP envelope duplicates a large registry result."""
+    payload = unwrap_tool_result(result)
+    if not isinstance(payload, dict) or payload.get("isError") or payload.get("error"):
+        return None
+    if encoded_json_length(payload) <= max_chars:
+        return payload
+    if tool != "droplets_summary" or not isinstance(payload.get("droplets"), list):
+        return None
+    entries = payload["droplets"]
+    active_ids = payload.get("active_droplet_ids")
+    if not isinstance(active_ids, list):
+        return None
+    compact = {
+        "_compacted_for_model": True,
+        "tool": tool,
+        "total_droplets": payload.get("total_droplets"),
+        "active_droplet_ids": active_ids,
+        "returned_count": payload.get("returned_count", len(entries)),
+        "droplet_details_omitted": len(entries),
+        "next": "Use droplet_info(droplet_id=...) or droplets_summary(droplet_ids=[...]) for details.",
+    }
+    if isinstance(payload.get("missing_droplet_ids"), list):
+        compact["missing_droplet_ids"] = payload["missing_droplet_ids"]
+    if encoded_json_length(compact) > max_chars:
+        return None
+    return compact
 
 
 def active_tool_output_chars(max_chars: int, batch_size: int) -> int:

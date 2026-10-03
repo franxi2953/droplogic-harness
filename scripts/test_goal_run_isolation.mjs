@@ -59,8 +59,9 @@ page.on("pageerror", (error) => errors.push(String(error)));
 await page.addInitScript(({ oldRunId, newRunId, oldObjective }) => {
   class FakeWebSocket {
     static OPEN = 1;
-    constructor() {
+    constructor(url) {
       this.readyState = FakeWebSocket.OPEN;
+      if (url.endsWith("/ws")) window.__mainSocket = this;
       queueMicrotask(() => this.onopen?.());
     }
     send(raw) {
@@ -117,7 +118,25 @@ await page.addInitScript(({ oldRunId, newRunId, oldObjective }) => {
 await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "domcontentloaded" });
 await page.waitForFunction(() => window.__sentMessages?.some((message) => message.type === "get_status"));
 
+await page.evaluate(() => {
+  window.__mainSocket.onmessage({ data: JSON.stringify({
+    type: "run_loaded",
+    status: window.__status,
+    runs: [],
+    events: [{ type: "agent_message", text: "Old conversation marker", run_id: "run-old", t: 1 }],
+    event_window: {},
+    temperature_history: { samples: [] },
+  }) });
+});
+assert.equal(await page.locator("#conversation").innerText().then((text) => text.includes("Old conversation marker")), true);
 await page.locator("#newRun").click();
+assert.equal(await page.locator("#conversation").innerText().then((text) => text.includes("Old conversation marker")), false);
+await page.evaluate(() => {
+  const deliver = (payload) => window.__mainSocket.onmessage({ data: JSON.stringify(payload) });
+  deliver({ type: "event", event: { type: "ui_error", message: "Unrelated error", run_id: "run-old" } });
+  deliver({ type: "run_loaded", status: window.__status, runs: [], events: [{ type: "agent_message", text: "Old conversation marker", t: 1 }] });
+});
+assert.equal(await page.locator("#conversation").innerText().then((text) => text.includes("Loading conversation")), true);
 await page.locator("#setGoal").click();
 const staleGoalMessages = await page.evaluate(() => (
   window.__sentMessages.filter((message) => message.type === "goal_set")

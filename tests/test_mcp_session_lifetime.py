@@ -7,10 +7,54 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend import mcp_client as mcp_client_module
-from backend.mcp_client import McpStdioClient
+from backend.mcp_client import McpStdioClient, PriorityMcpLock
+
+
+class PriorityMcpLockTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_call_runs_before_waiting_normal_calls(self):
+        lock = PriorityMcpLock()
+        order = []
+        async with lock.priority(10):
+            async def call(label, priority):
+                async with lock.priority(priority):
+                    order.append(label)
+            normal = asyncio.create_task(call("normal", 10))
+            await asyncio.sleep(0)
+            stage = asyncio.create_task(call("stage", 0))
+            await asyncio.sleep(0)
+        await asyncio.gather(normal, stage)
+        self.assertEqual(order, ["stage", "normal"])
+
+    async def test_cancelled_waiter_does_not_hold_queue(self):
+        lock = PriorityMcpLock()
+        async with lock.priority(10):
+            waiter = asyncio.create_task(lock.priority(0).__aenter__())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+        async with asyncio.timeout(1):
+            async with lock.priority(10):
+                pass
 
 
 class SessionLifetimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_move_does_not_wait_for_output_configuration(self):
+        calls = []
+
+        class Session:
+            async def call_tool(self, name, arguments, **kwargs):
+                calls.append(name)
+                return {"ok": True}
+
+        client = McpStdioClient("unused", [])
+        client._session = Session()
+        client.run_output_provider = lambda: ("captures", "logs")
+        await client.call_tool("move_stage", {"position": {"X": 10}})
+        self.assertEqual(calls, ["move_stage"])
+        await client.call_tool("executor_status")
+        self.assertEqual(calls, ["move_stage", "configure_run_output", "executor_status"])
+
     @unittest.skipIf(
         mcp_client_module.StdioServerParameters is object,
         "The real MCP SDK is not installed in this test environment.",
