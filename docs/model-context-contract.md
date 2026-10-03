@@ -136,3 +136,5 @@ active. Model requests, captures, usage and retry attempts remain recorded.
   }
 }
 ```
+
+`PENDING_OBJECTIVE.status` is `active` only for an explicit dashboard goal. A one-off chat prompt uses `request` and does not require `dashboard_complete_goal` or a goal handoff to finish the turn.

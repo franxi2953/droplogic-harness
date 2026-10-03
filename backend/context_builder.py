@@ -352,8 +352,11 @@ def build_authoritative_current_state(
             or isinstance(run_start_event.get("result"), dict)
         )
     )
+    objective_status = "not_provided"
+    if objective:
+        objective_status = "active" if objective_source == "active_goal" else "request"
     pending_objective = {
-        "status": "active" if objective else "not_provided",
+        "status": objective_status,
         "source": objective_source if objective else None,
         "objective": str(objective).strip() if objective else None,
         "completion_rule": (

@@ -10,9 +10,29 @@ sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
 
 from backend.ai_provider import AiProvider
 from backend.config import AiConfig
+from backend.context_builder import build_authoritative_current_state
 
 
 class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_request_without_goal_does_not_require_goal_completion(self) -> None:
+        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        attempts = []
+        events = [{"type": "agent_prompt", "prompt": "Validate droplet 24"}]
+
+        async def one(*args, **kwargs):
+            attempts.append(1)
+            return {"text": "Droplet 24 is not visually confirmed."}
+
+        provider._ask_with_tools_once = one
+        result = await provider.ask_with_tools(
+            "Validate droplet 24", events, [], None,
+            current_state_provider=lambda: build_authoritative_current_state(
+                events, objective="Validate droplet 24", objective_source="current_user_request"),
+        )
+        self.assertEqual(result["text"], "Droplet 24 is not visually confirmed.")
+        self.assertEqual(result["semantic_retries"], 0)
+        self.assertEqual(len(attempts), 1)
+
     async def test_handoff_stops_before_later_physical_calls_in_every_transport(self) -> None:
         for transport in ("responses", "chat_completions", "anthropic_messages"):
             with self.subTest(transport=transport):

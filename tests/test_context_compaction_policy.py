@@ -163,6 +163,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
 
         self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_continuation")
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
+        self.assertEqual(current["PENDING_OBJECTIVE"]["status"], "request")
+        self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "current_user_request")
         self.assertIn("run_execution_rule", current["PENDING_OBJECTIVE"])
 
     def test_droplet_names_stay_in_state_but_descriptions_require_targeted_detail(self) -> None:
@@ -423,6 +425,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")
+        self.assertEqual(current["PENDING_OBJECTIVE"]["status"], "active")
 
     def test_completed_steps_are_bounded_chronological_and_evidence_backed(self) -> None:
         events = []
