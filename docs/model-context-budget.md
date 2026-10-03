@@ -84,3 +84,15 @@ request.
 Narrative checkpoint calls now also emit `agent_model_response`, with
 `usage_purpose=context_summary`, raw usage and a reference to their exact request.
 They count towards run consumption but do not update the agent's guide selection.
+
+The persistent checkpoint summarizes selected historical evidence in chronological
+blocks. Each request carries at most about 24,000 serialized characters, including
+up to 8,000 characters of the prior six-section memory. The sections are objective
+and success criteria, confirmed progress and decisions, blockers and unresolved
+questions, next actions, artifacts and locations, and user preferences and
+constraints. Repeated telemetry and status queries are omitted or counted;
+failures and confirmed outcomes remain. Pinned instructions, selected temporary
+guides, and current hardware state are supplied through their own context paths,
+not recopied into narrative memory. The checkpoint advances only after every
+block returns all six sections successfully. The chart shows these billable calls
+as separate vertical compaction markers with links to their saved requests.

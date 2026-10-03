@@ -2909,12 +2909,16 @@ function formatTokenCount(value) {
 function renderTokenAnalytics() {
   renderContextCaptureControl();
   const samples = tokenSamples();
+  const agentSamples = samples.filter((sample) => !sample.isContextSummary);
+  const summaryCount = samples.length - agentSamples.length;
   const totalInput = samples.reduce((sum, sample) => sum + sample.inputTokens, 0);
   const totalOutput = samples.reduce((sum, sample) => sum + sample.outputTokens, 0);
   const totalImages = samples.reduce((sum, sample) => sum + sample.images, 0);
-  const meanInput = samples.length ? totalInput / samples.length : 0;
-  const last = samples[samples.length - 1];
-  setText("tokenSummary", samples.length ? `${samples.length} model calls` : "waiting");
+  const meanInput = agentSamples.length
+    ? agentSamples.reduce((sum, sample) => sum + sample.inputTokens, 0) / agentSamples.length : 0;
+  const last = agentSamples[agentSamples.length - 1];
+  setText("tokenSummary", samples.length
+    ? `${agentSamples.length} model calls${summaryCount ? ` · ${summaryCount} compactions` : ""}` : "waiting");
   setText("tokensTotal", samples.length ? `${formatTokenCount(totalInput)} tk` : "-");
   setText("tokensMean", samples.length ? `${formatTokenCount(meanInput)} tk` : "-");
   setText("tokensLast", last ? `${formatTokenCount(last.inputTokens)} tk` : "-");
@@ -2962,6 +2966,11 @@ function tokenSamples() {
         contextCapture: event.context_capture && typeof event.context_capture === "object"
           ? event.context_capture
           : null,
+        isContextSummary: event.usage_purpose === "context_summary",
+        summaryChunkIndex: Number.isFinite(Number(event.context_summary_chunk_index))
+          ? Number(event.context_summary_chunk_index) : null,
+        summaryChunkCount: Number.isFinite(Number(event.context_summary_chunk_count))
+          ? Number(event.context_summary_chunk_count) : null,
         estimated: event.input_tokens === undefined || event.input_tokens === null,
         ts: event.ts || "",
       };
@@ -2980,18 +2989,10 @@ function renderTokenContextChart(samples, totalOutput) {
     return;
   }
 
-  const points = [];
-  let running = 0;
-  for (const [index, sample] of samples.entries()) {
-    running += sample.inputTokens;
-    const windowStart = Math.max(0, index - 4);
-    const windowSamples = samples.slice(windowStart, index + 1);
-    const mean5 = windowSamples.reduce((sum, item) => sum + item.inputTokens, 0) / windowSamples.length;
-    points.push({ ...sample, cumulative: running, mean5 });
-  }
+  const points = tokenChartPoints(samples);
   const series = tokenChartSeries(points);
   const visibleSeries = series.filter((item) => state.tokenChartLines[item.id] !== false);
-  const max = Math.max(...visibleSeries.flatMap((item) => item.points.map((point) => point.value)), 1);
+  const max = Math.max(...visibleSeries.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), 1);
   const plot = chartPlotArea(width, height);
   const drawnByIndex = new Map();
   for (const serie of visibleSeries) {
@@ -2999,11 +3000,17 @@ function renderTokenContextChart(samples, totalOutput) {
     ctx.lineWidth = serie.id === "request" ? 2.2 : 1.7;
     ctx.setLineDash(serie.dash || []);
     ctx.beginPath();
+    let segmentOpen = false;
     serie.points.forEach((point, index) => {
-      const x = plot.x + (serie.points.length === 1 ? plot.w / 2 : (index / (serie.points.length - 1)) * plot.w);
+      if (!Number.isFinite(point.value)) {
+        segmentOpen = false;
+        return;
+      }
+      const x = tokenChartX(index, serie.points.length, plot);
       const y = plot.y + plot.h - (point.value / max) * plot.h;
-      if (index === 0) ctx.moveTo(x, y);
+      if (!segmentOpen) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
+      segmentOpen = true;
       if (!drawnByIndex.has(index)) drawnByIndex.set(index, { x, sample: point.sample, values: [] });
       drawnByIndex.get(index).values.push({ ...serie, value: point.value, y });
     });
@@ -3020,12 +3027,51 @@ function renderTokenContextChart(samples, totalOutput) {
     ctx.arc(point.x, y, point.sample.images > 0 ? 4 : 3, 0, Math.PI * 2);
     ctx.fill();
   }
-  const hover = nearestTokenPoint(canvas, [...drawnByIndex.values()]);
+  const markers = points.flatMap((sample, index) => {
+    if (!sample.isContextSummary) return [];
+    const x = tokenChartX(index, points.length, plot);
+    ctx.strokeStyle = "rgba(255, 159, 10, 0.72)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x, plot.y + 7);
+    ctx.lineTo(x, plot.y + plot.h);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#ff9f0a";
+    ctx.beginPath();
+    ctx.arc(x, plot.y + 6, 4, 0, Math.PI * 2);
+    ctx.fill();
+    return [{ x, sample, values: [], marker: true, markerY: plot.y + 6 }];
+  });
+  const hover = nearestTokenPoint(canvas, [...drawnByIndex.values(), ...markers]);
   if (hover) drawTokenTooltip(ctx, canvas, hover, width, height);
   ctx.fillStyle = "#a1a1a6";
   ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI";
   ctx.fillText(`${formatTokenCount(max)} input tk/request`, 10, 15);
   ctx.fillText(`${formatTokenCount(totalOutput)} output tk total`, 10, height - 8);
+}
+
+function tokenChartPoints(samples) {
+  let running = 0;
+  const normal = [];
+  return samples.map((sample) => {
+    if (!sample.isContextSummary) {
+      running += sample.inputTokens;
+      normal.push(sample);
+    }
+    const windowSamples = normal.slice(-5);
+    return {
+      ...sample,
+      cumulative: running,
+      mean5: windowSamples.length
+        ? windowSamples.reduce((sum, item) => sum + item.inputTokens, 0) / windowSamples.length : 0,
+    };
+  });
+}
+
+function tokenChartX(index, count, plot) {
+  return plot.x + (count === 1 ? plot.w / 2 : (index / (count - 1)) * plot.w);
 }
 
 function tokenChartSeries(points) {
@@ -3034,21 +3080,21 @@ function tokenChartSeries(points) {
       id: "request",
       label: "context/request",
       color: "#64d2ff",
-      points: points.map((sample) => ({ sample, value: sample.inputTokens })),
+      points: points.map((sample) => ({ sample, value: sample.isContextSummary ? null : sample.inputTokens })),
     },
     {
       id: "cumulative",
       label: "total sent",
       color: "#bf5af2",
       dash: [5, 4],
-      points: points.map((sample) => ({ sample, value: sample.cumulative })),
+      points: points.map((sample) => ({ sample, value: sample.isContextSummary ? null : sample.cumulative })),
     },
     {
       id: "mean5",
       label: "last 5 mean",
       color: "#30d158",
       dash: [2, 4],
-      points: points.map((sample) => ({ sample, value: sample.mean5 })),
+      points: points.map((sample) => ({ sample, value: sample.isContextSummary ? null : sample.mean5 })),
     },
   ];
 }
@@ -3347,7 +3393,7 @@ function nearestTokenPoint(canvas, points) {
   let best = null;
   let bestDistance = Infinity;
   for (const point of points) {
-    const nearestY = point.values.reduce((current, item) => {
+    const nearestY = point.marker ? point.markerY : point.values.reduce((current, item) => {
       if (current === null) return item.y;
       return Math.abs(item.y - y) < Math.abs(current - y) ? item.y : current;
     }, null);
@@ -3357,25 +3403,25 @@ function nearestTokenPoint(canvas, points) {
       bestDistance = distance;
     }
   }
-  return bestDistance <= 38 ? best : null;
+  return bestDistance <= (best?.marker ? 12 : 38) ? best : null;
 }
 
 function drawTokenTooltip(ctx, canvas, point, width, height) {
   const sample = point.sample;
-  ctx.strokeStyle = "rgba(100, 210, 255, 0.4)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(point.x, 14);
-  ctx.lineTo(point.x, height - 16);
-  ctx.stroke();
-  const lines = [
-    `call ${sample.index + 1}${sample.round !== undefined ? ` / round ${sample.round}` : ""}`,
-    ...point.values.map((item) => `${item.label}: ${formatTokenCount(item.value)} tk${sample.estimated && item.id === "request" ? "~" : ""}`),
-    `output: ${formatTokenCount(sample.outputTokens)} tk${sample.images ? ` / ${sample.images} img` : ""}`,
-    ...(sample.guidePaths.length
-      ? sample.guidePaths.map((path) => `guide: ${String(path).split("/").pop()}`)
-      : ["guides: none"]),
-  ];
+  const lines = point.marker
+    ? [
+      `context compaction${sample.summaryChunkCount ? ` · block ${sample.summaryChunkIndex + 1}/${sample.summaryChunkCount}` : ""}`,
+      `input: ${formatTokenCount(sample.inputTokens)} tk`,
+      `output: ${formatTokenCount(sample.outputTokens)} tk`,
+    ]
+    : [
+      `call ${sample.index + 1}${sample.round !== undefined ? ` / round ${sample.round}` : ""}`,
+      ...point.values.map((item) => `${item.label}: ${formatTokenCount(item.value)} tk${sample.estimated && item.id === "request" ? "~" : ""}`),
+      `output: ${formatTokenCount(sample.outputTokens)} tk${sample.images ? ` / ${sample.images} img` : ""}`,
+      ...(sample.guidePaths.length
+        ? sample.guidePaths.map((path) => `guide: ${String(path).split("/").pop()}`)
+        : ["guides: none"]),
+    ];
   const capture = sample.contextCapture;
   if (capture?.artifact_path) {
     lines.push(`saved context: ${formatByteCount(capture.bytes)}`);
@@ -3385,16 +3431,26 @@ function drawTokenTooltip(ctx, canvas, point, width, height) {
       .filter(Boolean)
       .slice(0, 2);
     if (preview.length) lines.push(...preview.map((line) => `› ${line}`));
-    lines.push("click point to open full context");
+    lines.push("click to open full context");
   } else {
     lines.push("full context not saved");
   }
-  const anchorY = point.values.find((item) => item.id === "request")?.y ?? point.values[0]?.y ?? height / 2;
-  for (const item of point.values) {
-    ctx.fillStyle = item.color;
+  const anchorY = point.marker
+    ? point.markerY
+    : point.values.find((item) => item.id === "request")?.y ?? point.values[0]?.y ?? height / 2;
+  if (!point.marker) {
+    ctx.strokeStyle = "rgba(100, 210, 255, 0.4)";
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(point.x, item.y, 4, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(point.x, 14);
+    ctx.lineTo(point.x, height - 16);
+    ctx.stroke();
+    for (const item of point.values) {
+      ctx.fillStyle = item.color;
+      ctx.beginPath();
+      ctx.arc(point.x, item.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   drawCanvasTooltip(ctx, lines, point.x + 10, anchorY - 50, width, height);
 }
@@ -3777,28 +3833,20 @@ function nearestTokenPointAtEvent(event) {
   if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
   state.tokenChartHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  const samples = tokenSamples();
-  const points = [];
-  let running = 0;
-  for (const [index, sample] of samples.entries()) {
-    running += sample.inputTokens;
-    const windowSamples = samples.slice(Math.max(0, index - 4), index + 1);
-    const mean5 = windowSamples.reduce((sum, item) => sum + item.inputTokens, 0) / windowSamples.length;
-    points.push({ ...sample, cumulative: running, mean5 });
-  }
+  const points = tokenChartPoints(tokenSamples());
   const series = tokenChartSeries(points).filter((item) => state.tokenChartLines[item.id] !== false);
-  const max = Math.max(...series.flatMap((item) => item.points.map((point) => point.value)), 1);
+  const max = Math.max(...series.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), 1);
   const plot = chartPlotArea(Math.round(rect.width || canvas.width), Math.round(rect.height || canvas.height));
   const drawn = points.map((sample, index) => {
-    const values = series.map((serie) => {
-      const value = serie.points[index]?.value ?? 0;
-      return { y: plot.y + plot.h - (value / max) * plot.h };
+    const x = tokenChartX(index, points.length, plot);
+    if (sample.isContextSummary) return { sample, x, values: [], marker: true, markerY: plot.y + 6 };
+    const values = series.flatMap((serie) => {
+      const value = serie.points[index]?.value;
+      return Number.isFinite(value)
+        ? [{ id: serie.id, label: serie.label, value, y: plot.y + plot.h - (value / max) * plot.h }]
+        : [];
     });
-    return {
-      sample,
-      x: plot.x + (points.length === 1 ? plot.w / 2 : (index / (points.length - 1)) * plot.w),
-      values,
-    };
+    return { sample, x, values };
   });
   return nearestTokenPoint(canvas, drawn);
 }
@@ -4078,6 +4126,8 @@ function renderContextInspector(value) {
   root.replaceChildren();
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const keys = Object.keys(value);
+    const guideText = extractContextGuideText(value);
+    if (guideText) keys.unshift("turn_scoped_guides");
     const tabs = document.createElement("div");
     tabs.className = "context-section-tabs";
     const panels = document.createElement("div");
@@ -4086,7 +4136,8 @@ function renderContextInspector(value) {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
-      appendContextLabelWithSize(tab, contextLabel(key), value[key]);
+      const sectionValue = key === "turn_scoped_guides" ? guideText : value[key];
+      appendContextLabelWithSize(tab, contextLabel(key), sectionValue);
       tab.dataset.section = key;
       tab.title = `${key} · ${contextValueType(value[key])}`;
       tab.addEventListener("click", () => {
@@ -4098,7 +4149,9 @@ function renderContextInspector(value) {
       panel.className = "context-section-panel";
       panel.dataset.section = key;
       panel.hidden = index !== 0;
-      renderContextValue(value[key], panel, 0, key);
+      if (key === "instructions") renderInstructionSections(value[key], panel);
+      else if (key === "turn_scoped_guides") renderGuideInspector(guideText, panel);
+      else renderContextValue(sectionValue, panel, 0, key);
       panels.append(panel);
     });
     root.append(tabs, panels);
@@ -6253,6 +6306,76 @@ function renderLiveOnly(options = {}) {
   setText("liveState", state.live?.updated_at || state.status?.live?.updated_at || "-");
   setText("liveStateAdvanced", state.live?.updated_at || state.status?.live?.updated_at || "-");
   renderLive(options);
+}
+
+function extractContextGuideText(value) {
+  const texts = [];
+  const collect = (item) => {
+    if (typeof item === "string") texts.push(item);
+    else if (Array.isArray(item)) item.forEach(collect);
+    else if (item && typeof item === "object") Object.values(item).forEach(collect);
+  };
+  collect(value.input || value.messages || []);
+  const blocks = texts.flatMap((text) => {
+    const marker = /CURRENT_OPERATING_GUIDES[^\n]*:\n/g;
+    const matches = [...text.matchAll(marker)];
+    return matches.map((match) => {
+      const start = match.index + match[0].length;
+      const tail = text.slice(start);
+      const boundary = tail.search(/\n\n(?:GUIDE_DECLARATION_FEEDBACK|CURRENT_STATE|CONVERSATION_UPDATE)\b/);
+      return tail.slice(0, boundary >= 0 ? boundary : undefined).trim();
+    });
+  });
+  if (blocks.length) return blocks[blocks.length - 1];
+  const claudeGuides = texts.filter((text) => text.startsWith("# Turn-Scoped Detailed Guide Expansions"));
+  return claudeGuides[claudeGuides.length - 1] || "";
+}
+
+function renderGuideInspector(text, parent) {
+  const heading = document.createElement("div");
+  heading.className = "context-inspector-callout";
+  heading.textContent = "These are turn-scoped guides sent in the conversation input; they can be replaced on the next turn.";
+  parent.append(heading);
+  renderInstructionSections(text, parent);
+}
+
+function renderInstructionSections(text, parent) {
+  const value = String(text || "").trim();
+  const matches = [...value.matchAll(/^(?:###\s+[^\n]+\.(?:md|json)(?:\s+[^\n]*)?|## Active Dashboard Goal Completion Contract|# Turn-Scoped Detailed Guide Expansions)$/gm)];
+  if (!matches.length) {
+    renderContextValue(value, parent, 0, "instructions");
+    return;
+  }
+  const sections = document.createElement("div");
+  sections.className = "context-instruction-sections";
+  const preface = value.slice(0, matches[0].index).trim();
+  if (preface) {
+    const details = document.createElement("details");
+    details.className = "context-instruction-section";
+    details.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = "Dashboard instructions and pinned context";
+    const body = document.createElement("div");
+    body.className = "context-instruction-body";
+    body.textContent = preface;
+    details.append(summary, body);
+    sections.append(details);
+  }
+  matches.forEach((match, index) => {
+    const details = document.createElement("details");
+    details.className = "context-instruction-section";
+    details.open = index === 0;
+    const summary = document.createElement("summary");
+    summary.textContent = match[0].replace(/^#{1,3}\s+/, "");
+    details.append(summary);
+    const body = document.createElement("div");
+    body.className = "context-instruction-body";
+    const end = index + 1 < matches.length ? matches[index + 1].index : value.length;
+    body.textContent = value.slice(match.index + match[0].length, end).trim();
+    details.append(body);
+    sections.append(details);
+  });
+  parent.append(sections);
 }
 
 function scheduleLiveOnlyRender(needsMatrix = true) {

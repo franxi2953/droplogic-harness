@@ -4911,6 +4911,43 @@ pre {
   padding: 2px 0 8px;
 }
 
+.context-inspector-callout {
+  margin: 6px 0 10px;
+  padding: 9px 11px;
+  border-left: 2px solid #ff9f0a;
+  color: #f3d49b;
+  background: rgba(255, 159, 10, .08);
+  font-size: 11px;
+}
+
+.context-instruction-sections {
+  display: grid;
+  gap: 7px;
+}
+
+.context-instruction-section {
+  border: 1px solid rgba(100, 210, 255, .16);
+  border-radius: 7px;
+  background: rgba(100, 210, 255, .035);
+}
+
+.context-instruction-section > summary {
+  padding: 9px 11px;
+  color: #dff9ff;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.context-instruction-body {
+  padding: 8px 11px 11px;
+  border-top: 1px solid rgba(100, 210, 255, .12);
+  color: #b6e7a8;
+  font: 11px/1.5 Consolas, ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .context-node {
   margin: 4px 0;
   border-left: 1px solid rgba(100, 210, 255, .14);

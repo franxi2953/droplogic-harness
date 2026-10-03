@@ -29,6 +29,7 @@ from .context_builder import (
     stale_state_snapshot_indices,
     unwrap_tool_result,
 )
+from .context_memory import fit_context_memory_summary
 
 
 RETRY_PAYLOAD_COMPACT_EVERY = 5
@@ -785,14 +786,21 @@ class AiProvider:
             raise RuntimeError("AI provider is not configured.")
 
         instructions = (
-            "Create a compact narrative memory for a DropLogic BoxMini dashboard run. "
+            "Create a compact structured memory for a DropLogic BoxMini dashboard run. "
             "This memory is only for orientation and must not be treated as proof of current hardware state. "
+            "Return exactly these six Markdown sections, in this order, with no text before or after them: "
+            "## Objective and success criteria, ## Confirmed progress and decisions, "
+            "## Blockers and unresolved questions, ## Next actions, ## Artifacts and locations, "
+            "## User preferences and constraints. Keep every section short; write '(none)' when empty. "
+            "If a previous_context_checkpoint is present, update its six sections with the newer evidence. "
+            "Preserve still-relevant facts from every section, remove superseded next actions, and do not "
+            "copy repetitive tool/status details. The event log is in chronological order. "
             "Summarize the user's objective, confirmed completed actions, active blockers/errors, pending next steps, "
-            "important file/output locations, and any user preferences. "
+            "important file/output locations, and any user preferences in the matching section. "
             "Do not invent physical state. For matrices, stage position, temperatures, droplet existence, voltage, "
             "or live hardware status, say that the agent must refresh state with execution_status_summary() "
             "or a targeted MCP tool before acting. "
-            "Return plain text with short sections. Keep it concise."
+            "Do not include live state as fact; state that it must be refreshed when relevant. Keep it concise."
         )
         context = json.dumps(events, ensure_ascii=True, default=str)
 
@@ -849,17 +857,10 @@ class AiProvider:
                 anthropic_payload,
                 on_retry=on_retry,
                 max_attempts=1,
-                on_retry_compact=retry_payload_compactor(
-                    anthropic_payload,
-                    max_tool_output_chars=6_000,
-                    on_context_compacted=on_context_compacted,
-                ),
             )
             await record_summary(data, anthropic_payload, anthropic_model_response_metrics, started, capture)
             text = extract_anthropic_text(data).strip()
-            if len(text) > max_chars:
-                text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
-            return text
+            return fit_context_memory_summary(text, max_chars)
 
         if uses_chat_completions(self.config):
             chat_payload = {
@@ -882,17 +883,10 @@ class AiProvider:
                 chat_payload,
                 on_retry=on_retry,
                 max_attempts=1,
-                on_retry_compact=retry_payload_compactor(
-                    chat_payload,
-                    max_tool_output_chars=6_000,
-                    on_context_compacted=on_context_compacted,
-                ),
             )
             await record_summary(data, chat_payload, chat_model_response_metrics, started, capture)
             text = extract_chat_response_text(data).strip()
-            if len(text) > max_chars:
-                text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
-            return text
+            return fit_context_memory_summary(text, max_chars)
         apply_response_context_options(payload, self.config)
         capture = await capture_summary(payload, "responses")
         started = time.monotonic()
@@ -900,17 +894,10 @@ class AiProvider:
             payload,
             on_retry=on_retry,
             max_attempts=1,
-            on_retry_compact=retry_payload_compactor(
-                payload,
-                max_tool_output_chars=6_000,
-                on_context_compacted=on_context_compacted,
-            ),
         )
         await record_summary(data, payload, model_response_metrics, started, capture)
         text = extract_response_text(data).strip()
-        if len(text) > max_chars:
-            text = f"{text[: max_chars - 200].rstrip()}\n\n[AI memory truncated to configured limit.]"
-        return text
+        return fit_context_memory_summary(text, max_chars)
 
     async def ask_with_tools(
         self,
