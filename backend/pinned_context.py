@@ -171,7 +171,7 @@ def build_large_context_index(relative_path: str, text: str) -> str:
 
 
 def extract_markdown_section(text: str, heading: str) -> str:
-    """Return the bounded body of an explicit level-two Markdown section."""
+    """Return complete lines from a bounded level-two Markdown section."""
     lines = text.splitlines()
     wanted = " ".join(str(heading).split()).casefold()
     body: list[str] = []
@@ -188,7 +188,21 @@ def extract_markdown_section(text: str, heading: str) -> str:
                 break
         if collecting:
             body.append(line)
-    return "\n".join(body).strip()[:ALWAYS_PINNED_MARKDOWN_LIMIT].rstrip()
+    section = "\n".join(body).strip()
+    if len(section) <= ALWAYS_PINNED_MARKDOWN_LIMIT:
+        return section
+
+    notice = "[Additional pinned summary rules omitted; read agent-guide.md for the full section.]"
+    remaining = ALWAYS_PINNED_MARKDOWN_LIMIT - len(notice) - 1
+    included: list[str] = []
+    current = 0
+    for line in section.splitlines():
+        next_length = current + len(line) + (1 if included else 0)
+        if next_length > remaining:
+            break
+        included.append(line)
+        current = next_length
+    return "\n".join(included).rstrip() + "\n" + notice
 
 
 def build_large_json_context_summary(relative_path: str, text: str) -> str | None:

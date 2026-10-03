@@ -760,6 +760,21 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertIn(safety_rule, compacted)
         self.assertNotIn("x" * 500, compacted)
 
+    def test_oversized_pinned_summary_never_cuts_a_rule_mid_sentence(self) -> None:
+        rule = "- Complete a goal only after current execution proves the requested outcome."
+        large_guide = "\n".join([
+            "# BoxMini Agent Guide", "", "## Always-Pinned Summary",
+            *(["- Keep verified physical state authoritative."] * 110),
+            rule, "", "## Details", "x" * 20_000,
+        ])
+
+        compacted, metadata = compact_pinned_context_file("agent-guide.md", large_guide)
+
+        self.assertTrue(metadata["compacted"])
+        self.assertLessEqual(len(compacted.split("## Always-Pinned Summary\n", 1)[1]), 4_000)
+        self.assertIn("[Additional pinned summary rules omitted; read agent-guide.md", compacted)
+        self.assertNotIn("- Complete a goal only after current execution proves", compacted)
+
     def test_agent_guide_entrypoint_is_sent_inline_when_under_limit(self) -> None:
         guide = "\n".join(
             [
