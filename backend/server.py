@@ -544,8 +544,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "max_audio_seconds": self.config.speech.max_audio_seconds,
             },
             "timeline_control": self.dashboard_timeline_control(),
-            "agent_busy": self._agent_task is not None and not self._agent_task.done(),
-            "agent_run_id": self._agent_run_id,
+            "agent_busy": (
+                self._agent_task is not None
+                and not self._agent_task.done()
+                and (self._agent_run_id is None or self._agent_run_id == recorder.run_id)
+            ),
+            "agent_run_id": self._agent_run_id if self._agent_run_id == recorder.run_id else None,
             "agent_queue_length": len(self._agent_queue),
             "event_wakeups": self.active_event_wakeup_summaries(),
             "context_capture": {
@@ -553,7 +557,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "default_enabled": True,
                 "artifact_directory": "artifacts/model_context/rounds",
             },
-            "long_term_memory": self.long_term_memory.status(),
+            "long_term_memory": (
+                self.long_term_memory.status()
+                if getattr(self, "long_term_memory", None) is not None
+                else {"available": False, "notes": []}
+            ),
             "live": {
                 "has_runtime": bool(self.live.get("runtime")),
                 "has_state": bool(self.live.get("state")),
