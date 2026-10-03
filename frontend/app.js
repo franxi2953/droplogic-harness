@@ -14835,6 +14835,41 @@ function firstDefined(...values) {
   return values.find((value) => value !== undefined && value !== null);
 }
 
+function paintMatrixFoV(scene, geom, reset = false) {
+  const overlay = $("matrixFoV");
+  const canvas = $("matrixScene");
+  if (!overlay || !canvas || !geom) return null;
+  const layer = state.matrixStaticLayer;
+  if (reset || overlay.width !== canvas.width || overlay.height !== canvas.height) {
+    overlay.width = canvas.width;
+    overlay.height = canvas.height;
+    layer.fovBounds = null;
+  }
+  const ctx = overlay.getContext("2d");
+  if (!ctx || !Number.isFinite(Number(geom.width)) || Number(geom.width) <= 0) return null;
+  const scale = canvas.width / geom.width;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  if (reset) ctx.clearRect(0, 0, geom.width, geom.height);
+  if (layer.fovBounds) {
+    const bounds = layer.fovBounds;
+    ctx.clearRect(bounds.x, bounds.y, bounds.width, bounds.height);
+  }
+  const center = drawMicroscopeFoV(ctx, geom, scene);
+  if (center) {
+    const point = matrixContinuousCellCenter(geom, center.row, center.col);
+    const radius = 2.5 * geom.cell;
+    layer.fovBounds = {
+      x: point.x - radius - 10,
+      y: point.y - radius - 24,
+      width: radius * 2 + 20,
+      height: radius * 2 + 34,
+    };
+  } else {
+    layer.fovBounds = null;
+  }
+  return center;
+}
+
 function drawMicroscopeFoV(ctx, geom, scene) {
   const center = electrodeFromStage(scene, currentStagePosition());
   if (!center) return null;
