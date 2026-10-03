@@ -2708,6 +2708,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 original_category=str(message.get("original_category") or "").strip(),
                 original_name=str(message.get("original_name") or "").strip(),
             )
+            if self.mcp.running:
+                reload_result = await self.safe_tool("reload_presets")
+                result["reload"] = compact_tool_payload(reload_result)
+                if not mcp_tool_call_succeeded(reload_result):
+                    result["ok"] = False
+                    result["error"] = "Preset saved, but the running MCP could not reload it."
             await self.record(
                 "preset_saved",
                 category=result.get("category"),
@@ -3970,6 +3976,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             imaging.setdefault(key, self.default_microscope_preset(data, channel))
         if imaging:
             normalized["imaging"] = imaging
+        matrix = normalized.get("electrode_matrix")
+        if not isinstance(matrix, dict):
+            matrix = {}
+        matrix = dict(matrix)
+        initial = (data.get("electrode_matrix") or {}).get("initial_voltages")
+        run_values = initial if isinstance(initial, list) and len(initial) == 9 else [60, 55, 0, 0, 55, 55, 55, 55, 55]
+        matrix.setdefault("RunVoltage", {
+            "values": run_values,
+            "notes": "Normal matrix operation and restoration after verification.",
+        })
+        matrix.setdefault("StillVoltage", {
+            "values": [40, 40] + run_values[2:],
+            "notes": "Whole-board holding profile for stationary incubation.",
+        })
+        normalized["electrode_matrix"] = matrix
         return normalized
 
     @staticmethod
@@ -4019,8 +4040,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> dict[str, Any]:
         category = self.normalize_preset_key(category, "category")
         name = self.normalize_preset_key(name, "name")
+        original_category = str(original_category or "").strip()
+        original_name = str(original_name or "").strip()
+        if (original_category == "electrode_matrix"
+                and original_name in {"RunVoltage", "StillVoltage"}
+                and (original_category, original_name) != (category, name)):
+            raise ValueError(f"The required {original_name} preset cannot be renamed.")
         if not isinstance(value, dict):
             raise ValueError("Preset value must be a JSON object.")
+        if category == "electrode_matrix":
+            values = value.get("values")
+            if (not isinstance(values, list) or len(values) != 9
+                    or any(type(item) is not int or item < 0 or item > 255 for item in values)):
+                raise ValueError("Voltage presets require nine integer values from 0 to 255.")
+            if name in {"RunVoltage", "StillVoltage"} and values[2:4] != [0, 0]:
+                raise ValueError(f"{name} must keep V3 and V4 at 0 V.")
 
         config_path = resolve_config_path()
         data = load_droplogic_config(config_path)
@@ -4029,8 +4063,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             presets = {}
             data["presets"] = presets
 
-        original_category = str(original_category or "").strip()
-        original_name = str(original_name or "").strip()
         if original_category and original_name and (original_category != category or original_name != name):
             old_entries = presets.get(original_category)
             if isinstance(old_entries, dict):
@@ -4169,6 +4201,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="preset.imaging",
                 )
                 actions.append({"tool": "configure_microscope_imaging", "arguments": args, "result": compact_tool_payload(result)})
+        elif category == "electrode_matrix":
+            result = await self.guarded_safe_tool(
+                "apply_voltage_preset",
+                {"name": name},
+                via="preset.electrode_matrix",
+            )
+            actions.append({"tool": "apply_voltage_preset", "arguments": {"name": name}, "result": compact_tool_payload(result)})
         else:
             return {
                 "ok": False,
