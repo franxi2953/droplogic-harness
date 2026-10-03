@@ -550,7 +550,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 and (self._agent_run_id is None or self._agent_run_id == recorder.run_id)
             ),
             "agent_run_id": self._agent_run_id if self._agent_run_id == recorder.run_id else None,
-            "agent_queue_length": len(self._agent_queue),
+            "agent_queue_length": sum(
+                1 for item in self._agent_queue
+                if not isinstance(item, dict)
+                or item.get("run_id") in {None, recorder.run_id}
+            ),
             "event_wakeups": self.active_event_wakeup_summaries(),
             "context_capture": {
                 "enabled": self.context_capture_enabled,
