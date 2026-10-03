@@ -84,14 +84,33 @@ vm.runInContext(`
   beginStageMotionFromCommand({ position: { X: 90, Y: 100, Z: 110 }, source: "matrix" });
 `, context);
 assert.equal(vm.runInContext("state.stageMotion.active", context), false);
-assert.deepEqual(vm.runInContext("rawLiveStagePosition()", context), { X: 10, Y: 20, Z: 30 });
+assert.equal(vm.runInContext("rawLiveStagePosition()", context), null);
 assert.equal(vm.runInContext("stageMotionPosition()", context), null);
 vm.runInContext("handleStageMotionMessage({ phase: 'queued', target_position: { X: 90, Y: 100, Z: 110 } })", context);
-assert.deepEqual(vm.runInContext("rawLiveStagePosition()", context), { X: 10, Y: 20, Z: 30 });
+assert.equal(vm.runInContext("rawLiveStagePosition()", context), null);
 vm.runInContext(`
   state.live = { state: { value: { xy_stage: { position: { X: 90, Y: 100, Z: 110 } } } } };
   syncStageMotionWithLive();
 `, context);
-assert.deepEqual(vm.runInContext("rawLiveStagePosition()", context), { X: 90, Y: 100, Z: 110 });
+assert.equal(vm.runInContext("rawLiveStagePosition()", context), null);
+
+context.stageRefreshes = 0;
+vm.runInContext(`
+  state.live = { runtime: { session_id: "session-1" }, state: { value: { xy_stage: { position: {} } } } };
+  refreshStageReadbackView = () => { stageRefreshes += 1; };
+  handleRealtimeMessage({ type: "stage_readback", readback: {
+    session_id: "session-1", position: { X: 12, Y: 23, Z: 34 },
+    read_started_at: Date.now() / 1000 - 0.01, observed_at: Date.now() / 1000,
+  } });
+`, context);
+assert.equal(vm.runInContext("state.stageReadback.position.X", context), 12);
+assert.equal(context.stageRefreshes, 1);
+context.testFoVGeom = { width: 100, originX: 0, originY: 0, cell: 10, rows: 10, cols: 10 };
+context.testStreamer = {
+  source: "microscope", frame_shape: [800, 1200],
+  electrode_width_px: 100, electrode_height_px: 100,
+  electrode_spacing_x_px: 20, electrode_spacing_y_px: 20,
+};
+assert.ok(vm.runInContext("microscopeFoVGeometry(testFoVGeom, {row: 5, col: 5}, testStreamer)", context));
 
 console.log("Live UI updates passed");

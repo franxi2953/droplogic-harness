@@ -955,7 +955,6 @@ function beginStageMotionFromCommand(command = {}) {
     || rawLiveStagePosition()
     || normalizeStagePosition(state.calibration.localPosition)
     || target;
-  const durationMs = estimateStageMotionDurationMs(start, target, command);
   // A command target is intent, not a hardware readback. Keep the live stage
   // position visible until the runtime reports that the hardware has moved.
   state.stageMotion.active = false;
@@ -3572,12 +3571,63 @@ function sendStageMotionTool(message) {
 
 function handleRealtimeMessage(data) {
   if (data.type === "live") {
+    const previousSession = runtimeSessionIdFromLive();
     state.live = mergeLiveWithMatrixCache(data.live, {
       resetSceneFreshness: state.liveSceneFreshnessReset === true,
     });
+    clearStageReadbackOnSessionChange(previousSession);
     bootstrapTimelineLiveFromScene(state.live?.scene?.result || state.live?.scene);
     syncStageMotionWithLive();
     scheduleLiveOnlyRender();
+    return true;
+  }
+  if (data.type === "stage_readback") {
+    const readback = data.readback || {};
+    if (!["X", "Y", "Z"].every((axis) =>
+      typeof readback.position?.[axis] === "number" && Number.isFinite(readback.position[axis]))) return true;
+    const position = normalizeStagePosition(readback.position);
+    const observedAt = Number(readback.observed_at);
+    const readStartedAt = readback.read_started_at == null ? NaN : Number(readback.read_started_at);
+    const freshnessOrigin = Number.isFinite(readStartedAt) ? readStartedAt : observedAt;
+    const sessionId = runtimeSessionIdFromLive();
+    const lastReadbackAt = state.stageReadback?.session_id === sessionId
+      ? Number(state.stageReadback.observed_at) : 0;
+    if (position && stageReadbackIsCurrent(readback, sessionId, lastReadbackAt, Date.now() / 1000)) {
+      const current = state.live?.state || {};
+      const previous = verifiedStagePosition();
+      state.stageReadback = { ...readback, position };
+      if (state.stageReadbackExpiryTimer !== null) clearTimeout(state.stageReadbackExpiryTimer);
+      state.stageReadbackExpiryTimer = window.setTimeout(() => {
+        state.stageReadbackExpiryTimer = null;
+        if (verifiedStagePosition()) return;
+        refreshStageReadbackView();
+      }, Math.max(1, freshnessOrigin * 1000 + STAGE_READBACK_DISPLAY_HOLD_MS - Date.now() + 1));
+      state.stageReadbackPerf = {
+        observedAt,
+        readStartedAt: Number.isFinite(readStartedAt) ? readStartedAt : null,
+        hardwareReadMs: Number.isFinite(Number(readback.read_duration_ms))
+          ? Number(readback.read_duration_ms) : null,
+        receivedAt: performance.now(),
+        receivedWallAt: Date.now() / 1000,
+      };
+      state.live = {
+        ...(state.live || {}),
+        state: {
+          ...current,
+          stage_observed_at: readback.observed_at,
+          value: {
+            ...(current.value || {}),
+            xy_stage: { ...((current.value || {}).xy_stage || {}), position },
+          },
+        },
+      };
+      syncStageMotionWithLive();
+      if (!previous || ["X", "Y", "Z"].some((axis) => position[axis] !== previous[axis])) {
+        refreshStageReadbackView();
+      } else if (isStatePanelVisible()) {
+        refreshStageCardReadback();
+      }
+    }
     return true;
   }
   if (data.type === "live_state") {
