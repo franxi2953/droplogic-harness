@@ -8,7 +8,34 @@ DASHBOARD_INTERNAL_TOOLS = {"dashboard_scene", "select_guide_context", "configur
 DASHBOARD_EVENT_WAKE_TOOL = "dashboard_wait_for_event"
 DASHBOARD_CANCEL_EVENT_WAKE_TOOL = "dashboard_cancel_event_wait"
 DASHBOARD_LIST_EVENTS_TOOL = "dashboard_list_events"
+GOAL_USER_INPUT_TOOL = "dashboard_request_user_input"
 REPORT_GENERATE_TOOL = "report_generate_run_report"
+
+
+def goal_user_input_tool() -> dict[str, Any]:
+    return {
+        "name": GOAL_USER_INPUT_TOOL,
+        "description": (
+            "Dashboard orchestration: explicitly hand an active goal to the user when a specific "
+            "missing decision or external action prevents safe progress. State the question in the "
+            "user's language; the dashboard recognizes the tool result, not keywords in the text. "
+            "The goal remains active and the next user message resumes it. Do not call this merely "
+            "because a long operation is running; arm dashboard_wait_for_event for that case."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+                "options": {
+                    "type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 120},
+                    "maxItems": 8,
+                },
+            },
+            "required": ["question", "reason"],
+            "additionalProperties": False,
+        },
+    }
 
 
 # Authoritative event names that the dashboard actually records and can route

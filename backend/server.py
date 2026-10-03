@@ -34,9 +34,11 @@ if __package__ in {None, ""}:
         DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
+        GOAL_USER_INPUT_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
+        goal_user_input_tool,
         filter_agent_tools,
         parse_optional_float,
     )
@@ -80,9 +82,11 @@ else:
         DASHBOARD_EVENT_CATALOG,
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
+        GOAL_USER_INPUT_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
+        goal_user_input_tool,
         filter_agent_tools,
         parse_optional_float,
     )
@@ -4247,7 +4251,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
                 f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
-                "If progress is blocked, say what input or external state is needed.",
+                f"If progress requires a user decision or external action, call `{GOAL_USER_INPUT_TOOL}` with the specific question and reason, then tell the user what is needed. Its result is the language-independent handoff signal. Use `{DASHBOARD_EVENT_WAKE_TOOL}` for observable background operations.",
             ]
         )
 
@@ -4952,6 +4956,34 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     )
                     return result
 
+                if tool == GOAL_USER_INPUT_TOOL:
+                    call_event = await self.record(
+                        "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
+                    )
+                    question = str(arguments.get("question") or "").strip()
+                    reason = str(arguments.get("reason") or "").strip()
+                    options = arguments.get("options", [])
+                    if not question or len(question) > 1000 or not reason or len(reason) > 500:
+                        result = {"ok": False, "isError": True, "error": "Provide a question and reason within the tool limits."}
+                    elif not isinstance(options, list) or len(options) > 8 or any(
+                        not isinstance(option, str) or not option.strip() or len(option) > 120 for option in options
+                    ):
+                        result = {"ok": False, "isError": True, "error": "options must contain at most eight short, nonempty strings."}
+                    else:
+                        result = {
+                            "ok": True, "handoff": True, "status": "waiting_for_user",
+                            "question": question, "reason": reason,
+                            "options": [option.strip() for option in options],
+                            "run_id": target_run_id,
+                        }
+                        await self.record("agent_message", text=question, source="dashboard_handoff")
+                    await self.record(
+                        "dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
+                        call_event_id=call_event.get("t"), via="agent",
+                        **tool_context_metrics(result),
+                    )
+                    return result
+
                 if tool == GOAL_COMPLETE_TOOL:
                     call_event = await self.record(
                         "dashboard_tool_call",
@@ -5264,7 +5296,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             pinned_context, pinned_context_metadata = self.load_pinned_context()
             goal_context = self.goal_pinned_context(goal)
             if goal_context:
-                tools = [*tools, *self.goal_completion_tool(goal)]
+                tools = [*tools, *self.goal_completion_tool(goal), goal_user_input_tool()]
                 pinned_context = f"{goal_context}\n\n{pinned_context}" if pinned_context else goal_context
                 await self.record(
                     "goal_context_used",

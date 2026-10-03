@@ -1163,6 +1163,7 @@ def build_model_context(
     protect_latest_tool_result: bool = True,
 ) -> ModelContext:
     events = compact_repeated_noisy_live_events(events)
+    checkpoint_event = next((event for event in events if event.get("type") == "run_context_checkpoint"), None)
     before_chars = encoded_json_length(events)
     target_chars = normalize_target_chars(target_chars, max_chars)
     stale_state_indices = stale_state_snapshot_indices(events)
@@ -1227,16 +1228,19 @@ def build_model_context(
     if should_summarize_event_history(after_compact_chars, len(compacted_events), target_chars, recent_event_target):
         memory = build_run_memory(events)
         selected_reversed: list[dict[str, Any]] = []
-        budget = target_chars
+        checkpoint_chars = encoded_json_length(checkpoint_event) + 2 if checkpoint_event is not None else 0
+        budget = max(0, target_chars - checkpoint_chars)
         current_chars = encoded_json_length([memory])
 
         for event in reversed(compacted_events):
+            if event.get("type") == "run_context_checkpoint":
+                continue
             event_chars = encoded_json_length(event) + 2
             if event.get("_stale_state_snapshot"):
                 continue
             if selected_reversed and current_chars + event_chars > budget:
                 break
-            if len(selected_reversed) >= recent_event_target:
+            if len(selected_reversed) >= recent_event_target - (checkpoint_event is not None):
                 break
             selected_reversed.append(event)
             current_chars += event_chars
@@ -1247,16 +1251,18 @@ def build_model_context(
             selected_events,
             latest_tool_result_index,
             memory,
-            target_chars,
+            budget,
             recent_event_target,
         )
-        omitted_events = max(0, len(compacted_events) - len(selected_events))
+        omitted_events = max(0, len(compacted_events) - len(selected_events) - (checkpoint_event is not None))
 
     model_events = selected_events
     if memory is not None:
         memory["omitted_event_count"] = omitted_events
         memory["retained_recent_event_count"] = len(selected_events)
         model_events = [memory, *selected_events]
+    if checkpoint_event is not None and not any(event.get("type") == "run_context_checkpoint" for event in model_events):
+        model_events.insert(1 if memory is not None else 0, checkpoint_event)
     if ai_summary:
         model_events = [build_ai_memory_event(ai_summary), *model_events]
 
@@ -1662,6 +1668,8 @@ def compact_event(
     large_event_chars: int,
 ) -> tuple[dict[str, Any], dict[str, int | bool]]:
     original_chars = encoded_json_length(event)
+    if event.get("type") == "run_context_checkpoint":
+        return dict(event), {"was_large": False, "artifact_count": 0}
     compacted = {key: compact_value(value, path=f"{event.get('type', 'event')}.{key}") for key, value in event.items()}
     was_large = original_chars > large_event_chars
     artifact_count = 0

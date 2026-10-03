@@ -141,7 +141,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "with droplets_summary(droplet_ids=[...]) when a specific droplet needs analysis. "
     "An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
     "would continue. Unless dashboard_complete_goal succeeded, a dashboard event wait is armed, or the "
-    "agent explicitly reports a real blocker/requested user confirmation, continue with the next required action; "
+    "agent successfully calls dashboard_request_user_input for a real blocker or required user decision, continue with the next required action; "
     "never stop silently while the goal remains active. "
     "A successful load_system or restart_system is initialization already completed: never initialize "
     "or clear state again in the same request unless a later tool result explicitly proves the runtime "
@@ -218,20 +218,57 @@ def successful_goal_completion(tool: str, result: Any) -> bool:
     )
 
 
-def response_explicitly_yields_control(text: str) -> bool:
-    """Allow an active goal to pause only for a stated blocker or user handoff."""
-    normalized = " ".join(str(text or "").lower().split())
-    if not normalized:
+def successful_user_handoff(tool: str, result: Any) -> bool:
+    return (tool == "dashboard_request_user_input" and isinstance(result, dict)
+            and result.get("ok") is True and result.get("handoff") is True)
+
+
+def is_missing_tool_output_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "tool_output_missing" in message or "no tool output found for function call" in message
+
+
+def recover_responses_tool_context(items: list[dict[str, Any]]) -> bool:
+    """Turn a rejected provider tool transcript into read-only evidence."""
+    pairs = tool_pairs(items)
+    if not pairs:
         return False
-    user_handoff = (
-        r"\b(waiting|awaiting|need|requires?)\b.{0,80}\b(user|operator|input|confirmation|approval)\b",
-        r"\b(please|can you)\b.{0,80}\b(confirm|choose|provide|reconnect|intervene)\b",
+    paired_ids = {pair["call_id"] for pair in pairs}
+    call_ids = {str(item.get("call_id") or item.get("id")) for item in items
+                if item.get("type") in {"function_call", "tool_call"}}
+    if call_ids != paired_ids:
+        return False
+    names: dict[str, str] = {}
+    evidence: list[str] = []
+    retained: list[dict[str, Any]] = []
+    for item in items:
+        item_type = item.get("type")
+        if item_type in {"function_call", "tool_call"}:
+            names[str(item.get("call_id") or item.get("id"))] = str(item.get("name") or "tool")
+        elif item_type == "function_call_output":
+            call_id = str(item.get("call_id") or "")
+            output = str(item.get("output") or "")
+            evidence.append(f"{names.get(call_id, 'tool')} [{call_id}]: {output[:6000]}")
+        elif item_type not in {"reasoning", "message"}:
+            retained.append(item)
+    if not evidence:
+        return False
+    recovery = {
+        "role": "user",
+        "content": (
+            "PROVIDER TOOL HISTORY RECOVERY: The preceding tool calls already ran. "
+            "Their recorded results follow as evidence; do not repeat physical actions. "
+            "Continue from CURRENT_STATE and these results.\n" + "\n".join(evidence[-8:])[-24000:]
+        ),
+    }
+    state_index = next(
+        (index for index in range(len(retained) - 1, -1, -1)
+         if is_dashboard_current_state_message(retained[index])),
+        len(retained),
     )
-    real_blocker = (
-        r"\b(blocked|cannot continue|can't continue|unable to continue|manual intervention)\b",
-        r"\b(hardware|camera|mcp|runtime|stage)\b.{0,80}\b(unavailable|disconnected|offline|failed|fault|unsafe)\b",
-    )
-    return any(re.search(pattern, normalized) for pattern in (*user_handoff, *real_blocker))
+    retained.insert(state_index, recovery)
+    items[:] = retained
+    return True
 
 
 def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX_CHAT_TRANSCRIPT_CHARS) -> int:
@@ -256,6 +293,7 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
             for item in messages
             if item.get("role") == "system"
             or is_dashboard_request_message(item)
+            or (is_dashboard_historical_message(item) and "run_context_checkpoint" in item["content"])
         ]
         tail = [
             item
@@ -799,8 +837,9 @@ class AiProvider:
             "## Blockers and unresolved questions, ## Next actions, ## Artifacts and locations, "
             "## User preferences and constraints. Keep every section short; write '(none)' when empty. "
             "If a previous_context_checkpoint is present, update its six sections with the newer evidence. "
-            "Preserve still-relevant facts from every section, remove superseded next actions, and do not "
-            "copy repetitive tool/status details. The event log is in chronological order. "
+            "Within each section put current, recent and decision-critical facts first. Preserve older "
+            "facts only when still relevant, remove superseded next actions, and do not copy repetitive "
+            "tool/status details. The event log is in chronological order. "
             "Summarize the user's objective, confirmed completed actions, active blockers/errors, pending next steps, "
             "important file/output locations, and any user preferences in the matching section. "
             "Do not invent physical state. For matrices, stage position, temperatures, droplet existence, voltage, "
@@ -987,7 +1026,7 @@ class AiProvider:
             visible = re.sub(r"(?im)^\s*NEXT_GUIDES\s*:.*$", "", str(result.get("text") or "")).strip()
             empty = visible in {"", "The model returned no user-facing text."}
             completed = any(successful_goal_completion(call.get("name"), call.get("result")) for call in all_calls)
-            explicitly_yielded = response_explicitly_yields_control(visible)
+            explicitly_yielded = bool(last_tool and successful_user_handoff(*last_tool))
             # An armed wait may have fired during inference and already queued
             # its wakeup. Do not create a second continuation in that race.
             yielded_wait = bool(last_tool and last_tool[0] == "dashboard_wait_for_event"
@@ -1003,17 +1042,18 @@ class AiProvider:
                         "semantic_retries": attempt}
             if attempt == 2:
                 raise RuntimeError("Agent ended an active goal without completion, an armed event continuation, "
-                                   "or an explicit blocker/user handoff after two correction attempts; "
+                                   "or a dashboard_request_user_input handoff after two correction attempts; "
                                    "the goal remains active.")
             if options.get("on_retry"):
                 await options["on_retry"]({"kind": "semantic_response", "attempt": attempt + 1,
                     "retry_delay_seconds": 0, "reason": "active_goal_without_terminal_continuation",
                     "message": "The active goal has no completion, armed wait, or explicit blocker. Requesting continuation without replaying tools."})
             next_prompt = (prompt + "\n\nTURN CONTINUATION: The goal is still active, but the last response did not "
-                "complete it, arm an event wait, or state a real blocker/user handoff. "
+                "complete it, arm an event wait, or call dashboard_request_user_input for a real user handoff. "
                 "Read the current state and continue from confirmed work; do not restart or replay it. "
                 "Choose the next necessary tool, arm the appropriate event wait if work is running, "
-                "or explain a genuine blocker to the user. NEXT_GUIDES must accompany normal task work, "
+                "or call dashboard_request_user_input with a specific question and reason. "
+                "NEXT_GUIDES must accompany normal task work, "
                 "not replace it. Do not declare completion without evidence.")
             round_offset += max(1, seen_rounds)
 
@@ -1174,14 +1214,23 @@ class AiProvider:
 
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "responses")
         request_started = time.monotonic()
-        data = await self._post_response(
+        data, recovered_capture = await self._post_response_with_tool_history_recovery(
             payload,
             on_retry=on_retry,
             on_retry_compact=retry_payload_compactor(
                 payload,
                 on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
+                context_capture=context_capture,
+                round_index=0,
+                transport="responses",
             ),
+            on_context_compacted=on_context_compacted,
+            on_context_capture=on_context_capture,
+            round_index=0,
         )
+        if recovered_capture is not None:
+            context_capture = recovered_capture
         if on_model_response is not None:
             metrics = model_response_metrics(
                 data,
@@ -1199,6 +1248,7 @@ class AiProvider:
         round_index = 0
         pending_calls: list[dict[str, Any]] = []
         goal_completion_result: dict[str, Any] | None = None
+        goal_handoff_result: dict[str, Any] | None = None
         emitted_texts: set[str] = set()
         await emit_response_text(data, round_index, emitted_texts, on_text)
         reasoning = extract_reasoning_summary(data)
@@ -1221,7 +1271,7 @@ class AiProvider:
             image_messages: list[dict[str, Any]] = []
             image_message_indices: list[int] = []
             round_tool_output_chars = active_tool_output_chars(max_tool_output_chars, len(calls))
-            for call in calls:
+            for call_index, call in enumerate(calls):
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
@@ -1259,7 +1309,14 @@ class AiProvider:
                 if successful_goal_completion(name, result):
                     goal_completion_result = result
                     break
-            if goal_completion_result is not None:
+                if successful_user_handoff(name, result):
+                    goal_handoff_result = result
+                    outputs.extend({
+                        "type": "function_call_output", "call_id": skipped["call_id"],
+                        "output": "Not executed: waiting for user input.",
+                    } for skipped in calls[call_index + 1:])
+                    break
+            if goal_completion_result is not None or goal_handoff_result is not None:
                 input_list.extend(outputs)
                 break
             input_list.extend(outputs)
@@ -1306,15 +1363,24 @@ class AiProvider:
             round_index += 1
             context_capture = await capture_context_payload(on_context_capture, followup, round_index, "responses")
             request_started = time.monotonic()
-            data = await self._post_response(
+            data, recovered_capture = await self._post_response_with_tool_history_recovery(
                 followup,
                 on_retry=on_retry,
                 on_retry_compact=retry_payload_compactor(
                     followup,
                     max_tool_output_chars=max_tool_output_chars,
                     on_context_compacted=on_context_compacted,
+                    on_context_capture=on_context_capture,
+                    context_capture=context_capture,
+                    round_index=round_index,
+                    transport="responses",
                 ),
+                on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
+                round_index=round_index,
             )
+            if recovered_capture is not None:
+                context_capture = recovered_capture
             if on_model_response is not None:
                 metrics = model_response_metrics(
                     data,
@@ -1347,6 +1413,9 @@ class AiProvider:
                 or goal_completion_result.get("summary")
                 or "Goal completed."
             )
+        elif goal_handoff_result is not None:
+            stopped_reason = "waiting_for_user"
+            text = str(goal_handoff_result.get("question") or "Waiting for user input.")
         elif pending_calls:
             stopped_reason = "max_tool_rounds"
             pending_names = ", ".join(call["name"] for call in pending_calls)
@@ -1440,6 +1509,10 @@ class AiProvider:
             on_retry_compact=retry_payload_compactor(
                 payload,
                 on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
+                context_capture=context_capture,
+                round_index=0,
+                transport="chat_completions",
             ),
         )
         if on_model_response is not None:
@@ -1458,6 +1531,7 @@ class AiProvider:
         tool_calls: list[dict[str, Any]] = []
         pending_calls: list[dict[str, Any]] = []
         goal_completion_result: dict[str, Any] | None = None
+        goal_handoff_result: dict[str, Any] | None = None
         emitted_texts: set[str] = set()
         emitted_reasoning: set[str] = set()
         round_index = 0
@@ -1475,7 +1549,7 @@ class AiProvider:
                 break
             messages.append(chat_assistant_message(data))
             round_tool_output_chars = active_tool_output_chars(max_tool_output_chars, len(calls))
-            for call in calls:
+            for call_index, call in enumerate(calls):
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
@@ -1511,7 +1585,13 @@ class AiProvider:
                 if successful_goal_completion(name, result):
                     goal_completion_result = result
                     break
-            if goal_completion_result is not None:
+                if successful_user_handoff(name, result):
+                    goal_handoff_result = result
+                    messages.extend({"role": "tool", "tool_call_id": skipped["call_id"],
+                                     "content": "Not executed: waiting for user input."}
+                                    for skipped in calls[call_index + 1:])
+                    break
+            if goal_completion_result is not None or goal_handoff_result is not None:
                 # The completion tool is terminal. Do not ask the model for
                 # another turn after the dashboard has cleared the goal.
                 break
@@ -1546,6 +1626,10 @@ class AiProvider:
                     followup,
                     max_tool_output_chars=max_tool_output_chars,
                     on_context_compacted=on_context_compacted,
+                    on_context_capture=on_context_capture,
+                    context_capture=context_capture,
+                    round_index=round_index,
+                    transport="chat_completions",
                 ),
             )
             if on_model_response is not None:
@@ -1575,6 +1659,9 @@ class AiProvider:
                 or goal_completion_result.get("summary")
                 or "Goal completed."
             )
+        elif goal_handoff_result is not None:
+            stopped_reason = "waiting_for_user"
+            text = str(goal_handoff_result.get("question") or "Waiting for user input.")
         elif pending_calls:
             stopped_reason = "max_tool_rounds"
             pending_names = ", ".join(call["name"] for call in pending_calls)
@@ -1656,6 +1743,10 @@ class AiProvider:
             on_retry_compact=retry_payload_compactor(
                 payload,
                 on_context_compacted=on_context_compacted,
+                on_context_capture=on_context_capture,
+                context_capture=context_capture,
+                round_index=0,
+                transport="anthropic_messages",
             ),
         )
         if on_model_response is not None:
@@ -1673,6 +1764,7 @@ class AiProvider:
         all_reasoning: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         pending_calls: list[dict[str, Any]] = []
+        goal_handoff_result: dict[str, Any] | None = None
         emitted_texts: set[str] = set()
         emitted_reasoning: set[str] = set()
         round_index = 0
@@ -1690,7 +1782,7 @@ class AiProvider:
             messages.append(anthropic_assistant_message(data))
             tool_results = []
             round_tool_output_chars = active_tool_output_chars(max_tool_output_chars, len(calls))
-            for call in calls:
+            for call_index, call in enumerate(calls):
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
@@ -1720,7 +1812,15 @@ class AiProvider:
                         "content": json.dumps(compacted_result, ensure_ascii=True, default=str),
                     }
                 )
+                if successful_user_handoff(name, result):
+                    goal_handoff_result = result
+                    tool_results.extend({"type": "tool_result", "tool_use_id": skipped["call_id"],
+                                         "content": "Not executed: waiting for user input.",
+                                         "is_error": True} for skipped in calls[call_index + 1:])
+                    break
             messages.append({"role": "user", "content": tool_results})
+            if goal_handoff_result is not None:
+                break
             compacted_tool_history = compacted_tools = 0
             effective_instructions, volatile_message = stable_instructions_and_volatile_message(
                 instructions, pinned_context, current
@@ -1748,6 +1848,10 @@ class AiProvider:
                     followup,
                     max_tool_output_chars=max_tool_output_chars,
                     on_context_compacted=on_context_compacted,
+                    on_context_capture=on_context_capture,
+                    context_capture=context_capture,
+                    round_index=round_index,
+                    transport="anthropic_messages",
                 ),
             )
             if on_model_response is not None:
@@ -1769,7 +1873,10 @@ class AiProvider:
 
         text = extract_anthropic_text(data)
         stopped_reason = None
-        if pending_calls:
+        if goal_handoff_result is not None:
+            stopped_reason = "waiting_for_user"
+            text = str(goal_handoff_result.get("question") or "Waiting for user input.")
+        elif pending_calls:
             stopped_reason = "max_tool_rounds"
             pending_names = ", ".join(call["name"] for call in pending_calls)
             text = (
@@ -1778,6 +1885,8 @@ class AiProvider:
             )
         elif not text:
             text = "The model returned no user-facing text."
+        if goal_handoff_result is None:
+            stopped_reason = "max_tool_rounds" if pending_calls else None
 
         return {
             "text": text,
@@ -1884,6 +1993,7 @@ class AiProvider:
         emitted_texts: set[str] = set()
         emitted_reasoning: set[str] = set()
         goal_completion_result = None
+        goal_handoff_result = None
 
         while True:
             if current_state_provider is not None:
@@ -1939,7 +2049,11 @@ class AiProvider:
                 original = messages
                 # Rebuild only at a context boundary. Retain complete assistant/
                 # tool-result exchanges, including their original signed thinking.
-                compact_history = build_historical_timeline([build_run_memory(state_events)])
+                checkpoint = next((event for event in state_events if event.get("type") == "run_context_checkpoint"), None)
+                compact_history = build_historical_timeline([
+                    build_run_memory(state_events),
+                    *([checkpoint] if checkpoint is not None else []),
+                ])
                 head = initial_messages(compact_history)
                 previous_boundary = None
                 messages, candidate, retained_count = compact_cached_transcript(
@@ -2066,9 +2180,15 @@ class AiProvider:
                                          "content": "Not executed: goal completed before this call.",
                                          "is_error": True} for skipped in calls[call_index + 1:])
                     break
+                if successful_user_handoff(name, result):
+                    goal_handoff_result = result
+                    tool_results.extend({"type": "tool_result", "tool_use_id": skipped["call_id"],
+                                         "content": "Not executed: waiting for user input.",
+                                         "is_error": True} for skipped in calls[call_index + 1:])
+                    break
             messages.append({"role": "user", "content": tool_results})
             save_transcript()
-            if goal_completion_result is not None:
+            if goal_completion_result is not None or goal_handoff_result is not None:
                 break
             round_index += 1
 
@@ -2077,12 +2197,55 @@ class AiProvider:
             text = f"Stopped after {max_tool_rounds} tool rounds with pending tool calls. Send a follow-up to continue."
         elif goal_completion_result is not None:
             text = str(goal_completion_result.get("summary") or text or "Goal completed.")
+        elif goal_handoff_result is not None:
+            text = str(goal_handoff_result.get("question") or "Waiting for user input.")
         return {
             "text": text or "The model returned no user-facing text.", "reasoning": all_reasoning,
             "tool_calls": tool_calls, "pending_tool_calls": pending_calls,
-            "stopped_reason": "max_tool_rounds" if pending_calls else None, "raw": data,
+            "stopped_reason": ("waiting_for_user" if goal_handoff_result is not None else
+                               "max_tool_rounds" if pending_calls else None), "raw": data,
             "anthropic_context": dict(session_meta),
         }
+
+    async def _post_response_with_tool_history_recovery(
+        self,
+        payload: dict[str, Any],
+        *,
+        on_retry: Callable[[dict[str, Any]], Awaitable[None]] | None,
+        on_retry_compact: Callable[[int], Awaitable[None]] | None,
+        on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None,
+        on_context_capture: ContextCaptureCallback | None,
+        round_index: int,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        try:
+            return await self._post_response(
+                payload, on_retry=on_retry, on_retry_compact=on_retry_compact,
+            ), None
+        except RuntimeError as exc:
+            items = payload.get("input")
+            if not is_missing_tool_output_error(exc) or not isinstance(items, list):
+                raise
+            missing_id = re.search(r"no tool output found for function call\s+([\w-]+)", str(exc), re.I)
+            if missing_id and not any(item.get("type") == "function_call_output"
+                                      and item.get("call_id") == missing_id.group(1) for item in items):
+                raise
+            if not recover_responses_tool_context(items):
+                raise
+            details = self.enforce_context_budget(payload, "responses")
+            if on_context_compacted is not None:
+                await on_context_compacted({
+                    "scope": "provider_tool_history_recovery",
+                    "message": "Provider rejected a paired tool transcript; retrying inference once with recorded results as evidence. No tool was called again.",
+                    "round": round_index,
+                })
+                if details is not None:
+                    await on_context_compacted(details)
+            capture = await capture_context_payload(
+                on_context_capture, payload, round_index, "responses",
+            )
+            return await self._post_response(
+                payload, on_retry=on_retry, on_retry_compact=on_retry_compact,
+            ), capture
 
     async def _post_response(
         self,
@@ -2468,6 +2631,10 @@ def retry_payload_compactor(
     payload: dict[str, Any],
     max_tool_output_chars: int = 6_000,
     on_context_compacted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    on_context_capture: ContextCaptureCallback | None = None,
+    context_capture: dict[str, Any] | None = None,
+    round_index: int = 0,
+    transport: str = "responses",
 ) -> Callable[[int], Awaitable[None]]:
     async def compact(attempt: int) -> None:
         before = encoded_json_length(payload)
@@ -2479,6 +2646,11 @@ def retry_payload_compactor(
             max_tool_output_chars=max_tool_output_chars,
         )
         after = encoded_json_length(payload)
+        if on_context_capture is not None and context_capture is not None and after != before:
+            recaptured = await capture_context_payload(on_context_capture, payload, round_index, transport)
+            if recaptured:
+                context_capture.clear()
+                context_capture.update(recaptured)
         if on_context_compacted is None:
             return
         await on_context_compacted(
@@ -2662,6 +2834,7 @@ def compact_context_value_for_retry(value: Any, target_chars: int) -> Any:
 def compact_event_list_for_retry(events: list[dict[str, Any]], target_chars: int) -> list[dict[str, Any]]:
     latest_tool_index = latest_event_index_by_type(events, "mcp_tool_result")
     protected_event = events[latest_tool_index] if latest_tool_index is not None else None
+    checkpoint = next((event for event in events if event.get("type") == "run_context_checkpoint"), None)
     stale_indices = stale_state_snapshot_indices(events)
     memory = build_run_memory(events)
     memory.update(
@@ -2680,9 +2853,13 @@ def compact_event_list_for_retry(events: list[dict[str, Any]], target_chars: int
     protected_encoded = encoded_json_length(protected_event) if protected_event is not None else 0
     budget = max(target_chars, protected_encoded + 4_000)
     current_chars = encoded_json_length([memory]) + protected_encoded
+    if checkpoint is not None:
+        current_chars += encoded_json_length(checkpoint) + 2
 
     for index in range(len(events) - 1, -1, -1):
         if latest_tool_index is not None and index == latest_tool_index:
+            continue
+        if events[index].get("type") == "run_context_checkpoint":
             continue
         if index in stale_indices:
             continue
@@ -2694,6 +2871,8 @@ def compact_event_list_for_retry(events: list[dict[str, Any]], target_chars: int
         current_chars += event_chars
 
     selected = list(reversed(selected_reversed))
+    if checkpoint is not None:
+        selected.insert(0, checkpoint)
     if protected_event is not None and not any(item is protected_event for item in selected):
         insert_index = len(selected)
         for index, event in enumerate(selected):
@@ -2711,6 +2890,8 @@ def compact_event_list_for_retry(events: list[dict[str, Any]], target_chars: int
 
 
 def compact_event_for_retry(event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("type") == "run_context_checkpoint":
+        return dict(event)
     return {str(key): compact_value(value, path=f"retry_event.{key}") for key, value in event.items()}
 
 

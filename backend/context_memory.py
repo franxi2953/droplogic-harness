@@ -49,7 +49,7 @@ def fit_context_memory_summary(text: str, max_chars: int) -> str:
     """Shorten valid sections independently so no heading is lost at the cap."""
     bodies = parse_context_memory_summary(text)
     if bodies is None:
-        return str(text or "").strip()
+        raise ValueError("Context memory must contain the six required sections in order")
     headings = [f"## {name}\n" for name in CONTEXT_MEMORY_SECTIONS]
     overhead = sum(len(heading) for heading in headings) + 2 * (len(headings) - 1)
     if overhead + 2 * len(bodies) > max_chars:
@@ -221,19 +221,26 @@ class ContextMemoryMixin:
                 current_chunk_index = index
                 chunk_events = self.checkpoint_summary_events(chunk, summary)
                 chunk_chars.append(encoded_json_length(chunk_events))
-                summary = await self.ai.summarize_context_memory(
-                    chunk_events,
-                    max_chars=min(self.config.ai.ai_context_summary_max_chars, CHECKPOINT_MEMORY_CHARS),
-                    on_retry=on_retry,
-                    on_context_compacted=on_context_compacted,
-                    on_model_response=log_summary_usage,
-                    on_context_capture=self.capture_model_context,
-                )
-                if parse_context_memory_summary(summary) is None:
-                    raise ValueError(
-                        f"Context memory response for block {index + 1}/{len(chunks)} "
-                        "omitted or reordered required sections"
-                    )
+                for attempt in range(2):
+                    try:
+                        candidate = await self.ai.summarize_context_memory(
+                            chunk_events,
+                            max_chars=min(self.config.ai.ai_context_summary_max_chars, CHECKPOINT_MEMORY_CHARS),
+                            on_retry=on_retry,
+                            on_context_compacted=on_context_compacted,
+                            on_model_response=log_summary_usage,
+                            on_context_capture=self.capture_model_context,
+                        )
+                        if parse_context_memory_summary(candidate) is None:
+                            raise ValueError("omitted or reordered required sections")
+                        summary = candidate
+                        break
+                    except ValueError:
+                        if attempt:
+                            raise ValueError(
+                                f"Context memory response for block {index + 1}/{len(chunks)} "
+                                "omitted or reordered required sections"
+                            ) from None
                 summary = fit_context_memory_summary(summary, CHECKPOINT_MEMORY_CHARS)
         except Exception as exc:
             await self.record(
@@ -288,7 +295,10 @@ class ContextMemoryMixin:
             return None
         covered = int(checkpoint.get("covered_event_count") or 0)
         summary = str(checkpoint.get("summary") or "").strip()
-        if covered <= 0 or covered > len(events) or not summary:
+        if (covered <= 0 or covered > len(events)
+                or parse_context_memory_summary(summary) is None
+                or len(summary) > CHECKPOINT_MEMORY_CHARS
+                or checkpoint.get("run_id", self.recorder.run_id) != self.recorder.run_id):
             return None
         return checkpoint
 
@@ -341,7 +351,7 @@ class ContextMemoryMixin:
         events: list[dict[str, Any]],
         checkpoint: dict[str, Any] | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        checkpoint = self.valid_context_checkpoint(events) if checkpoint is None else checkpoint
+        checkpoint = self.valid_context_checkpoint(events)
         if checkpoint is None:
             return events, None
         covered = int(checkpoint.get("covered_event_count") or 0)

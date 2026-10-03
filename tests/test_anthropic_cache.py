@@ -282,7 +282,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 return {
                     "content": [{
                         "type": "text",
-                        "text": "Waiting for user confirmation before the next physical step. " + ("context " * 10_000),
+                        "text": "Waiting for the armed event. " + ("context " * 10_000),
                     }]
                 }
 
@@ -298,7 +298,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 "response_session_profile_id": "profile",
                 "current_state_provider": lambda: {
                     "PENDING_OBJECTIVE": {"status": "active", "objective": "Continue protocol"},
-                    "ACTIVE_EVENT_WAITS": {"count": 0},
+                    "ACTIVE_EVENT_WAITS": {"count": 1, "waits": ["execution_finished"]},
                 },
                 "on_context_compacted": on_compacted,
             }
@@ -484,10 +484,17 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 provider.config.wire_api = transport
                 usage = {"input_tokens": 200, "output_tokens": 12, "custom_detail": {"billed": True}}
                 captured, metrics = [], []
+                memory = "\n\n".join(
+                    f"## {heading}\nMemory" for heading in (
+                        "Objective and success criteria", "Confirmed progress and decisions",
+                        "Blockers and unresolved questions", "Next actions",
+                        "Artifacts and locations", "User preferences and constraints",
+                    )
+                )
                 async def post(_payload, **_kwargs):
-                    return {"usage": usage, "content": [{"type": "text", "text": "Memory"}],
-                            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Memory"}]}],
-                            "choices": [{"message": {"content": "Memory"}}]}
+                    return {"usage": usage, "content": [{"type": "text", "text": memory}],
+                            "output": [{"type": "message", "content": [{"type": "output_text", "text": memory}]}],
+                            "choices": [{"message": {"content": memory}}]}
                 async def capture(payload, metadata):
                     captured.append(metadata)
                     return {"path": "summary.json"}
@@ -499,7 +506,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 summary = await provider.summarize_context_memory(
                     [], on_model_response=record, on_context_capture=capture,
                 )
-                self.assertEqual(summary, "Memory")
+                self.assertEqual(summary, memory)
                 self.assertEqual(len(metrics), 1)
                 self.assertEqual(metrics[0]["raw_usage"], usage)
                 self.assertEqual(metrics[0]["usage_purpose"], "context_summary")

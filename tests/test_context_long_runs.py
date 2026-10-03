@@ -1,6 +1,10 @@
 from copy import deepcopy
 import json
+import sys
+import types
 import unittest
+
+sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
 
 from backend.ai_provider import AiProvider, compact_chat_transcript, current_state_message, request_context_message
 from backend.anthropic_cache import complete_transcript
@@ -37,10 +41,13 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                 return {"text": "I will continue.", "tool_calls": []}
             status_events = [event for event in events if event.get("tool") == "execution_status_summary"]
             self.assertEqual(status_events[-1]["result"]["executor"]["current_frame"], 42)
-            return {"text": "Waiting for user confirmation before continuing.", "tool_calls": []}
+            await tool("dashboard_request_user_input", {"question": "¿Qué reservorio?", "reason": "Falta la selección"})
+            return {"text": "¿Qué reservorio?", "tool_calls": []}
 
         async def tool(name, args):
             calls.append(name)
+            if name == "dashboard_request_user_input":
+                return {"ok": True, "handoff": True, "question": args["question"]}
             return large_result
 
         provider._ask_with_tools_once = one
@@ -49,7 +56,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
             current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active", "objective": "Continue the plan"},
                                            "ACTIVE_EVENT_WAITS": {"count": 0}},
         )
-        self.assertEqual(calls, ["execution_status_summary"])
+        self.assertEqual(calls, ["execution_status_summary", "dashboard_request_user_input"])
         self.assertLess(attempts[-1], 10_000)
 
     async def test_120_rounds_changing_guides_wakeups_and_compaction(self):
@@ -151,13 +158,17 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                 current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"}})
         self.assertEqual(len(attempts), 3)
 
-    async def test_substantive_blocker_or_question_is_not_forced_into_tool_use(self):
+    async def test_blocker_text_in_any_language_requires_explicit_handoff(self):
         provider = AiProvider(AiConfig(enabled=True, api_key="test"))
-        async def one(*args, **kwargs): return {"text": "Hardware unavailable. Please reconnect the camera."}
+        attempts = []
+        async def one(*args, **kwargs):
+            attempts.append(1)
+            return {"text": "La cámara no está disponible. ¿Puedes reconectarla?"}
         provider._ask_with_tools_once = one
-        result = await provider.ask_with_tools(GOAL, [], [], None,
-            current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active"}})
-        self.assertEqual(result["semantic_retries"], 0)
+        with self.assertRaisesRegex(RuntimeError, "goal remains active"):
+            await provider.ask_with_tools(GOAL, [], [], None,
+                current_state_provider=lambda: {"PENDING_OBJECTIVE": {"status": "active", "objective": GOAL}})
+        self.assertEqual(len(attempts), 3)
 
     async def test_active_goal_forces_continuation_after_nonterminal_narrative(self):
         provider = AiProvider(AiConfig(enabled=True, api_key="test"))
@@ -168,10 +179,13 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
             if len(prompts) == 1:
                 return {"text": "I reviewed the current state and will continue."}
             await call_tool("next_step", {})
-            return {"text": "Waiting for user confirmation before the next step.\nNEXT_GUIDES: []"}
+            await call_tool("dashboard_request_user_input", {"question": "次の手順を確認しますか？", "reason": "確認が必要"})
+            return {"text": "次の手順を確認しますか？\nNEXT_GUIDES: []"}
 
         async def tool(name, args):
             calls.append((name, args))
+            if name == "dashboard_request_user_input":
+                return {"ok": True, "handoff": True, "question": args["question"]}
             return {"ok": True}
 
         provider._ask_with_tools_once = one
@@ -184,7 +198,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result["semantic_retries"], 1)
-        self.assertEqual(calls, [("next_step", {})])
+        self.assertEqual([name for name, _ in calls], ["next_step", "dashboard_request_user_input"])
         self.assertEqual(len(prompts), 2)
 
     async def test_wait_firing_during_inference_does_not_schedule_duplicate_continuation(self):
@@ -211,15 +225,22 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                     captures.append(deepcopy(payload))
                     counter += 1
                     if transport == "responses":
-                        output = ([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Blocked: need user input."}]}]
+                        output = ([{"type": "function_call", "id": f"fc-{counter}",
+                                    "call_id": f"call-{counter}", "name": "dashboard_request_user_input",
+                                    "arguments": '{"question":"¿Qué reservorio?","reason":"Falta selección"}'}]
                                   if counter > 120 else [{"type": "function_call", "id": f"fc-{counter}",
                                     "call_id": f"call-{counter}", "name": "test_operation", "arguments": "{}"}])
                         return {"id": f"response-{counter}", "output": output, "usage": {}}
-                    message = ({"role": "assistant", "content": "Blocked: need user input."} if counter > 120 else
+                    message = ({"role": "assistant", "content": "", "tool_calls": [{"id": f"call-{counter}",
+                         "type": "function", "function": {"name": "dashboard_request_user_input",
+                         "arguments": '{"question":"¿Qué reservorio?","reason":"Falta selección"}'}}]} if counter > 120 else
                         {"role": "assistant", "content": "Step " + "narrative " * 300, "tool_calls": [{"id": f"call-{counter}",
                          "type": "function", "function": {"name": "test_operation", "arguments": "{}"}}]})
                     return {"choices": [{"message": message}], "usage": {}}
-                async def tool(*args): return {"ok": True, "details": "status " * 700, "frame_count": counter}
+                async def tool(name, arguments):
+                    if name == "dashboard_request_user_input":
+                        return {"ok": True, "handoff": True, "question": arguments["question"]}
+                    return {"ok": True, "details": "status " * 700, "frame_count": counter}
                 async def compact(details): compactions.append(details)
                 provider._post_response = provider._post_chat_completion = post
                 result = await provider.ask_with_tools(GOAL, [], [{"name": "test_operation", "description": "schema " * 1500}], tool,
@@ -227,7 +248,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                         "CURRENT_STATE_ESSENTIAL": {"frame": counter}, "COMPLETED_STEPS": {"steps": []},
                         "ACTIVE_EVENT_WAITS": {"count": 0}}, on_context_compacted=compact)
                 self.assertEqual(len(captures), 121)
-                self.assertEqual(len(result["tool_calls"]), 120)
+                self.assertEqual(len(result["tool_calls"]), 121)
                 self.assertGreaterEqual(len(compactions), 3)
                 final_payload = json.dumps(captures[-1]).replace('\\"', '"')
                 if transport == "responses":

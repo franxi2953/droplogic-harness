@@ -1,5 +1,8 @@
 import asyncio
+import json
 from types import SimpleNamespace
+
+import pytest
 
 from backend.context_memory import (
     CONTEXT_MEMORY_SECTIONS,
@@ -115,7 +118,7 @@ class FakeAi:
 
     async def summarize_context_memory(self, events, **kwargs):
         self.calls.append(events)
-        if len(self.calls) == self.fail_at:
+        if len(self.calls) == self.fail_at or (isinstance(self.fail_at, set) and len(self.calls) in self.fail_at):
             return "malformed response"
         return structured_memory(f"memory pass {len(self.calls)}")
 
@@ -141,13 +144,18 @@ def test_checkpoint_commits_only_after_every_chunk_succeeds() -> None:
     events = [{"type": "agent_steer", "t": index, "text": f"step {index}:" + "x" * 900}
               for index in range(70)]
     prior = {"summary": structured_memory("earlier"), "covered_event_count": 1}
-    failing = FakeMemory(FakeAi(fail_at=2), prior)
+    failing = FakeMemory(FakeAi(fail_at={2, 3}), prior)
     result = asyncio.run(failing.ensure_context_checkpoint(events, None, None))
     assert result == prior
     assert failing.recorder.writes == []
-    assert len(failing.ai.calls) == 2
+    assert len(failing.ai.calls) == 3
     assert failing.ai.calls[0][0]["type"] == "previous_context_checkpoint"
     assert failing.ai.calls[1][0]["type"] == "previous_context_checkpoint"
+
+    recovered = FakeMemory(FakeAi(fail_at=2), prior)
+    repaired = asyncio.run(recovered.ensure_context_checkpoint(events, None, None))
+    assert repaired["covered_event_count"] == len(events) - 2
+    assert parse_context_memory_summary(repaired["summary"]) is not None
 
     succeeding = FakeMemory(FakeAi(), prior)
     result = asyncio.run(succeeding.ensure_context_checkpoint(events, None, None))
@@ -156,3 +164,76 @@ def test_checkpoint_commits_only_after_every_chunk_succeeds() -> None:
     assert succeeding.recorder.writes == [result]
     assert parse_context_memory_summary(result["summary"]) is not None
     assert all(encoded_json_length(call) < CHECKPOINT_SUMMARY_REQUEST_CHARS for call in succeeding.ai.calls)
+
+
+def test_invalid_legacy_checkpoint_is_rejected_and_rebuilt() -> None:
+    events = [{"type": "agent_steer", "t": index, "text": f"step {index}:" + "x" * 900}
+              for index in range(70)]
+    prior = {"run_id": "test-run", "summary": "(the summary text)\nNEXT_GUIDES: []", "covered_event_count": 68}
+    memory = FakeMemory(FakeAi(), prior)
+    assert memory.valid_context_checkpoint(events) is None
+    assert memory.events_for_model_from_checkpoint(events, prior)[0] == events
+    rebuilt = asyncio.run(memory.ensure_context_checkpoint(events, None, None))
+    assert rebuilt["previous_covered_event_count"] == 0
+    assert rebuilt["covered_event_count"] == len(events) - 2
+    assert parse_context_memory_summary(rebuilt["summary"]) is not None
+
+
+@pytest.mark.parametrize("transport", ["responses", "chat_completions", "anthropic_messages"])
+def test_summary_model_enforces_sections_for_every_transport(transport: str) -> None:
+    import sys
+    import types
+    sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
+    from backend.ai_provider import AiProvider
+    from backend.config import AiConfig
+
+    provider = AiProvider(AiConfig(enabled=True, api_key="test", base_url="https://test.invalid/v1",
+                                   model="test", wire_api=transport))
+    captured = []
+    async def capture(payload, metadata):
+        captured.append((payload, metadata))
+        return {"path": "summary.json"}
+    async def post(payload, **kwargs):
+        if transport == "responses":
+            return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "not structured"}]}], "usage": {}}
+        if transport == "chat_completions":
+            return {"choices": [{"message": {"content": "not structured"}}], "usage": {}}
+        return {"content": [{"type": "text", "text": "not structured"}], "usage": {}}
+    provider._post_response = post
+    provider._post_chat_completion = post
+    provider._post_anthropic_message = post
+    with pytest.raises(ValueError, match="six required sections"):
+        asyncio.run(provider.summarize_context_memory(
+            [{"type": "agent_steer", "text": "retain this decision"}],
+            on_context_capture=capture,
+        ))
+    assert len(captured) == 1
+    payload, metadata = captured[0]
+    assert metadata["purpose"] == "context_summary"
+    assert all(section in json.dumps(payload) for section in CONTEXT_MEMORY_SECTIONS)
+    assert "current, recent and decision-critical facts first" in json.dumps(payload)
+
+
+@pytest.mark.parametrize("transport", ["responses", "chat_completions", "anthropic_messages"])
+def test_summary_model_preserves_all_sections_when_fitting(transport: str) -> None:
+    import sys
+    import types
+    sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
+    from backend.ai_provider import AiProvider
+    from backend.config import AiConfig
+
+    provider = AiProvider(AiConfig(enabled=True, api_key="test", base_url="https://test.invalid/v1",
+                                   model="test", wire_api=transport))
+    full = structured_memory("important recent decision. " * 50)
+    async def post(payload, **kwargs):
+        if transport == "responses":
+            return {"output": [{"type": "message", "content": [{"type": "output_text", "text": full}]}], "usage": {}}
+        if transport == "chat_completions":
+            return {"choices": [{"message": {"content": full}}], "usage": {}}
+        return {"content": [{"type": "text", "text": full}], "usage": {}}
+    provider._post_response = post
+    provider._post_chat_completion = post
+    provider._post_anthropic_message = post
+    result = asyncio.run(provider.summarize_context_memory([], max_chars=1_200))
+    assert len(result) <= 1_200
+    assert parse_context_memory_summary(result) is not None
