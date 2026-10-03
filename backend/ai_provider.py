@@ -68,6 +68,7 @@ DASHBOARD_CURRENT_STATE_PREFIX = "CURRENT_STATE (authoritative, replaceable):\n"
 DASHBOARD_HISTORICAL_PREFIX = "HISTORICAL_TIMELINE (past events only, compactable):\n"
 DASHBOARD_REQUEST_PREFIX = "CURRENT_USER_REQUEST:\n"
 DASHBOARD_CONVERSATION_UPDATE_PREFIX = "CONVERSATION_UPDATE (append-only within this turn):\n"
+DASHBOARD_GUIDES_PREFIX = "CURRENT_OPERATING_GUIDES (current selection, replaceable):\n"
 DASHBOARD_AGENT_INSTRUCTIONS = (
     "You are the DropLogic Dashboard agent controlling BoxMini through MCP tools. "
     "When the user asks for an action, call the appropriate MCP tools and execute it; "
@@ -315,6 +316,8 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
             item
             for item in messages
             if item.get("role") == "system"
+            or (item.get("role") == "developer" and isinstance(item.get("content"), str)
+                and item["content"].startswith(DASHBOARD_GUIDES_PREFIX))
             or is_dashboard_request_message(item)
             or (is_dashboard_historical_message(item) and "run_context_checkpoint" in item["content"])
         ]
@@ -488,7 +491,7 @@ def response_context_char_limit(max_context_chars: int | None) -> int:
 
 def is_dashboard_context_input(item: dict[str, Any]) -> bool:
     return (
-        item.get("role") == "user"
+        item.get("role") in {"user", "developer"}
         and isinstance(item.get("content"), str)
         and (
             item["content"].startswith(DASHBOARD_CONTEXT_PREFIX)
@@ -496,6 +499,7 @@ def is_dashboard_context_input(item: dict[str, Any]) -> bool:
             or item["content"].startswith(DASHBOARD_HISTORICAL_PREFIX)
             or item["content"].startswith(DASHBOARD_REQUEST_PREFIX)
             or item["content"].startswith(DASHBOARD_CONVERSATION_UPDATE_PREFIX)
+            or item["content"].startswith(DASHBOARD_GUIDES_PREFIX)
         )
     )
 
@@ -636,6 +640,10 @@ class AiProvider:
         metrics["request_chars"] = request_chars
         metrics["context_budget_chars"] = context_budget_chars
         metrics["image_wire_chars"] = image_wire_chars(payload)
+        metrics["estimated_image_tokens"] = count_input_images(payload) * IMAGE_CONTEXT_TOKEN_BUDGET
+        metrics["estimated_text_tokens"] = estimate_tokens_from_chars(
+            encoded_json_length(redact_image_wire_payload(payload)), chars_per_token
+        )
         metrics["estimated_context_tokens"] = estimated_tokens
         metrics["context_estimator_chars_per_token"] = round(chars_per_token, 4)
         metrics["context_token_limit"] = effective_context_token_limit(self.config)
@@ -1169,12 +1177,8 @@ class AiProvider:
             initial_guides,
             initial_guide_feedback,
         )
-        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-            instructions,
-            pinned_snapshot,
-            current,
-            conversation_turn=conversation_turn,
-        )
+        effective_instructions = instructions_with_pinned_context(instructions, initial_stable_context)
+        volatile_message = current_state_message(current, conversation_turn=conversation_turn)
         prompt_cache_key = (
             responses_prompt_cache_key(
                 response_session_key,
@@ -1216,13 +1220,14 @@ class AiProvider:
             response_session.items = []
             response_context_meta["reused"] = False
             response_context_meta["reset_reason"] = "response_context_budget_exceeded_before_request"
+        input_list.insert(0, response_guide_message(initial_guides, initial_guide_feedback))
         input_list.extend(context_input)
         input_list.append(volatile_message)
         payload = {
+            "tools": response_tools,
             "model": self.config.model,
             "instructions": effective_instructions,
             "input": input_list,
-            "tools": response_tools,
             "tool_choice": "auto",
         }
         if prompt_cache_key:
@@ -1298,6 +1303,7 @@ class AiProvider:
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                result, attachments = pop_model_attachments(result)
                 synthetic_event = {
                     "type": "mcp_tool_result",
                     "tool": name,
@@ -1312,7 +1318,6 @@ class AiProvider:
                     if current_state_provider is not None
                     else build_authoritative_current_state(state_events)
                 )
-                result, attachments = pop_model_attachments(result)
                 compacted_result = annotate_recent_tool_result(
                     compact_chat_tool_result(result, round_tool_output_chars, tool=name),
                     current,
@@ -1350,30 +1355,16 @@ class AiProvider:
             # Rewrite historical evidence only at the full-request budget gate.
             compacted_tool_history = compacted_tools = 0
             next_turn_context = turn_scoped_context(pinned_context)
-            if next_turn_context != last_turn_context:
-                previous_stable, previous_guides, previous_feedback = last_turn_context
-                stable_context, selected_guides, guide_feedback = next_turn_context
-                input_list.append(
-                    conversation_update_message(
-                        conversation_turn=conversation_turn,
-                        mcp_round=round_index + 1,
-                        stable_context=(
-                            stable_context if stable_context != previous_stable else None
-                        ),
-                        selected_guides=(
-                            selected_guides if selected_guides != previous_guides else None
-                        ),
-                        guide_feedback=(
-                            guide_feedback if guide_feedback != previous_feedback else None
-                        ),
-                    )
-                )
-                last_turn_context = next_turn_context
+            stable_context, selected_guides, guide_feedback = next_turn_context
+            if stable_context != last_turn_context[0]:
+                effective_instructions = instructions_with_pinned_context(instructions, stable_context)
+            input_list[0] = response_guide_message(selected_guides, guide_feedback)
+            last_turn_context = next_turn_context
             followup = {
+                "tools": response_tools,
                 "model": self.config.model,
                 "instructions": effective_instructions,
                 "input": input_list,
-                "tools": response_tools,
             }
             if prompt_cache_key:
                 followup["prompt_cache_key"] = prompt_cache_key
@@ -1502,20 +1493,21 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-            instructions, pinned_context, current
-        )
+        stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
+        effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+        volatile_message = current_state_message(current)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": effective_instructions},
+            chat_guide_message(selected_guides, guide_feedback),
             historical_context_message(history),
             request_context_message(prompt),
             volatile_message,
         ]
         chat_tools = mcp_tools_to_chat_tools(tools)
         payload = {
+            "tools": chat_tools,
             "model": self.config.model,
             "messages": messages,
-            "tools": chat_tools,
             "tool_choice": "auto",
         }
         if session_key:
@@ -1572,10 +1564,12 @@ class AiProvider:
                 break
             messages.append(chat_assistant_message(data))
             round_tool_output_chars = active_tool_output_chars(max_tool_output_chars, len(calls))
+            image_messages: list[dict[str, Any]] = []
             for call_index, call in enumerate(calls):
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                result, attachments = pop_model_attachments(result)
                 # Build a replaceable state block from the latest successful
                 # result.  It is refreshed before the next model request; it
                 # never competes with stale historical events.
@@ -1593,7 +1587,7 @@ class AiProvider:
                     if current_state_provider is not None
                     else build_authoritative_current_state(state_events)
                 )
-                result, _attachments = pop_model_attachments(result)
+                image_messages.extend(chat_attachment_messages(name, call["call_id"], attachments))
                 compacted_result = annotate_recent_tool_result(
                     compact_chat_tool_result(result, round_tool_output_chars, tool=name), current, name
                 )
@@ -1619,18 +1613,19 @@ class AiProvider:
                 # another turn after the dashboard has cleared the goal.
                 break
             compacted_tool_history = compacted_tools = 0
-            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-                instructions, pinned_context, current
-            )
+            stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
+            effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+            volatile_message = current_state_message(current)
             messages[0] = {"role": "system", "content": effective_instructions}
+            messages[1] = chat_guide_message(selected_guides, guide_feedback)
             # The mutable state and selected guides stay after the append-only
             # tool transcript, leaving the reusable prefix byte-identical.
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
             messages.append(volatile_message)
             followup = {
-                "model": self.config.model,
-                "messages": messages,
                 "tools": chat_tools,
+                "model": self.config.model,
+                "messages": [*messages, *image_messages],
                 "tool_choice": "auto",
             }
             if session_key:
@@ -1738,20 +1733,20 @@ class AiProvider:
             current = current_state_provider()
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-            instructions, pinned_context, current
-        )
+        stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
+        effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+        volatile_message = current_state_message(current)
         messages: list[dict[str, Any]] = [
             historical_context_message(history),
             request_context_message(prompt),
             volatile_message,
         ]
-        anthropic_tools = mcp_tools_to_anthropic_tools(tools)
+        anthropic_tools = sorted(mcp_tools_to_anthropic_tools(tools), key=lambda tool: tool["name"])
         payload = {
-            "model": self.config.model,
-            "system": effective_instructions,
-            "messages": messages,
             "tools": anthropic_tools,
+            "model": self.config.model,
+            "system": anthropic_system_blocks(effective_instructions, selected_guides, guide_feedback),
+            "messages": messages,
             "max_tokens": 8192,
         }
         apply_anthropic_options(payload, self.config)
@@ -1804,11 +1799,13 @@ class AiProvider:
                 break
             messages.append(anthropic_assistant_message(data))
             tool_results = []
+            image_blocks: list[dict[str, Any]] = []
             round_tool_output_chars = active_tool_output_chars(max_tool_output_chars, len(calls))
             for call_index, call in enumerate(calls):
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                result, attachments = pop_model_attachments(result)
                 synthetic_event = {
                     "type": "mcp_tool_result",
                     "tool": name,
@@ -1823,7 +1820,7 @@ class AiProvider:
                     if current_state_provider is not None
                     else build_authoritative_current_state(state_events)
                 )
-                result, _attachments = pop_model_attachments(result)
+                image_blocks.extend(anthropic_attachment_blocks(name, call["call_id"], attachments))
                 compacted_result = annotate_recent_tool_result(
                     compact_chat_tool_result(result, round_tool_output_chars, tool=name), current, name
                 )
@@ -1845,18 +1842,22 @@ class AiProvider:
             if goal_handoff_result is not None:
                 break
             compacted_tool_history = compacted_tools = 0
-            effective_instructions, volatile_message = stable_instructions_and_volatile_message(
-                instructions, pinned_context, current
-            )
+            stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
+            effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+            volatile_message = current_state_message(current)
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
             messages.append(volatile_message)
             followup = {
-                "model": self.config.model,
-                "system": effective_instructions,
-                "messages": messages,
                 "tools": anthropic_tools,
+                "model": self.config.model,
+                "system": anthropic_system_blocks(effective_instructions, selected_guides, guide_feedback),
+                "messages": deepcopy(messages),
                 "max_tokens": 8192,
             }
+            if image_blocks:
+                followup["messages"][-1]["content"] = [
+                    {"type": "text", "text": volatile_message["content"]}, *image_blocks,
+                ]
             apply_anthropic_options(followup, self.config)
             compaction_details = self.enforce_context_budget(followup, "anthropic_messages")
             if compaction_details is not None and on_context_compacted is not None:
@@ -1890,6 +1891,9 @@ class AiProvider:
                 if context_capture:
                     metrics["context_capture"] = context_capture
                 await on_model_response(metrics)
+            if image_blocks:
+                # Image bytes are request-scoped and must not become transcript history.
+                degrade_image_messages(messages, [len(messages) - 1])
             await emit_anthropic_thinking(data, round_index, emitted_reasoning, on_reasoning)
             all_reasoning.extend(extract_anthropic_thinking(data))
             await emit_anthropic_text(data, round_index, emitted_texts, on_text)
@@ -2017,6 +2021,7 @@ class AiProvider:
         emitted_reasoning: set[str] = set()
         goal_completion_result = None
         goal_handoff_result = None
+        pending_image_blocks: list[dict[str, Any]] = []
 
         while True:
             if current_state_provider is not None:
@@ -2027,9 +2032,9 @@ class AiProvider:
             system = instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned)
             system += (
                 "\n\nClaude context layout: only the final user-message text block contains the "
-                "authoritative CURRENT_STATE and current guide-declaration feedback. Its "
+                "authoritative CURRENT_STATE. Its "
                 "_dashboard_conversation field identifies this dashboard turn. Read that block "
-                "first on every round. CURRENT_OPERATING_GUIDES in that final block contains only "
+                "first on every round. CURRENT_OPERATING_GUIDES in the system blocks contains only "
                 "the currently selected detailed guides. Tool results, assistant reasoning and narrative "
                 "memory in the transcript are ordered causal evidence. Later tool results in the same "
                 "conversation turn supersede snapshot facts only when they explicitly report a newer value. "
@@ -2039,18 +2044,18 @@ class AiProvider:
                 current,
                 conversation_turn=conversation_turn,
             )["content"]
-            if guide_feedback:
-                volatile += "\n\n" + guide_feedback
 
             def make_payload(transcript=None) -> dict[str, Any]:
                 result = cached_messages_payload(
                     model=self.config.model, system=system, tools=anthropic_tools,
                     transcript=messages if transcript is None else transcript, volatile_text=volatile,
-                    guide_text=selected_guides,
+                    guide_text=(selected_guides or "(none)") + ("\n\n" + guide_feedback if guide_feedback else ""),
                     ttl=self.config.anthropic_cache_ttl, previous_boundary=previous_boundary,
                     automatic=self.config.anthropic_cache_mode == "automatic",
                     static_prefix=self.config.anthropic_cache_mode == "static_prefix",
                 )
+                if pending_image_blocks:
+                    result["messages"][-1]["content"][-1:-1] = deepcopy(pending_image_blocks)
                 apply_anthropic_options(result, self.config)
                 return result
 
@@ -2171,18 +2176,20 @@ class AiProvider:
             messages.append(deepcopy(anthropic_assistant_message(data)))
             save_transcript(complete=False)
             tool_results = []
+            next_image_blocks: list[dict[str, Any]] = []
             output_limit = active_tool_output_chars(max_tool_output_chars, len(calls))
             for call_index, call in enumerate(calls):
                 name, arguments = call["name"], call["arguments"]
                 result = await call_tool(name, arguments)
                 ok = not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError")))
+                result, attachments = pop_model_attachments(result)
                 state_events.append({
                     "type": "mcp_tool_result", "tool": name, "ok": ok,
                     "result": deepcopy(result), "arguments": arguments, "ts": time.time(),
                 })
                 current = (current_state_provider() if current_state_provider is not None
                            else build_authoritative_current_state(state_events))
-                result, _attachments = pop_model_attachments(result)
+                next_image_blocks.extend(anthropic_attachment_blocks(name, call["call_id"], attachments))
                 compacted = annotate_recent_tool_result(
                     compact_chat_tool_result(result, output_limit, tool=name),
                     current,
@@ -2213,6 +2220,7 @@ class AiProvider:
             save_transcript()
             if goal_completion_result is not None or goal_handoff_result is not None:
                 break
+            pending_image_blocks = next_image_blocks
             round_index += 1
 
         text = extract_anthropic_text(data)
@@ -3262,6 +3270,22 @@ def stable_instructions_and_volatile_message(
     return stable_instructions, {"role": "user", "content": volatile}
 
 
+def response_guide_message(selected_guides: str, guide_feedback: str) -> dict[str, Any]:
+    sections = [DASHBOARD_GUIDES_PREFIX + (selected_guides or "(none)")]
+    if guide_feedback:
+        sections.append(guide_feedback)
+    return {"role": "developer", "content": "\n\n".join(sections)}
+
+
+def chat_guide_message(selected_guides: str, guide_feedback: str) -> dict[str, Any]:
+    return {"role": "system", "content": response_guide_message(selected_guides, guide_feedback)["content"]}
+
+
+def anthropic_system_blocks(instructions: str, selected_guides: str, guide_feedback: str) -> list[dict[str, str]]:
+    guide = response_guide_message(selected_guides, guide_feedback)["content"]
+    return [{"type": "text", "text": instructions}, {"type": "text", "text": guide}]
+
+
 def dashboard_context_sections(
     events: list[dict[str, Any]],
     prompt: str,
@@ -3616,7 +3640,9 @@ def estimate_tokens_from_chars(
 
 def count_input_images(payload: Any) -> int:
     if isinstance(payload, dict):
-        count = 1 if payload.get("type") == "input_image" else 0
+        count = 1 if payload.get("type") == "input_image" or (
+            payload.get("type") == "image" and isinstance(payload.get("source"), dict)
+        ) or (payload.get("type") == "image_url" and isinstance(payload.get("image_url"), dict)) else 0
         return count + sum(count_input_images(value) for value in payload.values())
     if isinstance(payload, list):
         return sum(count_input_images(item) for item in payload)
@@ -3631,6 +3657,12 @@ def image_wire_chars(payload: Any) -> int:
             image_url = payload.get("image_url")
             if isinstance(image_url, str) and image_url.startswith("data:image/"):
                 total += len(image_url)
+        elif payload.get("type") == "image" and isinstance(payload.get("source"), dict):
+            source = payload["source"]
+            if source.get("type") == "base64":
+                total += len(str(source.get("data") or ""))
+        elif payload.get("type") == "image_url" and isinstance(payload.get("image_url"), dict):
+            total += len(str(payload["image_url"].get("url") or ""))
         return total + sum(image_wire_chars(value) for value in payload.values())
     if isinstance(payload, list):
         return sum(image_wire_chars(item) for item in payload)
@@ -3646,6 +3678,12 @@ def redact_image_wire_payload(payload: Any) -> Any:
             if isinstance(image_url, str) and image_url.startswith("data:image/"):
                 mime = image_url.partition(";")[0].removeprefix("data:") or "image"
                 copy["image_url"] = f"[{mime} bytes delivered as image input]"
+        elif copy.get("type") == "image" and isinstance(copy.get("source"), dict):
+            if copy["source"].get("type") == "base64":
+                copy["source"]["data"] = "[bytes delivered as image input]"
+        elif copy.get("type") == "image_url" and isinstance(copy.get("image_url"), dict):
+            if str(copy["image_url"].get("url") or "").startswith("data:image/"):
+                copy["image_url"]["url"] = "[bytes delivered as image input]"
         return copy
     if isinstance(payload, list):
         return [redact_image_wire_payload(item) for item in payload]
@@ -3671,10 +3709,11 @@ def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
         },
         "tools_schema": {"label": "Tool Schema", "chars": encoded_json_length(payload.get("tools") or [])},
         "user_context": {"label": "Guide/Event Log", "chars": 0},
+        "guides": {"label": "Selected Guides", "chars": 0},
         "volatile_state": {"label": "Current State / Turn Guides", "chars": 0},
         "model_history": {"label": "Model History", "chars": 0},
         "tool_outputs": {"label": "Tool Outputs", "chars": 0},
-        "images": {"label": "Images", "chars": 0, "count": 0},
+        "images": {"label": "Images", "chars": 0, "count": 0, "estimated_tokens": 0},
         "overhead": {"label": "Overhead", "chars": 0},
     }
     input_list = payload.get("input")
@@ -3694,7 +3733,13 @@ def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 buckets["model_history"]["chars"] += encoded_json_length(item)
                 continue
             if role == "system":
-                buckets["instructions"]["chars"] += encoded_json_length(item)
+                if isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_GUIDES_PREFIX):
+                    buckets["guides"]["chars"] += encoded_json_length(item)
+                else:
+                    buckets["instructions"]["chars"] += encoded_json_length(item)
+                continue
+            if role == "developer" and isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_GUIDES_PREFIX):
+                buckets["guides"]["chars"] += encoded_json_length(item)
                 continue
             if role == "user":
                 if is_anthropic_tool_result_message(item):
@@ -3711,12 +3756,20 @@ def payload_context_breakdown(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 )
                 buckets["images"]["chars"] += image_chars
                 buckets["images"]["count"] += image_count
+                buckets["images"]["estimated_tokens"] += image_count * IMAGE_CONTEXT_TOKEN_BUDGET
                 buckets["overhead"]["chars"] += max(0, encoded_json_length(item) - text_chars - image_chars)
                 continue
             buckets["overhead"]["chars"] += encoded_json_length(item)
     known = sum(int(item.get("chars") or 0) for item in buckets.values())
     total = encoded_json_length(payload)
     buckets["overhead"]["chars"] += max(0, total - known)
+    system = payload.get("system")
+    if isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and str(block.get("text") or "").startswith(DASHBOARD_GUIDES_PREFIX):
+                size = encoded_json_length(block)
+                buckets["instructions"]["chars"] -= size
+                buckets["guides"]["chars"] += size
     return [value for value in buckets.values() if int(value.get("chars") or 0) > 0 or value.get("count")]
 
 
@@ -3739,7 +3792,7 @@ def input_content_breakdown(content: Any) -> tuple[int, int, int]:
         if not isinstance(part, dict):
             text_chars += encoded_json_length(part)
             continue
-        if part.get("type") == "input_image":
+        if part.get("type") in {"input_image", "image", "image_url"}:
             image_count += 1
             image_chars += encoded_json_length(part)
         else:
@@ -3805,6 +3858,39 @@ def model_attachment_messages(tool: str, call_id: str, attachments: list[dict[st
                 ],
             }
         )
+    return messages
+
+
+def anthropic_attachment_blocks(tool: str, call_id: str, attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    blocks = []
+    for attachment in attachments:
+        if attachment.get("type") != "input_image" or not attachment.get("base64"):
+            continue
+        artifact = attachment.get("artifact") if isinstance(attachment.get("artifact"), dict) else {}
+        label = str(attachment.get("label") or artifact.get("path") or "visualizer frame")
+        blocks.extend([
+            {"type": "text", "text": f"Image from MCP tool {tool} ({call_id}): {label}. Inspect this frame now."},
+            {"type": "image", "source": {
+                "type": "base64",
+                "media_type": str(attachment.get("mime_type") or "image/png"),
+                "data": str(attachment["base64"]),
+            }},
+        ])
+    return blocks
+
+
+def chat_attachment_messages(tool: str, call_id: str, attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    messages = []
+    for attachment in attachments:
+        if attachment.get("type") != "input_image" or not attachment.get("base64"):
+            continue
+        artifact = attachment.get("artifact") if isinstance(attachment.get("artifact"), dict) else {}
+        label = str(attachment.get("label") or artifact.get("path") or "visualizer frame")
+        mime = str(attachment.get("mime_type") or "image/png")
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": f"Image from MCP tool {tool} ({call_id}): {label}. Inspect this frame now."},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{attachment['base64']}"}},
+        ]})
     return messages
 
 
@@ -4409,7 +4495,7 @@ def mcp_tools_to_response_tools(tools: list[dict[str, Any]]) -> list[dict[str, A
                 "parameters": parameters,
             }
         )
-    return response_tools
+    return sorted(response_tools, key=lambda tool: tool["name"])
 
 
 def mcp_tools_to_chat_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:

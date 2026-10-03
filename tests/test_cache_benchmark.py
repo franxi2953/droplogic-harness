@@ -19,7 +19,8 @@ class CacheBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["tools"][0]["input_schema"], captured["tools"][0]["input_schema"])
         self.assertEqual(result["messages"][0]["content"][0]["text"], "GOAL")
         self.assertNotIn("GUIDE", result["system"][0]["text"])
-        self.assertIn("GUIDE", result["messages"][-1]["content"][-1]["text"])
+        self.assertIn("GUIDE", result["system"][1]["text"])
+        self.assertNotIn("GUIDE", result["messages"][-1]["content"][-1]["text"])
 
     def test_responses_baseline_does_not_transplant_anthropic_thinking_signatures(self):
         messages = [{"role": "user", "content": [{"type": "text", "text": "GOAL"}]},

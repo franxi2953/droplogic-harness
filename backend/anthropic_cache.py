@@ -111,14 +111,16 @@ def cached_messages_payload(
     if isinstance(messages[-1]["content"], str):
         messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}]
     suffix = volatile_text
-    if guide_text:
-        suffix += "\n\nCURRENT_OPERATING_GUIDES (current selection):\n" + guide_text
     messages[-1]["content"].append({"type": "text", "text": suffix})
     system_blocks = [{"type": "text", "text": system, "cache_control": dict(control)}]
+    system_blocks.append({
+        "type": "text",
+        "text": "CURRENT_OPERATING_GUIDES (current selection, replaceable):\n" + (guide_text or "(none)"),
+    })
     payload = {
+        "tools": copied_tools,
         "model": model,
         "system": system_blocks,
-        "tools": copied_tools,
         "messages": messages,
         "max_tokens": 8192,
     }
