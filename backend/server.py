@@ -6629,7 +6629,10 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
 
         def serve_streamer(self, query: str) -> None:
             params = parse_qs(query)
-            options = {"source": "latest", "fresh": "true"}
+            requested_source = str((params.get("source") or ["processed"])[0] or "processed").strip().lower()
+            if requested_source not in {"latest", "processed", "snapshot", "raw", "camera_raw"}:
+                requested_source = "processed"
+            options = {"source": requested_source, "fresh": "true"}
             for key, low, high, default in (
                 ("fps", 1, 60, 24),
                 ("quality", 30, 95, 84),

@@ -6617,7 +6617,10 @@ function directStreamerUrlWithOptions(baseUrl, resolution) {
   const fullResolution = Boolean(options.full_resolution);
   try {
     const url = new URL(baseUrl, window.location.href);
-    url.searchParams.set("source", "latest");
+    // The latest frame may fall back to the raw capture while overlay
+    // processing is one frame behind.  The processed source keeps the
+    // electrode overlay present on every streamed frame.
+    url.searchParams.set("source", "processed");
     url.searchParams.set("fresh", "true");
     url.searchParams.set("fps", "24");
     url.searchParams.set("quality", fullResolution ? "92" : "84");
@@ -6631,7 +6634,7 @@ function directStreamerUrlWithOptions(baseUrl, resolution) {
     return url.toString();
   } catch {
     const separator = String(baseUrl).includes("?") ? "&" : "?";
-    const params = [`source=latest`, `fresh=true`, `fps=24`, `quality=${fullResolution ? 92 : 84}`];
+    const params = [`source=processed`, `fresh=true`, `fps=24`, `quality=${fullResolution ? 92 : 84}`];
     if (!fullResolution) {
       params.push(`max_width=${options.max_width}`, `max_height=${options.max_height}`);
     }

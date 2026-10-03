@@ -38,11 +38,45 @@ class StreamerProxyTests(unittest.TestCase):
                     self.assertEqual(response.headers.get_content_type(), "multipart/x-mixed-replace")
                     self.assertIn(b"JPEG", response.read())
                 self.assertEqual(len(requests), 1)
-                self.assertIn("source=latest", requests[0])
+                self.assertIn("source=processed", requests[0])
                 self.assertIn("fps=60", requests[0])
                 self.assertIn("quality=30", requests[0])
                 self.assertIn("max_width=640", requests[0])
                 self.assertNotIn("evil.invalid", requests[0])
+            finally:
+                dashboard.shutdown()
+                dashboard.server_close()
+        camera.shutdown()
+        camera.server_close()
+
+    def test_proxy_preserves_allowed_frame_source(self):
+        requests = []
+
+        class CameraHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n")
+
+        camera = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CameraHandler)
+        camera_thread = threading.Thread(target=camera.serve_forever, daemon=True)
+        camera_thread.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            dashboard = start_http_server("127.0.0.1", 0, Path(tmp), mjpeg_port=camera.server_port)
+            try:
+                with urlopen(
+                    f"http://127.0.0.1:{dashboard.server_port}/stream/streamer.mjpg?source=latest",
+                    timeout=3,
+                ) as response:
+                    self.assertEqual(response.headers.get_content_type(), "multipart/x-mixed-replace")
+                    self.assertIn(b"JPEG", response.read())
+                self.assertEqual(len(requests), 1)
+                self.assertIn("source=latest", requests[0])
             finally:
                 dashboard.shutdown()
                 dashboard.server_close()
