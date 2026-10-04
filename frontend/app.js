@@ -6847,7 +6847,7 @@ function presetCategoriesFromState(data) {
       count: entries && typeof entries === "object" ? Object.keys(entries).length : 0,
     });
   }
-  for (const name of ["stage", "imaging"]) {
+  for (const name of ["stage", "imaging", "electrode_matrix"]) {
     if (!seen.has(name)) categories.push({ name, label: presetCategoryLabel(name), count: 0 });
   }
   return categories;
@@ -6979,7 +6979,7 @@ function renderPresetCard(category, name, value) {
 
 function presetCanApply(category, value) {
   if (!value || typeof value !== "object") return false;
-  return category === "stage" || category === "imaging";
+  return category === "stage" || category === "imaging" || category === "electrode_matrix";
 }
 
 function presetCardControlClicked(target) {
@@ -6989,6 +6989,7 @@ function presetCardControlClicked(target) {
 function presetActionPlan(category, value) {
   if (!value || typeof value !== "object") return ["Save only"];
   if (category === "stage") return ["Move stage"];
+  if (category === "electrode_matrix") return ["Apply whole-board voltage"];
   if (category !== "imaging") return ["Save only"];
 
   const actions = [];

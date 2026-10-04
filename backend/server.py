@@ -1466,6 +1466,29 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         # apply success-only field conditions to infrastructure failures.
         events_for_run = getattr(self.recorder, "events_for_run", None)
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
+        requested_operation_id = str(filters.get("operation_id") or "").strip()
+        if requested_operation_id.startswith("op_"):
+            known_operation_ids = {
+                str(monitor.get("operation_id") or "")
+                for monitor in getattr(self, "_state_monitors", {}).values()
+                if str(monitor.get("run_id") or self.recorder.run_id) == self.recorder.run_id
+            }
+            known_operation_ids.update(
+                str(event.get("operation_id") or "")
+                for event in run_events
+                if event.get("operation_id")
+            )
+            if requested_operation_id not in known_operation_ids:
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "error": (
+                        f"Unknown operation_id '{requested_operation_id}' for this run. "
+                        "Use the exact dashboard_operation.filter.operation_id returned by the MCP tool."
+                    ),
+                    "operation_id": requested_operation_id,
+                    "known_operation_ids": sorted(item for item in known_operation_ids if item),
+                }
         listen_since_t = self._current_agent_turn_started_at(run_events)
         goal_event_id = next((e.get("t") for e in reversed(run_events) if e.get("type") == "goal_set"), None)
         subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
@@ -2710,19 +2733,31 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "preset_save":
-            result = self.save_preset(
-                category=str(message.get("category") or "").strip(),
-                name=str(message.get("name") or "").strip(),
-                value=message.get("value"),
-                original_category=str(message.get("original_category") or "").strip(),
-                original_name=str(message.get("original_name") or "").strip(),
-            )
-            await self.record(
-                "preset_saved",
-                category=result.get("category"),
-                name=result.get("name"),
-                config_path=result.get("config_path"),
-            )
+            try:
+                result = self.save_preset(
+                    category=str(message.get("category") or "").strip(),
+                    name=str(message.get("name") or "").strip(),
+                    value=message.get("value"),
+                    original_category=str(message.get("original_category") or "").strip(),
+                    original_name=str(message.get("original_name") or "").strip(),
+                )
+                reload_result = None
+                if self.mcp.running:
+                    reload_result = await self.safe_tool("reload_presets", {})
+                    result["reload"] = compact_tool_payload(reload_result)
+                    if not mcp_tool_call_succeeded(reload_result):
+                        result["ok"] = False
+                        result["error"] = "Preset saved but MCP could not reload it during this run."
+                await self.record(
+                    "preset_saved",
+                    category=result.get("category"),
+                    name=result.get("name"),
+                    config_path=result.get("config_path"),
+                    reload=compact_tool_payload(reload_result) if reload_result is not None else None,
+                    ok=result.get("ok"),
+                )
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
             await websocket.send(json.dumps({"type": "preset_save_result", "result": result}, ensure_ascii=True))
             await websocket.send(json.dumps({"type": "presets_state", "presets": self.presets_state()}, ensure_ascii=True))
             return
@@ -3979,6 +4014,26 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             imaging.setdefault(key, self.default_microscope_preset(data, channel))
         if imaging:
             normalized["imaging"] = imaging
+        matrix = normalized.get("electrode_matrix")
+        if not isinstance(matrix, dict):
+            matrix = {}
+        else:
+            matrix = dict(matrix)
+        initial = (data.get("electrode_matrix") or {}).get("initial_voltages") if isinstance(data, dict) else None
+        run_values = initial if isinstance(initial, list) and len(initial) == 9 else [60, 55, 0, 0, 0, 0, 0, 0, 0]
+        matrix.setdefault("SteelVoltage", {
+            "values": [40, 40, 0, 0, 0, 0, 0, 0, 0],
+            "notes": "Whole-board holding profile for long stationary incubation.",
+        })
+        matrix.setdefault("VerifyVoltage", {
+            "values": [20, 20, 0, 0, 0, 0, 0, 0, 0],
+            "notes": "Brief whole-board profile used during droplet verification.",
+        })
+        matrix.setdefault("RunVoltage", {
+            "values": list(run_values),
+            "notes": "Normal matrix operation and restoration before movement.",
+        })
+        normalized["electrode_matrix"] = matrix
         return normalized
 
     @staticmethod
@@ -4028,8 +4083,21 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> dict[str, Any]:
         category = self.normalize_preset_key(category, "category")
         name = self.normalize_preset_key(name, "name")
+        original_category = str(original_category or "").strip()
+        original_name = str(original_name or "").strip()
+        if (original_category == "electrode_matrix"
+                and original_name in {"RunVoltage", "SteelVoltage", "VerifyVoltage"}
+                and (original_category, original_name) != (category, name)):
+            raise ValueError(f"The required {original_name} preset cannot be renamed.")
         if not isinstance(value, dict):
             raise ValueError("Preset value must be a JSON object.")
+        if category == "electrode_matrix":
+            values = value.get("values")
+            if (not isinstance(values, list) or len(values) != 9
+                    or any(type(item) is not int or item < 0 or item > 255 for item in values)):
+                raise ValueError("Voltage presets require nine integer values from 0 to 255.")
+            if name in {"RunVoltage", "SteelVoltage", "VerifyVoltage"} and values[2:4] != [0, 0]:
+                raise ValueError(f"{name} must keep V3 and V4 at 0 V.")
 
         config_path = resolve_config_path()
         data = load_droplogic_config(config_path)
@@ -4038,8 +4106,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             presets = {}
             data["presets"] = presets
 
-        original_category = str(original_category or "").strip()
-        original_name = str(original_name or "").strip()
         if original_category and original_name and (original_category != category or original_name != name):
             old_entries = presets.get(original_category)
             if isinstance(old_entries, dict):
@@ -4178,6 +4244,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="preset.imaging",
                 )
                 actions.append({"tool": "configure_microscope_imaging", "arguments": args, "result": compact_tool_payload(result)})
+        elif category == "electrode_matrix":
+            result = await self.guarded_safe_tool(
+                "apply_voltage_preset",
+                {"name": name},
+                via="preset.electrode_matrix",
+            )
+            actions.append({"tool": "apply_voltage_preset", "arguments": {"name": name}, "result": compact_tool_payload(result)})
         else:
             return {
                 "ok": False,
