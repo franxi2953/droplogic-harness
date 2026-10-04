@@ -414,7 +414,10 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(json.dumps(request)), 90_000)
             self.assertEqual(request["system"][0], requests[0]["system"][0])
             self.assertEqual(request["tools"], requests[0]["tools"])
-            self.assertIn("Finish the existing protocol", request["messages"][0]["content"][1]["text"])
+            self.assertIn(
+                "Finish the existing protocol",
+                json.dumps(request["messages"][0]["content"]),
+            )
             self.assertIn("CURRENT_STATE_ESSENTIAL", request["messages"][-1]["content"][-1]["text"])
             transcript = stable_transcript(request)
             for index in range(1, len(transcript), 2):

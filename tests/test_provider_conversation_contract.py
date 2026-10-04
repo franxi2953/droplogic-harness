@@ -11,7 +11,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
 
-from backend.ai_provider import AiProvider, conversation_update_message
+from backend.ai_provider import (AiProvider, conversation_update_message, historical_context_message,
+                                 objective_context_messages, refresh_cached_active_goal)
 from backend.config import AiConfig
 
 
@@ -63,6 +64,104 @@ def claude_tool_results(payload: dict) -> list[dict]:
 
 
 class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_objective_context_distinguishes_goal_from_new_request(self) -> None:
+        goal = "Finish the active protocol"
+        state = {"PENDING_OBJECTIVE": {"status": "active", "objective": goal}}
+        messages, reference = objective_context_messages(state, goal)
+        self.assertEqual(reference, "ACTIVE_GOAL")
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0]["content"].endswith(goal))
+
+        messages, reference = objective_context_messages(state, "Check the latest image")
+        self.assertEqual(reference, "ACTIVE_GOAL")
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(messages[1]["content"].endswith("Check the latest image"))
+
+        messages, reference = objective_context_messages({}, "Check the latest image")
+        self.assertIsNone(reference)
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0]["content"].startswith("CURRENT_USER_REQUEST:"))
+
+        messages, reference = objective_context_messages({
+            "PENDING_OBJECTIVE": {"status": "request", "objective": "Check the latest image"},
+        }, "Check the latest image")
+        self.assertEqual(reference, "CURRENT_USER_REQUEST")
+        self.assertEqual(len(messages), 1)
+
+    def test_saved_claude_history_replaces_old_goal_copies(self) -> None:
+        goal = "Finish the active protocol"
+        history = historical_context_message({"events": [
+            {"type": "agent_prompt", "prompt": goal, "note": "keep evidence"},
+        ]})["content"]
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": history},
+            {"type": "text", "text": "CURRENT_USER_REQUEST:\n" + goal},
+        ]}]
+        refresh_cached_active_goal(messages, {"PENDING_OBJECTIVE": {
+            "status": "active", "objective": goal,
+        }})
+        encoded = json.dumps(messages)
+        self.assertEqual(encoded.count(goal), 1)
+        self.assertTrue(messages[0]["content"][0]["text"].startswith("ACTIVE_GOAL ("))
+        self.assertIn("keep evidence", encoded)
+        self.assertIn("See ACTIVE_GOAL above.", encoded)
+
+    async def test_distinct_request_keeps_one_active_goal_on_all_transports(self) -> None:
+        goal = "Finish the active protocol and verify each stage"
+        prompt = "Check the latest image"
+        for transport, cache_enabled in (
+            ("responses", False),
+            ("chat_completions", False),
+            ("anthropic_messages", False),
+            ("anthropic_messages", True),
+        ):
+            with self.subTest(transport=transport, cache_enabled=cache_enabled):
+                provider = AiProvider(AiConfig(
+                    base_url="https://example.invalid/v1", model="test", api_key="test",
+                    wire_api=transport, anthropic_prompt_cache_enabled=cache_enabled,
+                ))
+                requests: list[dict] = []
+
+                async def post(payload: dict, **_kwargs: object) -> dict:
+                    requests.append(deepcopy(payload))
+                    if transport == "responses":
+                        return {"id": "response", "output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Waiting."}]}]}
+                    if transport == "chat_completions":
+                        return {"choices": [{"message": {"role": "assistant", "content": "Waiting."}}]}
+                    return {"content": [{"type": "text", "text": "Waiting."}]}
+
+                if transport == "responses":
+                    provider._post_response = post  # type: ignore[method-assign]
+                elif transport == "chat_completions":
+                    provider._post_chat_completion = post  # type: ignore[method-assign]
+                else:
+                    provider._post_anthropic_message = post  # type: ignore[method-assign]
+                await provider.ask_with_tools(
+                    prompt, [], [], None,
+                    current_state_provider=lambda: {
+                        "PENDING_OBJECTIVE": {"status": "active", "objective": goal},
+                        "ACTIVE_EVENT_WAITS": {"count": 1},
+                    },
+                )
+                self.assertEqual(len(requests), 1)
+                payload = json.dumps(requests[0])
+                self.assertEqual(payload.count(goal), 1)
+                self.assertEqual(payload.count(prompt), 1)
+                self.assertEqual(payload.count("ACTIVE_GOAL (full objective and completion criteria):"), 1)
+                texts = []
+                for item in requests[0].get("input") or requests[0]["messages"]:
+                    content = item.get("content")
+                    if isinstance(content, str):
+                        texts.append(content)
+                    elif isinstance(content, list):
+                        texts.extend(block.get("text", "") for block in content if isinstance(block, dict))
+                state = next(text.split("CURRENT_STATE (authoritative, replaceable):\n", 1)[1]
+                    for text in texts if "CURRENT_STATE (authoritative, replaceable):\n" in text)
+                pending = json.loads(state)["PENDING_OBJECTIVE"]
+                self.assertEqual(pending["objective_reference"], "ACTIVE_GOAL")
+                self.assertNotIn("objective", pending)
+
     def test_responses_conversation_update_contains_only_changed_sections(self) -> None:
         feedback_only = conversation_update_message(
             conversation_turn=3,
