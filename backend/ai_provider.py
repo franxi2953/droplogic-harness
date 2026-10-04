@@ -236,6 +236,26 @@ def is_missing_tool_output_error(exc: BaseException) -> bool:
     return "tool_output_missing" in message or "no tool output found for function call" in message
 
 
+def is_rejected_response_history_error(exc: BaseException) -> bool:
+    """Recognize history rejections, including RK's opaque upstream 400 wrapper.
+
+    RK hides the upstream error text behind a body hash. One inference-only
+    retry with recorded evidence distinguishes replay failures from errors in
+    the current request. Authentication, limits and normal schema errors keep
+    their existing error behavior.
+    """
+    if is_missing_tool_output_error(exc):
+        return True
+    message = str(exc).lower()
+    return (
+        "invalid_encrypted_content" in message
+        or ("upstream request failed" in message
+            and "reason_code=upstream_response_rejected" in message
+            and "status=400" in message
+            and "bad_response_status_code" in message)
+    )
+
+
 def recover_responses_tool_context(items: list[dict[str, Any]]) -> bool:
     """Turn a rejected provider tool transcript into read-only evidence."""
     pairs = tool_pairs(items)
@@ -522,6 +542,32 @@ def dashboard_user_request(item: dict[str, Any]) -> str:
     return request.strip() if separator else ""
 
 
+def deduplicate_response_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Repair repeated provider items without collapsing distinct observations.
+
+    Terminal tool turns used to append the final response twice. Provider item
+    IDs and call IDs identify those copies; text equality alone does not.
+    Never replace conflicting records or invent results for old tool calls.
+    """
+    result: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in items:
+        keys = []
+        if item.get("id"):
+            keys.append(("item", str(item["id"])))
+        if item.get("type") in {"function_call", "function_call_output"} and item.get("call_id"):
+            keys.append((item["type"], str(item["call_id"])))
+        duplicates = [seen[key] for key in keys if key in seen]
+        if duplicates:
+            if any(previous != item for previous in duplicates):
+                raise ValueError("Conflicting Responses transcript records share an item or call ID")
+            continue
+        for key in keys:
+            seen[key] = item
+        result.append(item)
+    return result
+
+
 def response_context_items(
     input_list: list[dict[str, Any]],
     data: dict[str, Any],
@@ -546,7 +592,7 @@ def response_context_items(
             continue
         items.append(item)
     items.extend(item for item in data.get("output", []) or [] if isinstance(item, dict))
-    return deepcopy(items)
+    return deepcopy(deduplicate_response_items(items))
 
 
 def load_response_context_session(
@@ -570,7 +616,7 @@ def load_response_context_session(
     stored_items = payload.get("items")
     if not isinstance(stored_items, list) or not all(isinstance(item, dict) for item in stored_items):
         return session
-    session.items = stored_items
+    session.items = deduplicate_response_items(stored_items)
     session.revision = int(payload.get("revision") or 0)
     response_id = payload.get("last_response_id")
     session.last_response_id = str(response_id) if response_id else None
@@ -1221,7 +1267,7 @@ class AiProvider:
             "preflight_compacted_tool_history": 0,
             "preflight_compacted_tool_outputs": 0,
         }
-        input_list: list[dict[str, Any]] = deepcopy(response_session.items) if response_session else []
+        input_list: list[dict[str, Any]] = deepcopy(deduplicate_response_items(response_session.items)) if response_session else []
         if response_session and response_context_meta["prior_chars"] > response_context_limit:
             input_list = []
             response_session.items = []
@@ -1284,6 +1330,7 @@ class AiProvider:
         pending_calls: list[dict[str, Any]] = []
         goal_completion_result: dict[str, Any] | None = None
         goal_handoff_result: dict[str, Any] | None = None
+        final_output_in_input = False
         emitted_texts: set[str] = set()
         await emit_response_text(data, round_index, emitted_texts, on_text)
         reasoning = extract_reasoning_summary(data)
@@ -1302,6 +1349,7 @@ class AiProvider:
                 pending_calls = calls
                 break
             input_list.extend(data.get("output", []) or [])
+            final_output_in_input = True
             outputs = []
             image_messages: list[dict[str, Any]] = []
             image_message_indices: list[int] = []
@@ -1343,6 +1391,10 @@ class AiProvider:
                 image_messages.extend(model_attachment_messages(name, call["call_id"], attachments))
                 if successful_goal_completion(name, result):
                     goal_completion_result = result
+                    outputs.extend({
+                        "type": "function_call_output", "call_id": skipped["call_id"],
+                        "output": "Not executed: goal already completed.",
+                    } for skipped in calls[call_index + 1:])
                     break
                 if successful_user_handoff(name, result):
                     goal_handoff_result = result
@@ -1413,6 +1465,7 @@ class AiProvider:
                 on_context_capture=on_context_capture,
                 round_index=round_index,
             )
+            final_output_in_input = False
             if recovered_capture is not None:
                 context_capture = recovered_capture
             if on_model_response is not None:
@@ -1463,7 +1516,7 @@ class AiProvider:
         if response_session is not None:
             response_session.items = response_context_items(
                 input_list,
-                data,
+                {} if final_output_in_input else data,
                 retain_dashboard_user_requests=bool(response_context_meta["retains_prior_user_requests"]),
             )
             response_session.revision += 1
@@ -2274,7 +2327,7 @@ class AiProvider:
             ), None
         except RuntimeError as exc:
             items = payload.get("input")
-            if not is_missing_tool_output_error(exc) or not isinstance(items, list):
+            if not is_rejected_response_history_error(exc) or not isinstance(items, list):
                 raise
             missing_id = re.search(r"no tool output found for function call\s+([\w-]+)", str(exc), re.I)
             if missing_id and not any(item.get("type") == "function_call_output"
@@ -2286,7 +2339,8 @@ class AiProvider:
             if on_context_compacted is not None:
                 await on_context_compacted({
                     "scope": "provider_tool_history_recovery",
-                    "message": "Provider rejected a paired tool transcript; retrying inference once with recorded results as evidence. No tool was called again.",
+                    "message": "Provider rejected history replay; retrying inference once with recorded tool results as evidence. No tool was called again.",
+                    "rejection": "missing_tool_output" if is_missing_tool_output_error(exc) else "upstream_history_rejected",
                     "round": round_index,
                 })
                 if details is not None:
