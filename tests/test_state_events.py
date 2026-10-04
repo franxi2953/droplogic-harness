@@ -84,6 +84,18 @@ class StateEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["triggered_immediately"])
         self.app.queue_agent_prompt.assert_not_awaited()
 
+    async def test_unknown_operation_id_is_rejected_before_arming(self):
+        await self.app.record("agent_started")
+        result = await self.app.arm_event_wakeup({
+            "event_types": ["execution_finished"],
+            "filter": {"operation_id": "op_typo_not_in_this_run"},
+            "instruction": "Continue after execution.",
+        }, None)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["isError"])
+        self.assertIn("Unknown operation_id", result["error"])
+        self.assertFalse(self.app._event_wakeups)
+
     async def test_failure_is_terminal_not_monitor_error_or_success(self):
         monitor, hint = await self.start(state={"routine_id": "temp-1", "running": True}, tool="start_temperature_routine")
         await self.arm(hint)
