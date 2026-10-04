@@ -39,6 +39,9 @@ positions and statuses supersede older snapshots.
    - The active dashboard goal, or the current user request when no goal exists.
    - The goal remains the completion criterion until the dashboard records it as
      complete or clears it.
+   - The full active text is sent once in the leading `ACTIVE_GOAL` section (or
+     `CURRENT_USER_REQUEST` for a one-off request); `PENDING_OBJECTIVE` carries
+     `objective_reference` instead of a second full copy.
 4. `LATEST_TOOL_RESULT`
    - The latest causal result, including exact error/retry fields such as
      `required_next_tool` and `recommended_status_call`.
@@ -144,7 +147,7 @@ active. Model requests, captures, usage and retry attempts remain recorded.
   },
   "PENDING_OBJECTIVE": {
     "status": "active",
-    "objective": "Continue the protocol ..."
+    "objective_reference": "ACTIVE_GOAL"
   },
   "LATEST_TOOL_RESULT": {
     "tool": "execution_wait_status",
@@ -155,3 +158,5 @@ active. Model requests, captures, usage and retry attempts remain recorded.
 ```
 
 `PENDING_OBJECTIVE.status` is `active` only for an explicit dashboard goal. A one-off chat prompt uses `request` and does not require `dashboard_complete_goal` or a goal handoff to finish the turn.
+For a one-off prompt matching the current request, `objective_reference` is
+`CURRENT_USER_REQUEST` instead.

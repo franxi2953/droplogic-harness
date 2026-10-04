@@ -67,6 +67,7 @@ DASHBOARD_CONTEXT_PREFIX = "Curated dashboard event log JSON for model context:\
 DASHBOARD_CURRENT_STATE_PREFIX = "CURRENT_STATE (authoritative, replaceable):\n"
 DASHBOARD_HISTORICAL_PREFIX = "HISTORICAL_TIMELINE (past events only, compactable):\n"
 DASHBOARD_REQUEST_PREFIX = "CURRENT_USER_REQUEST:\n"
+DASHBOARD_ACTIVE_GOAL_PREFIX = "ACTIVE_GOAL (full objective and completion criteria):\n"
 DASHBOARD_CONVERSATION_UPDATE_PREFIX = "CONVERSATION_UPDATE (append-only within this turn):\n"
 DASHBOARD_GUIDES_PREFIX = "CURRENT_OPERATING_GUIDES (current selection, replaceable):\n"
 DASHBOARD_AGENT_INSTRUCTIONS = (
@@ -82,7 +83,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "for live hardware decisions. COMPLETED_STEPS is a "
     "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
     "historical evidence, not proof that planned work executed. Continue from that ledger rather "
-    "than restarting confirmed work. PENDING_OBJECTIVE is the current request; only status=active "
+    "than restarting confirmed work. PENDING_OBJECTIVE points to the full ACTIVE_GOAL or CURRENT_USER_REQUEST; only status=active "
     "represents a persistent dashboard goal requiring explicit completion or handoff. RUN_CONTEXT "
     "defines the execution boundary: in a new run, an existing physical plan or final "
     "droplet arrangement may have been inherited from an earlier run. Treat it as the starting baseline, "
@@ -311,10 +312,6 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
         (item for item in messages if is_dashboard_current_state_message(item)),
         None,
     )
-    tagged_request = next(
-        (item for item in messages if is_dashboard_request_message(item)),
-        None,
-    )
     if tagged_current is not None:
         # Keep stable instructions/request at the front and the replaceable
         # current state as the final authoritative suffix. Historical events
@@ -326,6 +323,7 @@ def compact_chat_transcript(messages: list[dict[str, Any]], max_chars: int = MAX
             or (item.get("role") == "developer" and isinstance(item.get("content"), str)
                 and item["content"].startswith(DASHBOARD_GUIDES_PREFIX))
             or is_dashboard_request_message(item)
+            or is_dashboard_active_goal_message(item)
             or (is_dashboard_historical_message(item) and "run_context_checkpoint" in item["content"])
         ]
         tail = [
@@ -505,6 +503,7 @@ def is_dashboard_context_input(item: dict[str, Any]) -> bool:
             or item["content"].startswith(DASHBOARD_CURRENT_STATE_PREFIX)
             or item["content"].startswith(DASHBOARD_HISTORICAL_PREFIX)
             or item["content"].startswith(DASHBOARD_REQUEST_PREFIX)
+            or item["content"].startswith(DASHBOARD_ACTIVE_GOAL_PREFIX)
             or item["content"].startswith(DASHBOARD_CONVERSATION_UPDATE_PREFIX)
             or item["content"].startswith(DASHBOARD_GUIDES_PREFIX)
         )
@@ -1165,10 +1164,9 @@ class AiProvider:
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         response_tools = mcp_tools_to_response_tools(tools)
-        context_input = [
-            historical_context_message(history),
-            request_context_message(prompt),
-        ]
+        objective_input, objective_reference = objective_context_messages(current, prompt)
+        active_goal = active_goal_text(current)
+        context_input = [*objective_input, historical_context_message(history, redact_text=active_goal)]
         response_session = self.response_context_session(
             response_session_key,
             response_session_path,
@@ -1185,7 +1183,9 @@ class AiProvider:
             initial_guide_feedback,
         )
         effective_instructions = instructions_with_pinned_context(instructions, initial_stable_context)
-        volatile_message = current_state_message(current, conversation_turn=conversation_turn)
+        volatile_message = current_state_message(
+            current, conversation_turn=conversation_turn, objective_reference=objective_reference,
+        )
         prompt_cache_key = (
             responses_prompt_cache_key(
                 response_session_key,
@@ -1222,6 +1222,11 @@ class AiProvider:
             "preflight_compacted_tool_outputs": 0,
         }
         input_list: list[dict[str, Any]] = deepcopy(response_session.items) if response_session else []
+        if objective_reference == "ACTIVE_GOAL":
+            active_goal = objective_input[0]["content"][len(DASHBOARD_ACTIVE_GOAL_PREFIX):]
+            input_list = [item for item in input_list if not (
+                item.get("role") == "user" and item.get("content") == active_goal
+            )]
         if response_session and response_context_meta["prior_chars"] > response_context_limit:
             input_list = []
             response_session.items = []
@@ -1365,9 +1370,11 @@ class AiProvider:
             # MCP round so changed droplet positions and statuses are visible
             # without asking the model to rediscover them with another summary.
             effective_instructions = instructions_with_pinned_context(instructions, initial_stable_context)
+            objective_reference = replace_objective_context_messages(input_list, current, prompt)
             refreshed_volatile_message = current_state_message(
                 current,
                 conversation_turn=conversation_turn,
+                objective_reference=objective_reference,
             )
             input_list = [
                 item for item in input_list
@@ -1515,12 +1522,14 @@ class AiProvider:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
         effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
-        volatile_message = current_state_message(current)
+        objective_input, objective_reference = objective_context_messages(current, prompt)
+        active_goal = active_goal_text(current)
+        volatile_message = current_state_message(current, objective_reference=objective_reference)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": effective_instructions},
             chat_guide_message(selected_guides, guide_feedback),
-            historical_context_message(history),
-            request_context_message(prompt),
+            *objective_input,
+            historical_context_message(history, redact_text=active_goal),
             volatile_message,
         ]
         chat_tools = mcp_tools_to_chat_tools(tools)
@@ -1635,7 +1644,8 @@ class AiProvider:
             compacted_tool_history = compacted_tools = 0
             stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
             effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
-            volatile_message = current_state_message(current)
+            objective_reference = replace_objective_context_messages(messages, current, prompt)
+            volatile_message = current_state_message(current, objective_reference=objective_reference)
             messages[0] = {"role": "system", "content": effective_instructions}
             messages[1] = chat_guide_message(selected_guides, guide_feedback)
             # The mutable state and selected guides stay after the append-only
@@ -1755,10 +1765,12 @@ class AiProvider:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
         effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
-        volatile_message = current_state_message(current)
+        objective_input, objective_reference = objective_context_messages(current, prompt)
+        active_goal = active_goal_text(current)
+        volatile_message = current_state_message(current, objective_reference=objective_reference)
         messages: list[dict[str, Any]] = [
-            historical_context_message(history),
-            request_context_message(prompt),
+            *objective_input,
+            historical_context_message(history, redact_text=active_goal),
             volatile_message,
         ]
         anthropic_tools = sorted(mcp_tools_to_anthropic_tools(tools), key=lambda tool: tool["name"])
@@ -1864,7 +1876,8 @@ class AiProvider:
             compacted_tool_history = compacted_tools = 0
             stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
             effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
-            volatile_message = current_state_message(current)
+            objective_reference = replace_objective_context_messages(messages, current, prompt)
+            volatile_message = current_state_message(current, objective_reference=objective_reference)
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
             messages.append(volatile_message)
             followup = {
@@ -1966,12 +1979,17 @@ class AiProvider:
     ) -> dict[str, Any]:
         """Cache conversation evidence with one replaceable, authoritative state."""
         current, history, _ = dashboard_context_sections(events, prompt)
+        if current_state_provider is not None:
+            current = current_state_provider()
         state_events = list(events)
 
         def initial_messages(memory: dict[str, Any]) -> list[dict[str, Any]]:
+            objective_input, _ = objective_context_messages(current, prompt)
+            active_goal = active_goal_text(current)
+            context_blocks = [{"type": "text", "text": item["content"]} for item in objective_input]
             return [{"role": "user", "content": [
-                {"type": "text", "text": historical_context_message(memory)["content"]},
-                {"type": "text", "text": request_context_message(prompt)["content"]},
+                *context_blocks,
+                {"type": "text", "text": historical_context_message(memory, redact_text=active_goal)["content"]},
             ]}]
 
         session = None
@@ -1998,6 +2016,7 @@ class AiProvider:
                         "conversation_turn": conversation_turn}
         messages = deepcopy(session.messages) if reused else initial_messages(history)
         session_meta["removed_historical_state_copies"] = remove_historical_state_copies(messages)
+        refresh_cached_active_goal(messages, current)
         # A completed turn ends with its assistant response. Its preceding user
         # message was the final cacheable boundary of the last request. Restore
         # that exact boundary before appending the wakeup, including after disk
@@ -2014,7 +2033,9 @@ class AiProvider:
             )
         session_meta["restored_cache_boundary"] = previous_boundary
         if reused:
-            continuation = {"type": "text", "text": request_context_message(prompt)["content"]}
+            objective_input, _ = objective_context_messages(current, prompt)
+            request = next((item["content"] for item in objective_input if is_dashboard_request_message(item)), None)
+            continuation = {"type": "text", "text": request or "CONTINUE_ACTIVE_GOAL: See ACTIVE_GOAL in the current turn."}
             if messages[-1]["role"] == "user":
                 messages[-1]["content"].append(continuation)
             else:
@@ -2046,6 +2067,7 @@ class AiProvider:
         while True:
             if current_state_provider is not None:
                 current = current_state_provider()
+            refresh_cached_active_goal(messages, current)
             pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
             stable_pinned, turn_guides = split_pinned_context(pinned)
             selected_guides, guide_feedback = split_turn_guides(turn_guides)
@@ -2060,9 +2082,11 @@ class AiProvider:
                 "conversation turn supersede snapshot facts only when they explicitly report a newer value. "
                 "The dashboard replaces current state and guide selection; it does not retain old copies."
             )
+            objective_input, objective_reference = objective_context_messages(current, prompt)
             volatile = current_state_message(
                 current,
                 conversation_turn=conversation_turn,
+                objective_reference=objective_reference,
             )["content"]
 
             def make_payload(transcript=None) -> dict[str, Any]:
@@ -2166,6 +2190,7 @@ class AiProvider:
                                          "current_state_chars": len(current_state_message(
                                              current,
                                              conversation_turn=conversation_turn,
+                                             objective_reference=objective_reference,
                                          )["content"]),
                                          "selected_guide_chars": len(selected_guides),
                                          "guide_feedback_chars": len(guide_feedback),
@@ -3323,8 +3348,13 @@ def current_state_message(
     *,
     role: str = "user",
     conversation_turn: int | None = None,
+    objective_reference: str | None = None,
 ) -> dict[str, Any]:
     snapshot = deepcopy(current)
+    pending = snapshot.get("PENDING_OBJECTIVE")
+    if objective_reference and isinstance(pending, dict) and pending.get("objective"):
+        pending.pop("objective")
+        pending["objective_reference"] = objective_reference
     if conversation_turn is not None:
         snapshot["_dashboard_conversation"] = {
             "conversation_turn": conversation_turn,
@@ -3341,7 +3371,17 @@ def current_state_message(
     }
 
 
-def historical_context_message(history: dict[str, Any]) -> dict[str, Any]:
+def historical_context_message(history: dict[str, Any], *, redact_text: str | None = None) -> dict[str, Any]:
+    if redact_text:
+        def redact(value: Any) -> Any:
+            if isinstance(value, str):
+                return "See ACTIVE_GOAL above." if value.strip() == redact_text else value
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, dict):
+                return {key: redact(item) for key, item in value.items()}
+            return value
+        history = redact(history)
     return {
         "role": "user",
         "content": DASHBOARD_HISTORICAL_PREFIX + json.dumps(history, ensure_ascii=True, default=str),
@@ -3353,6 +3393,74 @@ def request_context_message(prompt: str) -> dict[str, Any]:
         "role": "user",
         "content": f"{DASHBOARD_REQUEST_PREFIX}{prompt}",
     }
+
+
+def active_goal_text(current: dict[str, Any]) -> str:
+    pending = current.get("PENDING_OBJECTIVE") or {}
+    return str(pending.get("objective") or "").strip() if pending.get("status") == "active" else ""
+
+
+def objective_context_messages(current: dict[str, Any], prompt: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Put the full active goal once before the historical transcript."""
+    goal = active_goal_text(current)
+    if not goal:
+        pending = current.get("PENDING_OBJECTIVE") or {}
+        request_reference = (
+            "CURRENT_USER_REQUEST"
+            if pending.get("status") == "request" and str(pending.get("objective") or "").strip() == prompt.strip()
+            else None
+        )
+        return [request_context_message(prompt)], request_reference
+    messages = [{"role": "user", "content": DASHBOARD_ACTIVE_GOAL_PREFIX + goal}]
+    if prompt.strip() != goal:
+        messages.append(request_context_message(prompt))
+    return messages, "ACTIVE_GOAL"
+
+
+def refresh_cached_active_goal(messages: list[dict[str, Any]], current: dict[str, Any]) -> None:
+    """Keep one full goal at the front of the reusable Claude transcript."""
+    goal = active_goal_text(current)
+    first_user = next((item for item in messages if item.get("role") == "user"
+                       and isinstance(item.get("content"), list)), None)
+    for message in messages:
+        if message.get("role") != "user" or not isinstance(message.get("content"), list):
+            continue
+        message["content"] = [
+            block for block in message["content"]
+            if not (block.get("type") == "text" and
+                    str(block.get("text") or "").startswith(DASHBOARD_ACTIVE_GOAL_PREFIX))
+        ]
+        for block in message["content"]:
+            if block.get("type") != "text" or not goal:
+                continue
+            if block.get("text") == DASHBOARD_REQUEST_PREFIX + goal:
+                block["text"] = "PRIOR_USER_REQUEST: See ACTIVE_GOAL above."
+            elif str(block.get("text") or "").startswith(DASHBOARD_HISTORICAL_PREFIX) and goal in block["text"]:
+                try:
+                    history = json.loads(block["text"][len(DASHBOARD_HISTORICAL_PREFIX):])
+                except (TypeError, ValueError):
+                    continue
+                block["text"] = historical_context_message(history, redact_text=goal)["content"]
+    if goal and first_user is not None:
+        first_user["content"].insert(0, {"type": "text", "text": DASHBOARD_ACTIVE_GOAL_PREFIX + goal})
+
+
+def replace_objective_context_messages(
+    messages: list[dict[str, Any]], current: dict[str, Any], prompt: str,
+) -> str | None:
+    """Refresh the leading objective and request if a tool changes the goal."""
+    updated, reference = objective_context_messages(current, prompt)
+    first = next(
+        (index for index, item in enumerate(messages)
+         if is_dashboard_active_goal_message(item) or is_dashboard_request_message(item)),
+        2 if messages and messages[0].get("role") == "system" else 0,
+    )
+    messages[:] = [
+        item for item in messages
+        if not is_dashboard_active_goal_message(item) and not is_dashboard_request_message(item)
+    ]
+    messages[first:first] = updated
+    return reference
 
 
 def annotate_recent_tool_result(
@@ -3448,6 +3556,10 @@ def responses_prompt_cache_key(
 
 def is_dashboard_current_state_message(item: dict[str, Any]) -> bool:
     return isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_CURRENT_STATE_PREFIX)
+
+
+def is_dashboard_active_goal_message(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("content"), str) and item["content"].startswith(DASHBOARD_ACTIVE_GOAL_PREFIX)
 
 
 def is_dashboard_historical_message(item: dict[str, Any]) -> bool:

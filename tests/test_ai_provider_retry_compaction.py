@@ -1227,7 +1227,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertEqual(replayed[1], {"role": "user", "content": "first"})
         self.assertEqual(replayed[2]["encrypted_content"], "opaque-first")
         self.assertEqual(replayed[5]["phase"], "final_answer")
-        self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-2]["content"])
+        self.assertIn("CURRENT_USER_REQUEST:\nsecond", replayed[-3]["content"])
         self.assertNotIn("CURRENT_USER_REQUEST:\nfirst", replayed[-2]["content"])
         self.assertTrue(replayed[-1]["content"].startswith("CURRENT_STATE"))
         self.assertEqual(last_response_id, "resp_second_complete")
