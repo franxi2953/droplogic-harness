@@ -228,7 +228,7 @@
       card.setAttribute("aria-label", `Droplet ${node.id}, ${node.name || "unnamed"}, ${node.active ? "active" : "inactive"}`);
       const top = text("span", "lineage-node-top", "");
       top.append(text("span", "lineage-node-id", `#${node.id}`), text("span", "lineage-node-status", node.missing ? "Historical" : node.active ? "Active" : "Inactive"));
-      card.append(top, text("strong", "lineage-node-name", node.name || (node.missing ? "Historical source" : "Unnamed droplet")),
+      card.append(top, text("strong", "lineage-node-name", node.name || (node.missing ? "Historical droplet" : "Unnamed droplet")),
         text("small", "lineage-node-origin", node.parent_ids.length > 1 ? `Merged from ${node.parent_ids.length} parents` : node.parent_ids.length ? `From #${node.parent_ids[0]}` : "Source droplet"));
       card.onclick = () => { ui.selected = ui.selected === node.id ? null : node.id; details(); highlight(); };
       card.onpointerenter = () => details(node.id);
