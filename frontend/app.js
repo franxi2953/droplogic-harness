@@ -57,6 +57,7 @@ const state = {
   lastLiveFallbackRequestAt: 0,
   events: [],
   runHistoryLoading: false,
+  loadingRunEvents: [],
   pendingRunId: "",
   previousRunId: "",
   conversationVisibleLimit: CONVERSATION_RENDER_BATCH,
@@ -210,6 +211,8 @@ const state = {
     currentDisplay: null,
     ids: new Set(),
   },
+  matrixMoveGesture: null,
+  matrixMoveConfirmation: false,
   matrixMovePreview: {
     rotation: 0,
     hover: null,
@@ -1214,7 +1217,7 @@ function isConversationStreamEvent(event) {
 
 function renderConversationStreamUpdate() {
   state.lastRenderedConversationKey = "";
-  if (state.conversationAtLatest) renderConversation();
+  renderConversation();
   updateCopyOutputButton();
   updateThinkingOverlay();
   renderTokenAnalytics();
@@ -1434,6 +1437,9 @@ function beginRunHistoryLoad(runId = "") {
   state.previousRunId = state.selectedRunId || state.status?.run_id || "";
   state.pendingRunId = runId;
   state.runHistoryLoading = true;
+  state.loadingRunEvents = [];
+  state.historyLoadId = null;
+  $("conversationHistoryStatus").textContent = "";
   resetRunEvents();
   state.typewriter.clear();
   stopTypewriterAnimation();
@@ -1768,16 +1774,35 @@ function setText(id, text) {
   if (node) node.textContent = text;
 }
 
+function conversationReadingAnchor() {
+  const list = typeof document?.getElementById === "function" ? $("conversation") : null;
+  if (!list || state.conversationAtLatest) return null;
+  const top = list.getBoundingClientRect().top;
+  const node = [...list.children].find((item) => item.dataset.eventKey && item.getBoundingClientRect().bottom > top);
+  return node ? { key: node.dataset.eventKey, offset: node.getBoundingClientRect().top - top } : null;
+}
+
+function restoreConversationReadingAnchor(anchor) {
+  if (!anchor) return;
+  const list = typeof document?.getElementById === "function" ? $("conversation") : null;
+  if (!list) return;
+  const node = [...list.children].find((item) => item.dataset.eventKey === anchor.key);
+  if (node) list.scrollTop += node.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
+}
+
 function renderConversation() {
   const list = $("conversation");
   if (!list) return;
   if (state.runHistoryLoading) {
-    list.innerHTML = '<li class="conversation-load-more">Loading conversation…</li>';
+    list.innerHTML = '<li class="conversation-loading" role="status"><span>Loading recent messages…</span><div class="conversation-loading-bar"></div><small>Earlier messages will be available as you read back.</small></li>';
     return;
   }
   const allEvents = conversationRenderItems();
-  const hiddenCount = Math.max(0, allEvents.length - state.conversationVisibleLimit);
+  const firstKey = !state.conversationAtLatest && !state.conversationRevealOlder && list.querySelector("[data-event-key]")?.dataset.eventKey;
+  const firstIndex = firstKey ? allEvents.findIndex((event) => eventKey(event) === firstKey) : -1;
+  const hiddenCount = firstIndex >= 0 ? firstIndex : Math.max(0, allEvents.length - state.conversationVisibleLimit);
   const events = hiddenCount ? allEvents.slice(hiddenCount) : allEvents;
+  state.conversationRevealOlder = false;
   const renderKey = [
     state.selectedRunId || state.status?.run_id || "",
     state.events.length,
@@ -1794,19 +1819,19 @@ function renderConversation() {
   if (!state.forceConversationRender && hasTextSelectionInside(list)) return;
   const shouldFollowLatest = state.conversationAtLatest;
   const readingScrollTop = list.scrollTop;
+  const readingAnchor = conversationReadingAnchor();
+  const existing = new Map([...list.children].filter((n) => n.dataset.eventKey).map((n) => [n.dataset.eventKey, n]));
   state.forceConversationRender = false;
   state.lastRenderedConversationKey = renderKey;
   list.innerHTML = "";
   const fragment = document.createDocumentFragment();
   if (hiddenCount) {
     const loader = renderConversationHistoryLoader(() => {
-      state.conversationVisibleLimit += CONVERSATION_RENDER_BATCH;
+      state.conversationVisibleLimit = allEvents.length - hiddenCount + CONVERSATION_RENDER_BATCH;
+      state.conversationRevealOlder = true;
       state.lastRenderedConversationKey = "";
-      const previousHeight = list.scrollHeight;
-      const previousTop = list.scrollTop;
       state.conversationAtLatest = false;
       renderConversation();
-      list.scrollTop = list.scrollHeight - previousHeight + previousTop;
     });
     const button = loader.querySelector("button");
     button.disabled = false;
@@ -1817,7 +1842,13 @@ function renderConversation() {
     fragment.appendChild(renderConversationHistoryLoader());
   }
   for (const event of events) {
+    const key = eventKey(event);
+    const signature = JSON.stringify([event, state.typewriter.get(key)?.count]);
+    const cached = existing.get(key);
+    if (cached?.dataset.renderSignature === signature) { fragment.appendChild(cached); continue; }
     const li = document.createElement("li");
+    li.dataset.eventKey = key;
+    li.dataset.renderSignature = signature;
     if (event.level) li.classList.add(event.level);
     li.classList.add(...conversationClass(event).split(/\s+/).filter(Boolean));
     if (event.type === "mcp_tool_call" || event.type === "mcp_tool_result" || event.type === "dashboard_tool_call" || event.type === "dashboard_tool_result") {
@@ -1899,6 +1930,7 @@ function renderConversation() {
     // top offset instead of preserving distance from the end, which otherwise
     // pulls an upward-scrolling reader down as streamed text grows.
     list.scrollTop = Math.min(readingScrollTop, Math.max(0, list.scrollHeight - list.clientHeight));
+    restoreConversationReadingAnchor(readingAnchor);
   }
   state.conversationAtLatest = isConversationAtLatest();
   updateJumpToBottomButton();
@@ -2108,6 +2140,7 @@ function advanceTypewriter() {
     stopTypewriterAnimation();
     return;
   }
+  const readingAnchor = conversationReadingAnchor();
   let changed = false;
   for (const [key, item] of state.typewriter.entries()) {
     const target = String(item.target || "");
@@ -2130,6 +2163,7 @@ function advanceTypewriter() {
   state.typewriterVersion += 1;
   state.lastRenderedConversationKey = "";
   if (state.conversationAtLatest) scrollConversationToLatest(false);
+  else restoreConversationReadingAnchor(readingAnchor);
   if (!state.typewriter.size) stopTypewriterAnimation();
 }
 
@@ -4370,7 +4404,7 @@ function connect() {
       }
       render();
     } else if (data.type === "event") {
-      if (state.runHistoryLoading) return;
+      if (state.runHistoryLoading) { state.loadingRunEvents.push(data.event); return; }
       if (data.event?.run_id && data.event.run_id !== (state.selectedRunId || state.status?.run_id)) return;
       if (data.event?.type === "agent_started") state.agentBusy = true;
       if (data.event?.type === "agent_finished") state.agentBusy = false;
@@ -4515,24 +4549,18 @@ function connect() {
       state.presets.lastAppliedKey = failed ? "" : `${result.category || ""}.${result.name || ""}`;
       renderPresetsPanel();
     } else if (data.type === "runs") {
-      state.runs = data.runs || [];
+      state.runs = data.runs || state.runs;
       renderRuns();
     } else if (data.type === "older_events") {
       if (data.run_id && data.run_id !== (state.selectedRunId || state.status?.run_id || "")) return;
       const list = $("conversation");
-      const previousHeight = list?.scrollHeight || 0;
-      const previousTop = list?.scrollTop || 0;
+      const visibleCount = list?.querySelectorAll("[data-event-key]").length || state.conversationVisibleLimit;
       prependOlderRunEvents(data.events || [], data.event_window || {});
+      state.conversationVisibleLimit = visibleCount + (data.events || []).length;
+      state.conversationRevealOlder = true;
       state.forceConversationRender = true;
       state.conversationAtLatest = false;
       render();
-      requestAnimationFrame(() => {
-        const conversation = $("conversation");
-        if (!conversation) return;
-        conversation.scrollTop = Math.max(0, conversation.scrollHeight - previousHeight + previousTop);
-        state.conversationAtLatest = isConversationAtLatest();
-        updateJumpToBottomButton();
-      });
     } else if (data.type === "run_naming") {
       if (data.busy) state.namingRuns.add(data.run_id);
       else state.namingRuns.delete(data.run_id);
@@ -4549,27 +4577,55 @@ function connect() {
         state.selectedRunId = state.status?.run_id || state.previousRunId || "";
       }
       appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "error", message: data.error || "Could not load run history" });
+    } else if (data.type === "run_history_supplement") {
+      if (state.runHistoryLoading || data.run_id !== (state.selectedRunId || state.status?.run_id)
+          || data.history_load_id !== state.historyLoadId) return;
+      if (data.error) {
+        $("conversationHistoryStatus").textContent = "Earlier history could not load. Use Load previous to retry.";
+        return;
+      }
+      for (const [key, value] of Object.entries(data.status || {})) {
+        if (state.status[key] == null) state.status[key] = value;
+      }
+      const enriched = new Map((data.events || []).map((event) => [eventKey(event), event]));
+      state.events = state.events.map((event) => enriched.has(eventKey(event)) ? { ...event, ...enriched.get(eventKey(event)) } : event);
+      // Earlier events remain lazy; enrich the already loaded tail, never replace live messages.
+      resetTimelinePhotoEvents(data.timeline_photo_events || []);
+      applyTemperatureHistory(data.temperature_history);
+      state.runs = data.runs || state.runs;
+      if (state.status?.mcp?.running === false && data.historical_scene?.available) {
+        state.matrixSceneCache = { run_id: data.run_id, scene: data.historical_scene };
+        state.live = mergeLiveWithMatrixCache(state.live || {});
+      }
+      $("conversationHistoryStatus").textContent = "";
+      state.lastRenderedConversationKey = "";
+      render();
     } else if (data.type === "run_loaded") {
       if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
       if (state.pendingRunId === "__new__" && data.status?.run_id === state.previousRunId) return;
       state.runHistoryLoading = false;
+      state.historyLoadId = data.history_load_id;
+      $("conversationHistoryStatus").textContent = data.history_pending ? "Loading charts and earlier history…" : "";
       state.pendingRunId = "";
-      state.status = data.status;
+      const sameRun = state.status?.run_id === data.status?.run_id;
+      state.status = { ...state.status, ...data.status, goal: data.status?.goal ?? (sameRun ? state.status?.goal : null) };
       syncSpeechConfig(data.status?.speech);
-      state.runs = data.runs || [];
+      state.runs = data.runs || state.runs;
       state.selectedRunId = data.status?.run_id || "";
       // Selecting a conversation must not replace the current physical machine
       // with a past run's scene or stage position.
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
-      resetRunEvents(data.events || [], data.event_window || {});
-      resetTimelinePhotoEvents(data.timeline_photo_events || []);
+      const buffered = state.loadingRunEvents.filter((event) => event?.run_id === state.selectedRunId);
+      state.loadingRunEvents = [];
+      resetRunEvents([...(data.events || []), ...buffered].sort((a, b) => Number(a.t || 0) - Number(b.t || 0)), data.event_window || {});
+      if (!data.history_pending) resetTimelinePhotoEvents(data.timeline_photo_events || []);
       if (data.status?.mcp?.running === false && data.historical_scene?.available) {
         state.matrixSceneCache = { run_id: state.selectedRunId, scene: data.historical_scene };
         state.live = mergeLiveWithMatrixCache(state.live || {});
       }
       state.audio.transcribing = audioTranscriptionPending(state.events);
-      applyTemperatureHistory(data.temperature_history);
+      if (!data.history_pending) applyTemperatureHistory(data.temperature_history);
       state.temperatureHover = null;
       state.typewriter.clear();
       stopTypewriterAnimation();
@@ -4787,6 +4843,8 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   $("calibrationStreamerFrame")?.addEventListener("load", updateCalibrationOverlayGeometry);
   window.addEventListener("resize", updateCalibrationOverlayGeometry);
+  $("matrixMoveConfirmOk")?.addEventListener("click", confirmMatrixDropletMove);
+  $("matrixMoveConfirmCancel")?.addEventListener("click", cancelMatrixDropletMove);
   const matrixScene = $("matrixScene");
   if (matrixScene) {
     matrixScene.addEventListener("wheel", (event) => {
@@ -4820,6 +4878,7 @@ window.addEventListener("DOMContentLoaded", () => {
         renderMatrixPanel(state.live || {});
         return;
       }
+      if (startMatrixDropletGesture(event)) return;
       startMatrixSelectionDrag(event);
     });
     matrixScene.addEventListener("pointermove", (event) => {
@@ -4848,7 +4907,7 @@ window.addEventListener("DOMContentLoaded", () => {
         updateMatrixPaintCursor(state.matrixHover);
         return;
       }
-      updateMatrixMovePreviewFromPointer(event);
+      if (state.matrixMoveGesture) updateMatrixDropletGesture(event);
       updateMatrixHover(state.matrixHover);
       updateMatrixCursorHud(state.matrixHover);
       updateMatrixPaintCursor(state.matrixHover);
@@ -4856,6 +4915,11 @@ window.addEventListener("DOMContentLoaded", () => {
     matrixScene.addEventListener("pointerup", (event) => {
       if (event.button !== 0 && event.button !== 1) return;
       if (event.button === 1) event.preventDefault();
+      if (state.matrixMoveGesture) {
+        endMatrixDropletGesture(event);
+        matrixScene.releasePointerCapture?.(event.pointerId);
+        return;
+      }
       matrixScene.releasePointerCapture?.(event.pointerId);
       if (state.matrixView.dragging) {
         endMatrixManualPan();
@@ -4879,6 +4943,7 @@ window.addEventListener("DOMContentLoaded", () => {
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("pointercancel", () => {
+      cancelMatrixDropletMove();
       if (state.matrixPaint.dragging) {
         cancelMatrixPaintDrag();
         stopMatrixEdgePan();
@@ -4901,7 +4966,7 @@ window.addEventListener("DOMContentLoaded", () => {
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("mouseleave", () => {
-      if (state.matrixPaint.dragging || state.matrixSelection.dragging) return;
+      if (state.matrixPaint.dragging || state.matrixSelection.dragging || state.matrixMoveGesture || state.matrixMoveConfirmation) return;
       state.matrixHover = null;
       state.matrixMovePreview.hover = null;
       stopMatrixEdgePan();
@@ -12961,7 +13026,7 @@ function updateStreamerLevelsDisplayMode() {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   if (!viewer) return;
   const active = streamerLevelsHasAdjustment();
-  viewer.classList.toggle("levels-active", active);
+  viewer.classList.toggle("levels-active", active && Boolean(state.streamerLevels.processedReady));
   if (!active) {
     const canvas = $("streamerCanvas");
     if (canvas) {
@@ -12976,7 +13041,11 @@ function renderStreamerProcessedFrame() {
   if (!streamerLevelsHasAdjustment()) return false;
   const frame = drawStreamerSourceFrame(2048);
   const canvas = $("streamerCanvas");
-  if (!frame || !canvas) return false;
+  if (!frame || !canvas) {
+    state.streamerLevels.processedReady = false;
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   const ctx = canvas.getContext("2d", {
     alpha: false,
     willReadFrequently: true,
@@ -13006,6 +13075,8 @@ function renderStreamerProcessedFrame() {
   if (canvas.width !== frame.width) canvas.width = frame.width;
   if (canvas.height !== frame.height) canvas.height = frame.height;
   ctx.putImageData(image, 0, 0);
+  state.streamerLevels.processedReady = true;
+  $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-active");
   return true;
 }
 
@@ -13559,6 +13630,13 @@ function handleCalibrationKeyup(event) {
 }
 
 function handleSelectedDropletKeydown(event) {
+  if (state.matrixMoveConfirmation || state.matrixMoveGesture) {
+    if (keyboardEventTargetsEditor(event)) return;
+    event.preventDefault();
+    if (event.key === "Enter" && state.matrixMoveConfirmation) confirmMatrixDropletMove();
+    else if (["Escape", "Delete", "Backspace"].includes(event.key)) cancelMatrixDropletMove();
+    return;
+  }
   if (state.calibration.active || state.calibration.data?.active) return;
   if (keyboardEventTargetsEditor(event)) return;
   const selectedIds = selectedMatrixDropletIds();
@@ -15729,12 +15807,12 @@ function renderMatrixCommandPanel() {
   } else if (!state.timeline.followLive) {
     meta.textContent = "Go Live before adding planned frames";
   } else if (selectedIds.length > 1) {
-    meta.textContent = `Hover to preview, press R to rotate, click empty matrix to plan`;
+    meta.textContent = `Hold and drag a selected droplet to move the group; Enter confirms`;
   } else if (queue.length) {
     const last = queue[queue.length - 1];
     meta.textContent = `${queue.length} waypoint${queue.length === 1 ? "" : "s"} -> ${last.row}, ${last.col}`;
   } else {
-    meta.textContent = "Hover to preview, R rotates, click empty matrix to plan";
+    meta.textContent = "Click to inspect; hold and drag to move; Enter confirms";
   }
   clear.disabled = state.matrixCommands.planning || !queue.length;
   plan.disabled = state.matrixCommands.planning || !queue.length || selectedIds.length > 1 || !state.timeline.followLive;
@@ -16605,7 +16683,89 @@ function selectedMatrixDropletIds() {
   return [...ids].filter(Number.isFinite);
 }
 
+// A short click inspects; a held drag prepares a move. Hardware commands require confirmation.
+function startMatrixDropletGesture(event) {
+  if (state.matrixMoveConfirmation) return true;
+  const canvas = $("matrixScene");
+  const rect = canvas.getBoundingClientRect();
+  const hit = topMatrixHitboxAt({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+  if (!hit || event.shiftKey) return false;
+  event.preventDefault();
+  canvas.setPointerCapture?.(event.pointerId);
+  const electrode = matrixElectrodeFromPointerEvent(event);
+  const selected = selectedMatrixDropletIds();
+  const ids = selected.includes(Number(hit.droplet.id)) ? selected : [Number(hit.droplet.id)];
+  const scene = matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene);
+  const cells = uniqueMatrixCells(matrixDropletsWithOverrides(scene?.droplets || []).filter((droplet) => ids.includes(Number(droplet.id))).flatMap(dropletDisplayCells));
+  const bbox = bboxFromCells(cells);
+  if (!electrode || !bbox) return false;
+  state.matrixMoveGesture = {
+    id: Number(hit.droplet.id), ids, x: event.clientX, y: event.clientY,
+    startedAt: performance.now(), active: false, moved: false,
+    offset: [electrode.row - bbox.row_min, electrode.col - bbox.col_min],
+  };
+  return true;
+}
+
+function updateMatrixDropletGesture(event) {
+  const gesture = state.matrixMoveGesture;
+  if (!gesture) return;
+  gesture.moved ||= Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) >= 4;
+  if (!gesture.active && gesture.moved && performance.now() - gesture.startedAt >= 300) {
+    if (!state.timeline.followLive || state.matrixCommands.planning) return;
+    setMatrixSelectedDropletIds(gesture.ids);
+    gesture.active = true;
+    $("matrixScene").classList.add("dragging");
+  }
+  if (gesture.active) updateMatrixMovePreviewFromPointer(event);
+}
+
+function endMatrixDropletGesture(event) {
+  updateMatrixDropletGesture(event);
+  const gesture = state.matrixMoveGesture;
+  state.matrixMoveGesture = null;
+  stopMatrixEdgePan();
+  $("matrixScene").classList.remove("dragging");
+  if (gesture.active && state.matrixMovePreview.hover) {
+    state.matrixMoveConfirmation = true;
+    renderMatrixMoveConfirmation();
+  } else if (!gesture.moved) {
+    handleMatrixSceneClick(event);
+  } else cancelMatrixDropletMove();
+}
+
+function renderMatrixMoveConfirmation() {
+  const panel = $("matrixMoveConfirm");
+  panel.hidden = !state.matrixMoveConfirmation;
+  if (panel.hidden) return;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  const preview = matrixMovePreviewState(scene, matrixDropletsWithOverrides(scene?.droplets || []));
+  $("matrixMoveConfirmText").textContent = preview?.valid && preview.changed
+    ? `Plan move: ${preview.targets.map((item) => `#${item.droplet_id} → [${item.target.join(", ")}]`).join("; ")}`
+    : preview?.reason || "Choose a different destination";
+  $("matrixMoveConfirmOk").disabled = !preview?.valid || !preview.changed;
+}
+
+function cancelMatrixDropletMove() {
+  state.matrixMoveGesture = null;
+  state.matrixMoveConfirmation = false;
+  state.matrixMovePreview.hover = null;
+  $("matrixMoveConfirm").hidden = true;
+  $("matrixScene").classList.remove("dragging");
+  stopMatrixEdgePan();
+  scheduleMatrixSceneRender();
+}
+
+function confirmMatrixDropletMove() {
+  renderMatrixMoveConfirmation(); // Validate against the latest live scene before sending.
+  if ($("matrixMoveConfirmOk").disabled) return;
+  state.matrixMoveConfirmation = false;
+  $("matrixMoveConfirm").hidden = true;
+  commitMatrixMovePreview();
+}
+
 function updateMatrixMovePreviewFromPointer(event) {
+  if (!state.matrixMoveGesture?.active) return;
   const selectedIds = selectedMatrixDropletIds();
   if (
     !selectedIds.length
@@ -16621,7 +16781,8 @@ function updateMatrixMovePreviewFromPointer(event) {
     return;
   }
   const electrode = matrixElectrodeFromPointerEvent(event);
-  const next = electrode ? { row: electrode.row, col: electrode.col } : null;
+  const offset = state.matrixMoveGesture.offset;
+  const next = electrode ? { row: electrode.row - offset[0], col: electrode.col - offset[1] } : null;
   const previous = state.matrixMovePreview.hover;
   const changed = (!previous && next)
     || (previous && !next)
@@ -16815,9 +16976,6 @@ function handleMatrixSceneClick(event) {
   const dropletId = Number(hit?.droplet?.id);
   const selectedIds = selectedMatrixDropletIds();
   const hitIsSelected = Number.isFinite(dropletId) && selectedIds.includes(dropletId);
-  if (!Number.isFinite(dropletId) && selectedIds.length && commitMatrixMovePreview()) {
-    return;
-  }
   if (Number.isFinite(dropletId) && !hitIsSelected) {
     setMatrixSelectedDropletIds([dropletId]);
   } else if (Number.isFinite(dropletId)) {
@@ -16825,7 +16983,7 @@ function handleMatrixSceneClick(event) {
   } else {
     setMatrixSelectedDropletIds([]);
   }
-  if (Number.isFinite(dropletId)) setBottomTab("timeline");
+  if (Number.isFinite(dropletId)) window.DropletLineage?.open(dropletId);
   renderMatrixPanel(state.live || {});
   schedulePlanTimelineRender();
 }

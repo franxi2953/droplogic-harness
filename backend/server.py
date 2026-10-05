@@ -494,7 +494,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return 30.0
         return DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS
 
-    def status(self, recorder: RunRecorder | None = None) -> dict[str, Any]:
+    def status(self, recorder: RunRecorder | None = None, *, include_history: bool = True) -> dict[str, Any]:
         recorder = recorder or self._selected_recorder
         try:
             connection_generation = self.mcp.connection_generation
@@ -514,9 +514,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             lifecycle_status = None
         return {
             "run_id": recorder.run_id,
-            "runs": recorder.list_runs(),
+            **({"runs": recorder.list_runs(),
+                "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder)} if include_history else {}),
             "now": self.now,
-            "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder),
             "calibration": self.calibration.state() if self.calibration else {"active": False},
             "mcp": {
                 "running": self.mcp.running,
@@ -2421,8 +2421,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
     async def send_initial_dashboard_payload(self, websocket: Any) -> None:
         try:
-            payload = await asyncio.to_thread(self.run_loaded_payload)
+            recorder = self._selected_recorder
+            load_id = uuid.uuid4().hex
+            payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
+            payload["history_load_id"] = load_id
             await self.safe_send(websocket, payload)
+            await self.send_dashboard_history_supplement(recorder, load_id, websocket)
         except Exception as exc:
             if not websocket_closed_ok(exc):
                 await self.safe_send(websocket, {
@@ -2430,6 +2434,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "source": "run_history",
                     "error": f"Dashboard history load failed: {exc}",
                 })
+
+    async def send_dashboard_history_supplement(self, recorder, load_id: str, websocket=None) -> None:
+        """Enrich the already visible conversation without resetting its scroll or live events."""
+        try:
+            payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder)
+            payload["type"] = "run_history_supplement"
+            payload["run_id"] = recorder.run_id
+            payload["history_load_id"] = load_id
+            if self._selected_recorder.run_id != recorder.run_id:
+                return
+            if websocket is None:
+                await self.broadcast_json(payload)
+            else:
+                await self.safe_send(websocket, payload)
+        except Exception as exc:
+            payload = {"type": "run_history_supplement", "run_id": recorder.run_id,
+                       "history_load_id": load_id, "error": str(exc)}
+            if websocket is None:
+                await self.broadcast_json(payload)
+            else:
+                await self.safe_send(websocket, payload)
 
     async def handle_live_ws(self, websocket: Any) -> None:
         websocket_path = getattr(websocket, "path", "")
@@ -2570,12 +2595,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise ValueError("Can only page events for the active run.")
             before_t = parse_optional_float(message.get("before_t"))
             limit = int(message.get("limit") or RUN_EVENT_OLDER_LIMIT)
-            window = self.recorder.event_window_for_run(
+            recorder = self.recorder
+            window = await asyncio.to_thread(recorder.event_window_for_run,
                 run_id,
                 before_t=before_t,
                 limit=limit,
                 omit_types=FRONTEND_OMITTED_EVENT_TYPES,
+                fast_tail=True,
             )
+            window["events"] = await asyncio.to_thread(attach_saved_model_contexts, window["events"], recorder.run_dir)
             await websocket.send(
                 json.dumps(
                     {
@@ -6410,10 +6438,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await asyncio.wait_for(send_locked(), timeout=max(0.001, float(timeout_seconds)))
 
     async def broadcast_run_loaded(self) -> None:
-        await self.broadcast_json(self.run_loaded_payload())
-
-    def run_loaded_payload(self) -> dict[str, Any]:
         recorder = self._selected_recorder
+        load_id = uuid.uuid4().hex
+        payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
+        payload["history_load_id"] = load_id
+        await self.broadcast_json(payload)
+        task = asyncio.create_task(self.send_dashboard_history_supplement(recorder, load_id))
+        self._dashboard_tasks.add(task)
+        task.add_done_callback(self._dashboard_tasks.discard)
+
+    def run_loaded_payload(self, *, recorder=None, recent_only: bool = False) -> dict[str, Any]:
+        recorder = recorder or self._selected_recorder
+        if recent_only:
+            window = recorder.event_window_for_run(
+                recorder.run_id, limit=80, omit_types=FRONTEND_OMITTED_EVENT_TYPES,
+                fast_tail=True,
+            )
+            return {
+                "type": "run_loaded", "status": self.status(recorder=recorder, include_history=False),
+                "events": window["events"], "event_window": window["meta"],
+                "history_pending": True,
+            }
         temperature_history = recorder.read_temperature_history(
             recorder.run_id,
             max_samples=60000,

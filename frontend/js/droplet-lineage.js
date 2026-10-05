@@ -87,18 +87,21 @@
     $("matrixLineageToggle").focus();
   }
 
-  function open() {
+  async function open(dropletId) {
+    ui.selected = idValue(dropletId);
     const panel = $("matrixLineagePanel");
     panel.hidden = false;
-    panel.showModal();
+    if (!panel.open) panel.showModal();
     $("matrixLineageToggle").setAttribute("aria-expanded", "true");
-    render(getScene?.());
-    requestAnimationFrame(() => { if (ui.layout) fit(); });
+    await render(getScene?.());
+    if (ui.layout) fit();
+    details(); highlight();
+    if (ui.selected !== null) focusNode(ui.selected);
   }
 
   function init(sceneProvider) {
     getScene = sceneProvider;
-    $("matrixLineageToggle").onclick = open;
+    $("matrixLineageToggle").onclick = () => open();
     $("matrixLineageClose").onclick = close;
     const panel = $("matrixLineagePanel");
     panel.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
@@ -119,7 +122,8 @@
     const viewport = $("matrixLineageList");
     let drag;
     viewport.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || event.target.closest(".lineage-node")) return;
+      if (![0, 1].includes(event.button) || (event.button === 0 && !event.ctrlKey && !event.metaKey && event.target.closest(".lineage-node"))) return;
+      event.preventDefault();
       drag = { x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
       viewport.setPointerCapture(event.pointerId);
     });
@@ -128,13 +132,13 @@
       viewport.scrollLeft = drag.left - (event.clientX - drag.x);
       viewport.scrollTop = drag.top - (event.clientY - drag.y);
     });
-    const endDrag = () => { drag = null; };
+    const endDrag = (event) => { if (viewport.hasPointerCapture(event.pointerId)) viewport.releasePointerCapture(event.pointerId); drag = null; };
     viewport.addEventListener("pointerup", endDrag);
     viewport.addEventListener("pointercancel", endDrag);
     viewport.addEventListener("wheel", (event) => {
-      if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      setZoom(ui.zoom * (event.deltaY < 0 ? 1.12 : 1 / 1.12));
+      const rect = viewport.getBoundingClientRect();
+      setZoom(ui.zoom * Math.exp(-event.deltaY * 0.002), event.clientX - rect.left, event.clientY - rect.top);
     }, { passive: false });
     new ResizeObserver(() => { if (panel.open && ui.layout) applyZoom(); }).observe(viewport);
   }
@@ -184,9 +188,12 @@
         edges: edges.map((edge) => ({ id: edge.id, sources: [String(edge.source)], targets: [String(edge.target)] })),
       });
       if (serial !== ui.serial) return;
+      const initial = !ui.layout;
+      const left = list.scrollLeft, top = list.scrollTop;
       ui.layout = layout;
       draw();
-      fit();
+      if (initial) fit();
+      else { applyZoom(); list.scrollTo(left, top); }
     } catch (error) {
       if (serial !== ui.serial) return;
       ui.revision = null;
@@ -324,15 +331,20 @@
     $("lineageZoomLabel").value = `${Math.round(ui.zoom * 100)}%`;
   }
 
-  function setZoom(value) {
+  function setZoom(value, pointerX, pointerY) {
+    if (!ui.layout) return;
     const viewport = $("matrixLineageList");
-    const ratio = Math.max(0.15, Math.min(2, value)) / ui.zoom;
-    const x = viewport.scrollLeft + viewport.clientWidth / 2;
-    const y = viewport.scrollTop + viewport.clientHeight / 2;
-    ui.zoom *= ratio;
+    const x = pointerX ?? viewport.clientWidth / 2;
+    const y = pointerY ?? viewport.clientHeight / 2;
+    const offset = () => [Math.max(0, (viewport.clientWidth - ui.layout.width * ui.zoom) / 2), Math.max(16, (viewport.clientHeight - ui.layout.height * ui.zoom) / 2)];
+    const before = offset();
+    const graphX = (viewport.scrollLeft + x - before[0]) / ui.zoom;
+    const graphY = (viewport.scrollTop + y - before[1]) / ui.zoom;
+    ui.zoom = Math.max(0.15, Math.min(4, value));
     applyZoom();
-    viewport.scrollLeft = x * ratio - viewport.clientWidth / 2;
-    viewport.scrollTop = y * ratio - viewport.clientHeight / 2;
+    const after = offset();
+    viewport.scrollLeft = graphX * ui.zoom + after[0] - x;
+    viewport.scrollTop = graphY * ui.zoom + after[1] - y;
   }
 
   function fit() {
@@ -349,5 +361,5 @@
     $("matrixLineageList").querySelector(`[data-droplet-id="${id}"]`)?.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
   }
 
-  window.DropletLineage = { init, render, normalize, catalogForScene };
+  window.DropletLineage = { init, open, render, normalize, catalogForScene };
 })();

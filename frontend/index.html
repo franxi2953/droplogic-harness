@@ -38,7 +38,7 @@
         <div id="controlsPopover" class="controls-popover" hidden>
           <section>
             <strong>Matrix</strong>
-            <p><kbd>Wheel</kbd> zooms, hovering near an edge pans the cartridge, <kbd>Middle drag</kbd> or <kbd>Ctrl</kbd><kbd>Drag</kbd> pans manually, <kbd>Drag</kbd> box-selects droplets, and <kbd>Double click</kbd> resets the view.</p>
+            <p><kbd>Wheel</kbd> zooms, hovering near an edge pans the cartridge, <kbd>Middle drag</kbd> or <kbd>Ctrl</kbd><kbd>Drag</kbd> pans manually, <kbd>Click</kbd> inspects a droplet, hold for 300 ms and drag to prepare a move (<kbd>Enter</kbd> confirms; <kbd>Esc</kbd> or <kbd>Delete</kbd> cancels), dragging empty space box-selects droplets, and <kbd>Double click</kbd> resets the view.</p>
             <p>Selected droplets show a translucent target preview over empty electrodes; <kbd>R</kbd> rotates the group and <kbd>Click</kbd> commits a SIPP move from Live view.</p>
             <p><kbd>Right click</kbd> queues a single selected droplet target; <kbd>Shift</kbd><kbd>Right click</kbd> appends another queued waypoint.</p>
           </section>
@@ -151,6 +151,12 @@
                   </header>
                   <div class="viewer matrix">
                     <canvas id="matrixScene" aria-label="Matrix plan scene"></canvas>
+                    <div id="matrixMoveConfirm" class="matrix-move-confirm" hidden role="status">
+                      <strong id="matrixMoveConfirmText"></strong>
+                      <span>Enter: confirm · Esc / Delete: cancel</span>
+                      <button id="matrixMoveConfirmOk" type="button">Confirm move</button>
+                      <button id="matrixMoveConfirmCancel" type="button">Cancel</button>
+                    </div>
                     <canvas id="matrixFoV" aria-hidden="true"></canvas>
                     <img id="matrixFrame" alt="Matrix visualizer frame" />
                     <div id="matrixEmpty" class="empty">No matrix frame yet</div>
@@ -374,8 +380,11 @@
               <span id="now">Connecting...</span>
               <code id="runId">-</code>
             </div>
-            <ol id="conversation" class="conversation"></ol>
-            <button id="jumpToBottom" class="jump-bottom" type="button">Jump to latest</button>
+            <div id="conversationHistoryStatus" class="conversation-history-status" role="status"></div>
+            <div class="conversation-viewport">
+              <ol id="conversation" class="conversation"></ol>
+              <button id="jumpToBottom" class="jump-bottom" type="button">Jump to latest</button>
+            </div>
             <div id="retryStrip" class="retry-strip" aria-live="polite"></div>
             <div id="goalStrip" class="goal-strip" aria-live="polite">
               <div class="goal-main">

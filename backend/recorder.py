@@ -23,6 +23,38 @@ def _is_windows_sharing_lock(exc: OSError) -> bool:
     return os.name == "nt" and getattr(exc, "winerror", None) in {5, 32}
 
 
+def reversed_run_lines(path: Path):
+    """Read newest JSONL records first with bounded I/O and Windows sharing retries.
+
+    Capture the file length on opening: appended data belongs to live events,
+    and must not produce a moving boundary while loading this window.
+    """
+    delays = (0.02, 0.05, 0.1, 0.2)
+    for attempt in range(len(delays) + 1):
+        try:
+            stream = path.open("rb")
+            break
+        except OSError as exc:
+            if not _is_windows_sharing_lock(exc) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+    with stream:
+        stream.seek(0, 2)
+        remaining = stream.tell()
+        suffix = b""
+        while remaining:
+            size = min(65536, remaining)
+            remaining -= size
+            stream.seek(remaining)
+            lines = (stream.read(size) + suffix).split(b"\n")
+            suffix = lines[0]
+            for line in reversed(lines[1:]):
+                if line.strip():
+                    yield line
+        if suffix.strip():
+            yield suffix
+
+
 def read_run_text(path: Path) -> str:
     """Read a run log despite a brief Windows sharing lock from another process."""
     delays = (0.02, 0.05, 0.1, 0.2)
@@ -311,6 +343,7 @@ class RunRecorder:
         before_t: float | None = None,
         limit: int = 350,
         omit_types: set[str] | None = None,
+        fast_tail: bool = False,
     ) -> dict[str, Any]:
         run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
@@ -326,6 +359,35 @@ class RunRecorder:
                     "oldest_t": None,
                 },
             }
+
+        if fast_tail:
+            safe_limit = max(1, min(2000, int(limit or 350)))
+            events = []
+            for line in reversed_run_lines(events_path):
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(event, dict) or event.get("type") in (omit_types or set()):
+                    continue
+                if before_t is not None:
+                    try:
+                        if float(event.get("t")) >= before_t:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                events.append(event)
+                if len(events) > safe_limit:
+                    break
+            has_more = len(events) > safe_limit
+            events = list(reversed(events[:safe_limit]))
+            return {"events": events, "meta": {
+                "run_id": run_id, "loaded_event_count": len(events),
+                "total_event_count": None, "has_more": has_more,
+                "oldest_t": events[0].get("t") if events else None,
+                "oldest_ts": events[0].get("ts") if events else None,
+                "oldest_index": None,
+            }}
 
         omit = set(omit_types or set())
         parsed: list[tuple[int, dict[str, Any]]] = []

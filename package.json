@@ -15,7 +15,8 @@
     "test:goal-run": "node scripts/test_goal_run_isolation.mjs",
     "test:context-viewer": "node scripts/test_context_viewer.mjs",
     "test:layout": "node scripts/test_dashboard_layout.mjs",
-    "test:lineage": "node scripts/test_droplet_lineage.mjs"
+    "test:lineage": "node scripts/test_droplet_lineage.mjs",
+    "test:navigation": "node scripts/test_dashboard_navigation.mjs"
   },
   "keywords": [],
   "author": "",
