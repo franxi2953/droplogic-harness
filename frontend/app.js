@@ -5146,16 +5146,7 @@ window.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", handleSelectedDropletKeydown);
   $("downloadStreamer").onclick = () => downloadVisualizerFrame("streamer");
   $("downloadMatrix").onclick = () => downloadVisualizerFrame("matrix");
-  $("matrixLineageToggle").onclick = () => {
-    const panel = $("matrixLineagePanel");
-    panel.hidden = !panel.hidden;
-    $("matrixLineageToggle").setAttribute("aria-expanded", String(!panel.hidden));
-    if (!panel.hidden) renderMatrixLineage(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
-  };
-  $("matrixLineageClose").onclick = () => {
-    $("matrixLineagePanel").hidden = true;
-    $("matrixLineageToggle").setAttribute("aria-expanded", "false");
-  };
+  window.DropletLineage?.init(() => matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
   $("matrixPathToggle").onclick = () => {
     state.matrixPaths.collapsed = !state.matrixPaths.collapsed;
     renderMatrixPathPanel(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
@@ -17195,40 +17186,7 @@ function temperatureStorageSamplesFromEvents(events) {
 }
 
 function renderMatrixLineage(scene) {
-  const panel = $("matrixLineagePanel");
-  const list = $("matrixLineageList");
-  if (!panel || !list || panel.hidden) return;
-  const catalog = Array.isArray(scene?.droplet_catalog) ? scene.droplet_catalog : [];
-  const revision = JSON.stringify(catalog);
-  if (list.dataset.revision === revision) return;
-  list.dataset.revision = revision;
-  if (!catalog.length) {
-    list.innerHTML = '<p class="matrix-lineage-empty">No droplets recorded</p>';
-    return;
-  }
-  const byId = new Map(catalog.map((item) => [Number(item.id), item]));
-  const children = new Map();
-  for (const item of catalog) {
-    for (const parentId of item.parent_ids || []) {
-      const key = Number(parentId);
-      if (!children.has(key)) children.set(key, []);
-      children.get(key).push(item);
-    }
-  }
-  const renderItem = (item, ancestors = new Set()) => {
-    const id = Number(item.id);
-    const descendants = ancestors.has(id) ? [] : (children.get(id) || []);
-    const label = `#${id}${item.name ? ` ${item.name}` : ""}`;
-    const parentLabel = (item.parent_ids || []).length
-      ? `from ${(item.parent_ids || []).map((parentId) => `#${parentId}`).join(", ")}` : "";
-    const content = `<span class="matrix-lineage-item ${item.active ? "active" : "inactive"}" title="${escapeHtml(item.description || label)}"><span class="matrix-lineage-label">${escapeHtml(label)}</span><small>${escapeHtml(parentLabel || (item.active ? "Active" : "Inactive"))}</small>${item.description ? `<span class="matrix-lineage-details">${escapeHtml(item.description)}</span>` : ""}</span>`;
-    if (!descendants.length) return `<li>${content}</li>`;
-    const nextAncestors = new Set(ancestors);
-    nextAncestors.add(id);
-    return `<li><details open><summary>${content}</summary><ul>${descendants.map((child) => renderItem(child, nextAncestors)).join("")}</ul></details></li>`;
-  };
-  const roots = catalog.filter((item) => !(item.parent_ids || []).some((parentId) => byId.has(Number(parentId))));
-  list.innerHTML = `<ul>${(roots.length ? roots : catalog).map((item) => renderItem(item)).join("")}</ul>`;
+  window.DropletLineage?.render(scene);
 }
 
 function ingestTemperatureHistoryEvent(event) {
