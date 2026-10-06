@@ -24,10 +24,21 @@ context.center = { row: 10, col: 20 };
 context.geom = { rows: 128, originX: 0, originY: 0, gridWidth: 1280, gridHeight: 1280, cell: 10 };
 
 const fov = vm.runInContext("microscopeFoVGeometry(geom, center, streamer)", context);
+// Matrix rows are horizontal and columns vertical, matching the live
+// visualizer electrode overlay.
 assert.ok(Math.abs(fov.width - 960 / 380 * 10) < 1e-9);
 assert.ok(Math.abs(fov.height - 720 / 380 * 10) < 1e-9);
 assert.equal(fov.center.x, 1175);
 assert.equal(fov.center.y, 205);
+
+// BoxMini's real microscope frame is reported as [height, width, channels].
+// Keep the dashboard mapping tied to the physical pitch rather than a square
+// approximation, which is where zoom made the old circular marker misleading.
+context.streamer = { ...streamer, frame_shape: [2048, 2448, 3] };
+const boxMiniFov = vm.runInContext("microscopeFoVGeometry(geom, center, streamer)", context);
+assert.ok(Math.abs(boxMiniFov.width - 2448 / 380 * 10) < 1e-9);
+assert.ok(Math.abs(boxMiniFov.height - 2048 / 380 * 10) < 1e-9);
+context.streamer = streamer;
 
 context.geom = { ...context.geom, originX: -300, originY: 50, cell: 40, gridWidth: 5120, gridHeight: 5120 };
 const zoomed = vm.runInContext("microscopeFoVGeometry(geom, center, streamer)", context);

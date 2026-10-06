@@ -1319,7 +1319,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return False
         if not self.wakeup_goal_is_current(current["run_id"], current.get("goal_event_id")):
             self._event_wakeups.pop(subscription_id, None)
-            await self._record_event_wakeup_lifecycle("dashboard_event_wakeup_cancelled", current, reason="goal_replaced_or_completed")
+            await self._record_event_wakeup_lifecycle(
+                "dashboard_event_wakeup_cancelled",
+                current,
+                reason="goal_replaced",
+            )
             self.persist_event_observers()
             return False
         trigger_count = int(current.get("trigger_count") or 0) + 1
@@ -1359,8 +1363,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "This is a continuation of the same dashboard run and agent thread, not a new user request. "
             "Preserve the prior goal, decisions, tool results, guide choices, and execution history. "
             "Do not re-initialize, reset, delete, or otherwise restart work merely because this is a new reasoning turn.\n\n"
-            "A dashboard event you explicitly asked to monitor has fired. Continue the active objective from "
-            "the current authoritative state; re-check live state and do not assume the objective is complete.\n\n"
+            "A dashboard event you explicitly asked to monitor has fired. Continue the saved request or active "
+            "objective from the current authoritative state; re-check live state and do not assume the work is complete.\n\n"
             f"RUN CONTINUATION: run_id={subscription.get('run_id')}, subscription_id={subscription.get('subscription_id')}\n\n"
             f"WAKEUP INSTRUCTION:\n{subscription.get('instruction', '')}\n\n"
             f"TRIGGER EVENT:\n{encoded}"
@@ -1492,7 +1496,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         events_for_run = getattr(self.recorder, "events_for_run", None)
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
         listen_since_t = self._current_agent_turn_started_at(run_events)
-        goal_event_id = next((e.get("t") for e in reversed(run_events) if e.get("type") == "goal_set"), None)
+        # Bind a wait only to the current goal revision.  If the latest goal
+        # lifecycle event completed or cleared that goal, this is a one-off
+        # request and must remain unbound even when older goal_set events are
+        # still present in the append-only run log.
+        goal_event_id = None
+        for lifecycle_event in reversed(run_events):
+            if lifecycle_event.get("type") in {"goal_set", "goal_updated"}:
+                goal_event_id = lifecycle_event.get("t")
+            if lifecycle_event.get("type") in {
+                "goal_set", "goal_updated", "goal_completed", "goal_cleared"
+            }:
+                break
         subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
         subscription = {
             "subscription_id": subscription_id,
@@ -4353,7 +4368,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
                 "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
                 "Do not count a planned-but-unexecuted segment as completed hardware work. Do not count a tool result with `ok=false`, `primitive_validation.ok=false`, `move_validation.ok=false`, or `planning_success=false` as successful progress.",
-                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
+                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded, whether or not a goal is active; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
                 f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
                 f"If progress requires a user decision or external action, call `{GOAL_USER_INPUT_TOOL}` with the specific question and reason, then tell the user what is needed. Its result is the language-independent handoff signal. Use `{DASHBOARD_EVENT_WAKE_TOOL}` for observable background operations.",
@@ -4877,7 +4892,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
             if event_type == "agent_event_wakeup" and not self.acknowledge_wakeup_delivery(target_run_id, prompt):
-                await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_or_completed_before_delivery")
+                await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_before_delivery")
                 return
             await self.record(event_type, prompt=prompt)
             await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))

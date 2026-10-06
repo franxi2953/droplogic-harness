@@ -197,6 +197,42 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         )
         self.assertEqual(detailed["droplets"]["droplets"][0]["description"], "Template DNA in TE")
 
+    def test_current_state_keeps_compact_matrix_voltage_status(self) -> None:
+        matrix = {
+            "rows": 128,
+            "columns": 128,
+            "voltage": 40,
+            "initial_voltages": [40, 40, 40, 40],
+            "matrix": [[1] * 128 for _ in range(128)],
+            "voltage_status": {
+                "ok": True,
+                "source": "hardware_query",
+                "values": [40, 41, 40, 39],
+                "voltage": 40,
+                "count": 4,
+                "all_equal": False,
+                "display": "40/41/40/39 V",
+            },
+        }
+
+        projected = project_current_state_section("matrix", matrix)
+
+        self.assertEqual(projected["voltage_status"]["values"], [40, 41, 40, 39])
+        self.assertEqual(projected["voltage_status"]["display"], "40/41/40/39 V")
+        self.assertNotIn("matrix", projected)
+
+        current = build_authoritative_current_state(
+            [],
+            {
+                "updated_at": "2026-10-05T12:00:00+00:00",
+                "state": {"value": {"electrode_matrix": matrix}},
+            },
+        )
+        self.assertEqual(
+            current["CURRENT_STATE_ESSENTIAL"]["machine"]["matrix"]["value"]["voltage_status"]["display"],
+            "40/41/40/39 V",
+        )
+
     def test_current_state_supersedes_run_start_false_after_successful_load(self) -> None:
         events = [
             {

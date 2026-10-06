@@ -29,6 +29,9 @@ const STAGE_READBACK_MAX_AGE_MS = 1000;
 const STAGE_READBACK_DISPLAY_HOLD_MS = 15000;
 const STREAMER_HISTOGRAM_BINS = 256;
 const STREAMER_HISTOGRAM_SAMPLE_EDGE = 256;
+// Levels are a display aid. Keep their synchronous canvas work bounded to a
+// preview-sized bitmap so it cannot compete with the live MJPEG element.
+const STREAMER_LEVELS_PREVIEW_EDGE = 1024;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
@@ -175,6 +178,11 @@ const state = {
     snapshotImage: null,
     snapshotLoadingKey: "",
     snapshotSourceKey: "",
+    processedReady: false,
+    processedSourceKey: "",
+    processedError: "",
+    processedAt: 0,
+    processedTimer: null,
   },
   matrixPaths: {
     collapsed: true,
@@ -256,7 +264,6 @@ const state = {
     height: 0,
     pixelWidth: 0,
     pixelHeight: 0,
-    fovBounds: null,
     meshCanvas: null,
     meshKey: "",
   },
@@ -4762,8 +4769,8 @@ window.addEventListener("DOMContentLoaded", () => {
     syncStreamerSnapshotDemand();
     applyStreamerView();
     requestStreamerResolutionUpdate();
-    if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
-    if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
     updateCalibrationOverlayGeometry();
   });
@@ -4857,10 +4864,6 @@ window.addEventListener("DOMContentLoaded", () => {
       if (event.button !== 0 && event.button !== 1) return;
       hideMatrixContextMenu();
       stopMatrixEdgePan();
-      if (event.button === 1 || event.ctrlKey) {
-        startMatrixManualPan(event);
-        return;
-      }
       if (activeMatrixPaintValue() !== null) {
         const pointer = matrixPointerInfoFromEvent(event, { clampToGrid: true });
         if (!pointer) return;
@@ -4875,8 +4878,15 @@ window.addEventListener("DOMContentLoaded", () => {
         renderMatrixPanel(state.live || {});
         return;
       }
-      if (startMatrixDropletGesture(event)) return;
-      startMatrixSelectionDrag(event);
+      if (state.matrixMoveGesture?.active) {
+        event.preventDefault();
+        matrixScene.setPointerCapture?.(event.pointerId);
+        updateMatrixMovePreviewFromPointer(event);
+        return;
+      }
+      // A drag always pans the matrix. A short release is interpreted as a
+      // droplet selection/menu click by handleMatrixSceneClick.
+      startMatrixManualPan(event);
     });
     matrixScene.addEventListener("pointermove", (event) => {
       const rect = matrixScene.getBoundingClientRect();
@@ -4897,14 +4907,7 @@ window.addEventListener("DOMContentLoaded", () => {
         updateMatrixPaintCursor(state.matrixHover);
         return;
       }
-      if (state.matrixSelection.dragging) {
-        updateMatrixSelectionDrag(pointer);
-        updateMatrixHover(state.matrixHover);
-        updateMatrixCursorHud(state.matrixHover);
-        updateMatrixPaintCursor(state.matrixHover);
-        return;
-      }
-      if (state.matrixMoveGesture) updateMatrixDropletGesture(event);
+      if (state.matrixMoveGesture?.active) updateMatrixMovePreviewFromPointer(event);
       updateMatrixHover(state.matrixHover);
       updateMatrixCursorHud(state.matrixHover);
       updateMatrixPaintCursor(state.matrixHover);
@@ -4912,15 +4915,17 @@ window.addEventListener("DOMContentLoaded", () => {
     matrixScene.addEventListener("pointerup", (event) => {
       if (event.button !== 0 && event.button !== 1) return;
       if (event.button === 1) event.preventDefault();
-      if (state.matrixMoveGesture) {
-        endMatrixDropletGesture(event);
+      if (state.matrixMoveGesture?.active) {
+        endMatrixDropletPlacement(event);
         matrixScene.releasePointerCapture?.(event.pointerId);
         return;
       }
       matrixScene.releasePointerCapture?.(event.pointerId);
       if (state.matrixView.dragging) {
+        const wasMoved = state.matrixView.moved;
         endMatrixManualPan();
         matrixScene.classList.remove("dragging");
+        if (!wasMoved && event.button === 0) handleMatrixSceneClick(event);
         return;
       }
       if (state.matrixPaint.dragging) {
@@ -4930,25 +4935,13 @@ window.addEventListener("DOMContentLoaded", () => {
         matrixScene.classList.remove("dragging");
         return;
       }
-      if (state.matrixSelection.dragging) {
-        endMatrixSelectionDrag(event);
-        stopMatrixEdgePan();
-        matrixScene.classList.remove("dragging");
-        return;
-      }
       handleMatrixSceneClick(event);
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("pointercancel", () => {
-      cancelMatrixDropletMove();
+      if (state.matrixMoveGesture?.active) cancelMatrixDropletMove();
       if (state.matrixPaint.dragging) {
         cancelMatrixPaintDrag();
-        stopMatrixEdgePan();
-        matrixScene.classList.remove("dragging");
-        return;
-      }
-      if (state.matrixSelection.dragging) {
-        cancelMatrixSelectionDrag();
         stopMatrixEdgePan();
         matrixScene.classList.remove("dragging");
         return;
@@ -4963,7 +4956,7 @@ window.addEventListener("DOMContentLoaded", () => {
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("mouseleave", () => {
-      if (state.matrixPaint.dragging || state.matrixSelection.dragging || state.matrixMoveGesture || state.matrixMoveConfirmation) return;
+      if (state.matrixPaint.dragging || state.matrixMoveGesture || state.matrixMoveConfirmation) return;
       state.matrixHover = null;
       state.matrixMovePreview.hover = null;
       stopMatrixEdgePan();
@@ -5160,7 +5153,7 @@ window.addEventListener("DOMContentLoaded", () => {
     clampStreamerLevels();
     updateStreamerLevelsUi();
     saveStreamerLevels();
-    renderStreamerProcessedFrame();
+    queueStreamerProcessedFrame();
     queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
   };
@@ -5170,7 +5163,7 @@ window.addEventListener("DOMContentLoaded", () => {
     clampStreamerLevels();
     updateStreamerLevelsUi();
     saveStreamerLevels();
-    renderStreamerProcessedFrame();
+    queueStreamerProcessedFrame();
     queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
   };
@@ -5208,7 +5201,32 @@ window.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", handleSelectedDropletKeydown);
   $("downloadStreamer").onclick = () => downloadVisualizerFrame("streamer");
   $("downloadMatrix").onclick = () => downloadVisualizerFrame("matrix");
-  window.DropletLineage?.init(() => matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
+  window.DropletLineage?.init(
+    () => matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene),
+    {
+      onViewInMatrix: (dropletId) => {
+        const id = Number(dropletId);
+        if (!Number.isFinite(id)) return;
+        setMatrixSelectedDropletIds([id]);
+        renderMatrixPanel(state.live || {});
+        schedulePlanTimelineRender();
+        requestAnimationFrame(() => {
+          const hit = (state.matrixSceneHitboxes || []).find((box) => Number(box?.droplet?.id) === id);
+          if (!hit) return;
+          const canvas = $("matrixScene");
+          const viewer = canvas?.closest(".viewer");
+          if (!canvas || !viewer) return;
+          const rect = canvas.getBoundingClientRect();
+          const center = { x: hit.x + hit.w / 2, y: hit.y + hit.h / 2 };
+          state.matrixView.panX += viewer.clientWidth / 2 - center.x;
+          state.matrixView.panY += viewer.clientHeight / 2 - center.y;
+          clampMatrixPanForCurrentScene();
+          scheduleMatrixSceneRender();
+          openMatrixContextMenu({ clientX: rect.left + center.x, clientY: rect.top + center.y });
+        });
+      },
+    },
+  );
   $("matrixPathToggle").onclick = () => {
     state.matrixPaths.collapsed = !state.matrixPaths.collapsed;
     renderMatrixPathPanel(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
@@ -6822,7 +6840,7 @@ function refreshDirectStreamerSrc() {
   }
   applyStreamerView();
   ensureStreamerLevelsLiveLoop();
-  if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+  if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
   return true;
 }
 
@@ -12749,13 +12767,21 @@ function cacheStreamerSnapshotFrame(frame) {
     if (state.streamerLevels.snapshotLoadingKey !== key) return;
     state.streamerLevels.snapshotLoadingKey = "";
     state.streamerLevels.snapshotSourceKey = key;
+    // The previous canvas belongs to the previous snapshot. Expose the raw
+    // MJPEG image until a processed canvas for this exact snapshot is ready.
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
     if (state.streamerLevels.panelOpen || state.streamerLevels.autoLive) {
-      queueStreamerHistogramRefresh(true);
+      queueStreamerHistogramRefresh();
     }
     if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
   };
   img.onerror = () => {
     if (state.streamerLevels.snapshotLoadingKey === key) state.streamerLevels.snapshotLoadingKey = "";
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
   };
   img.src = `data:${mimeType};base64,${base64}`;
   return true;
@@ -12790,7 +12816,6 @@ function ensureStreamerOffscreenCanvas(kind = "source") {
     state.streamerLevels[ctxKey] = state.streamerLevels[key].getContext("2d", {
       alpha: false,
       willReadFrequently: true,
-      desynchronized: true,
     });
   }
   return {
@@ -12919,6 +12944,12 @@ function streamerAutoRangeFromHistogram(histogram = state.streamerLevels.histogr
 
 function fitStreamerLevelsToHistogram(forceRefresh = false) {
   if (forceRefresh) refreshStreamerHistogram(true);
+  if (!state.streamerLevels.histogram?.bins?.length || !state.streamerLevels.histogram.total) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
+    return false;
+  }
   const range = streamerAutoRangeFromHistogram();
   if (!range) return false;
   state.streamerLevels.black = range.black;
@@ -12927,7 +12958,7 @@ function fitStreamerLevelsToHistogram(forceRefresh = false) {
   updateStreamerLevelsUi();
   saveStreamerLevels();
   updateStreamerLevelsDisplayMode();
-  if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
+  if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
   return true;
 }
 
@@ -12984,7 +13015,7 @@ function refreshStreamerHistogram(force = false) {
       updateStreamerLevelsUi();
       saveStreamerLevels();
       updateStreamerLevelsDisplayMode();
-      renderStreamerProcessedFrame();
+      queueStreamerProcessedFrame();
     }
   }
 }
@@ -13001,17 +13032,29 @@ function queueStreamerHistogramRefresh(force = false) {
 function queueStreamerProcessedFrame() {
   if (state.streamerLevels.renderQueued) return;
   state.streamerLevels.renderQueued = true;
-  requestAnimationFrame(() => {
-    state.streamerLevels.renderQueued = false;
-    renderStreamerProcessedFrame();
-  });
+  const elapsed = performance.now() - Number(state.streamerLevels.processedAt || 0);
+  const delay = Math.max(0, 100 - elapsed);
+  state.streamerLevels.processedTimer = window.setTimeout(() => {
+    state.streamerLevels.processedTimer = null;
+    requestAnimationFrame(() => {
+      state.streamerLevels.renderQueued = false;
+      state.streamerLevels.processedAt = performance.now();
+      renderStreamerProcessedFrame();
+    });
+  }, delay);
 }
 
 function updateStreamerLevelsDisplayMode() {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   if (!viewer) return;
   const active = streamerLevelsHasAdjustment();
-  viewer.classList.toggle("levels-active", active && Boolean(state.streamerLevels.processedReady));
+  const currentKey = streamerLevelsSourceKey();
+  const processedCurrent = Boolean(
+    state.streamerLevels.processedReady
+    && state.streamerLevels.processedSourceKey
+    && state.streamerLevels.processedSourceKey === currentKey
+  );
+  viewer.classList.toggle("levels-active", active && processedCurrent);
   if (!active) {
     const canvas = $("streamerCanvas");
     if (canvas) {
@@ -13023,28 +13066,67 @@ function updateStreamerLevelsDisplayMode() {
 }
 
 function renderStreamerProcessedFrame() {
-  if (!streamerLevelsHasAdjustment()) return false;
-  const frame = drawStreamerSourceFrame(2048);
+  if (!streamerLevelsHasAdjustment()) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    return false;
+  }
+  const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
   const canvas = $("streamerCanvas");
   if (!frame || !canvas) {
     state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source frame unavailable";
     $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
+  // Set the backing dimensions before obtaining the context. Changing a
+  // canvas dimension clears its bitmap and can invalidate a context on some
+  // Chromium/GPU combinations.
+  if (canvas.width !== frame.width) canvas.width = frame.width;
+  if (canvas.height !== frame.height) canvas.height = frame.height;
   const ctx = canvas.getContext("2d", {
     alpha: false,
     willReadFrequently: true,
-    desynchronized: true,
   });
-  if (!ctx) return false;
+  if (!ctx || ctx.isContextLost?.()) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "canvas context unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   clampStreamerLevels();
   let image;
   try {
     image = frame.ctx.getImageData(0, 0, frame.width, frame.height);
   } catch {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source pixels unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const data = image.data;
+  // A direct MJPEG stream can remain healthy while the optional snapshot
+  // used by the histogram/levels path is temporarily empty or black.  Do not
+  // hide the live <img> in that case: levels-active puts the canvas above it
+  // and would otherwise turn a healthy stream into a black panel.
+  let signal = 0;
+  const sampleStep = Math.max(1, Math.floor(Math.max(frame.width, frame.height) / 32));
+  for (let y = 0; y < frame.height; y += sampleStep) {
+    for (let x = 0; x < frame.width; x += sampleStep) {
+      const index = (y * frame.width + x) * 4;
+      if (data[index] > 8 || data[index + 1] > 8 || data[index + 2] > 8) signal += 1;
+    }
+  }
+  if (signal === 0) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source frame has no signal";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   const black = Number(state.streamerLevels.black) || 0;
   const white = Number(state.streamerLevels.white) || 255;
   const scale = 255 / Math.max(1, white - black);
@@ -13057,10 +13139,53 @@ function renderStreamerProcessedFrame() {
     data[i + 1] = lut[data[i + 1]];
     data[i + 2] = lut[data[i + 2]];
   }
-  if (canvas.width !== frame.width) canvas.width = frame.width;
-  if (canvas.height !== frame.height) canvas.height = frame.height;
-  ctx.putImageData(image, 0, 0);
+  let processedSignal = 0;
+  for (let y = 0; y < frame.height; y += sampleStep) {
+    for (let x = 0; x < frame.width; x += sampleStep) {
+      const index = (y * frame.width + x) * 4;
+      if (data[index] > 8 || data[index + 1] > 8 || data[index + 2] > 8) processedSignal += 1;
+    }
+  }
+  if (processedSignal === 0) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "processed frame has no signal";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  try {
+    ctx.putImageData(image, 0, 0);
+  } catch (error) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = error?.message || "could not draw processed frame";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  // Verify the visible canvas itself. A successful putImageData call can still
+  // produce a blank surface after a GPU/context loss; keep the live stream
+  // visible instead of hiding it behind that blank canvas.
+  try {
+    if (ctx.isContextLost?.()) throw new Error("canvas context lost");
+    const visible = ctx.getImageData(0, 0, frame.width, frame.height).data;
+    let visibleSignal = 0;
+    for (let y = 0; y < frame.height; y += sampleStep) {
+      for (let x = 0; x < frame.width; x += sampleStep) {
+        const index = (y * frame.width + x) * 4;
+        if (visible[index] > 8 || visible[index + 1] > 8 || visible[index + 2] > 8) visibleSignal += 1;
+      }
+    }
+    if (visibleSignal === 0) throw new Error("visible canvas is blank");
+  } catch (error) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = error?.message || "visible canvas unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   state.streamerLevels.processedReady = true;
+  state.streamerLevels.processedSourceKey = frame.key;
+  state.streamerLevels.processedError = "";
   $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-active");
   return true;
 }
@@ -13151,8 +13276,8 @@ function renderFrame(name, frame) {
     if (name === "streamer") {
       applyStreamerView();
       requestStreamerResolutionUpdate();
-      if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
-      if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+      if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+      if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     }
   } else {
     if (name === "streamer" && img.getAttribute("src")) {
@@ -15075,34 +15200,22 @@ function paintMatrixFoV(scene, geom, reset = false) {
   const overlay = $("matrixFoV");
   const canvas = $("matrixScene");
   if (!overlay || !canvas || !geom) return null;
-  const layer = state.matrixStaticLayer;
   if (reset || overlay.width !== canvas.width || overlay.height !== canvas.height) {
     overlay.width = canvas.width;
     overlay.height = canvas.height;
-    layer.fovBounds = null;
   }
   const ctx = overlay.getContext("2d");
   if (!ctx || !Number.isFinite(Number(geom.width)) || Number(geom.width) <= 0) return null;
-  const scale = canvas.width / geom.width;
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  if (reset) ctx.clearRect(0, 0, geom.width, geom.height);
-  if (layer.fovBounds) {
-    const bounds = layer.fovBounds;
-    ctx.clearRect(bounds.x, bounds.y, bounds.width, bounds.height);
-  }
+  const scaleX = canvas.width / geom.width;
+  const scaleY = canvas.height / geom.height;
+  // This layer contains only the FoV marker. Clear the complete backing
+  // bitmap before every repaint so a zoom, resize, or stage update cannot
+  // leave pixels from the previous geometry behind. Clearing only the last
+  // rectangle is fragile when the geometry changes between frames.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   const center = drawMicroscopeFoV(ctx, geom, scene);
-  if (center) {
-    const point = matrixContinuousCellCenter(geom, center.row, center.col);
-    const radius = 2.5 * geom.cell;
-    layer.fovBounds = {
-      x: point.x - radius - 10,
-      y: point.y - radius - 24,
-      width: radius * 2 + 20,
-      height: radius * 2 + 34,
-    };
-  } else {
-    layer.fovBounds = null;
-  }
   return center;
 }
 
@@ -15170,6 +15283,8 @@ function microscopeFoVGeometry(geom, center, streamer) {
   const pitchY = electrodeHeight + spacingY;
 
   const point = matrixContinuousCellCenter(geom, center.row, center.col);
+  // Matrix rows are drawn horizontally and columns vertically, matching the
+  // visualizer overlay (frame width -> rows, frame height -> columns).
   const width = frameWidth / pitchX * geom.cell;
   const height = frameHeight / pitchY * geom.cell;
   return {
@@ -15792,12 +15907,12 @@ function renderMatrixCommandPanel() {
   } else if (!state.timeline.followLive) {
     meta.textContent = "Go Live before adding planned frames";
   } else if (selectedIds.length > 1) {
-    meta.textContent = `Hold and drag a selected droplet to move the group; Enter confirms`;
+    meta.textContent = "Use the droplet menu to move the selected group";
   } else if (queue.length) {
     const last = queue[queue.length - 1];
     meta.textContent = `${queue.length} waypoint${queue.length === 1 ? "" : "s"} -> ${last.row}, ${last.col}`;
   } else {
-    meta.textContent = "Click to inspect; hold and drag to move; Enter confirms";
+    meta.textContent = "Click a droplet for actions, or use the menu to move it";
   }
   clear.disabled = state.matrixCommands.planning || !queue.length;
   plan.disabled = state.matrixCommands.planning || !queue.length || selectedIds.length > 1 || !state.timeline.followLive;
@@ -16968,9 +17083,9 @@ function handleMatrixSceneClick(event) {
   } else {
     setMatrixSelectedDropletIds([]);
   }
-  if (Number.isFinite(dropletId)) window.DropletLineage?.open(dropletId);
   renderMatrixPanel(state.live || {});
   schedulePlanTimelineRender();
+  openMatrixContextMenu(event);
 }
 
 function moveStageToMatrixPoint(point) {
@@ -17058,8 +17173,13 @@ function openMatrixContextMenu(event) {
   }
 
   menu.replaceChildren();
+  const metadata = target.droplet
+    ? (state.matrixDropletCatalog || []).find((item) => Number(item.id) === Number(target.droplet.id)) || target.droplet
+    : null;
   const title = document.createElement("strong");
-  title.textContent = target.droplet ? `Droplet ${target.droplet.id}` : "Matrix";
+  title.textContent = target.droplet
+    ? `Droplet ${target.droplet.id}${metadata?.name ? ` · ${metadata.name}` : ""}`
+    : "Matrix";
   const electrode = document.createElement("span");
   electrode.textContent = `Electrode ${target.electrode.row}, ${target.electrode.col}`;
   const stage = document.createElement("code");
@@ -17079,17 +17199,55 @@ function openMatrixContextMenu(event) {
   menu.appendChild(move);
 
   if (target.droplet) {
+    const dropletId = Number(target.droplet.id);
     const select = document.createElement("button");
     select.type = "button";
-    select.textContent = "Select droplet";
+    select.textContent = "Use in command panel";
     select.addEventListener("click", () => {
       hideMatrixContextMenu();
-      setMatrixSelectedDropletIds([Number(target.droplet.id)]);
+      setMatrixSelectedDropletIds([dropletId]);
       setBottomTab("timeline");
       renderMatrixPanel(state.live || {});
       schedulePlanTimelineRender();
     });
     menu.appendChild(select);
+
+    const moveDroplet = document.createElement("button");
+    moveDroplet.type = "button";
+    moveDroplet.textContent = "Move droplet";
+    moveDroplet.disabled = state.matrixCommands.planning || !state.timeline.followLive;
+    moveDroplet.title = moveDroplet.disabled
+      ? "Go Live before planning a droplet move"
+      : "Choose a destination on the matrix";
+    moveDroplet.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      beginMatrixDropletPlacement(dropletId);
+    });
+    menu.appendChild(moveDroplet);
+
+    const deleteDroplet = document.createElement("button");
+    deleteDroplet.type = "button";
+    deleteDroplet.className = "danger-button";
+    deleteDroplet.textContent = "Delete droplet";
+    deleteDroplet.disabled = state.matrixCommands.planning;
+    deleteDroplet.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      send({
+        type: "mcp_tool",
+        tool: "delete_droplet",
+        arguments: { droplet_id: dropletId, persist_electrodes: false },
+      });
+    });
+    menu.appendChild(deleteDroplet);
+
+    const history = document.createElement("button");
+    history.type = "button";
+    history.textContent = "Open droplet history";
+    history.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      window.DropletLineage?.open(dropletId);
+    });
+    menu.appendChild(history);
   }
 
   menu.hidden = false;
@@ -17185,11 +17343,96 @@ function downloadVisualizerFrame(visualizer) {
   });
 }
 
-function handleVisualizerDownload(data) {
+async function applyStreamerLevelsToDownloadedFrame(frame) {
+  const payload = frame?.result || frame;
+  if (!payload?.base64 || !payload?.mime_type || !streamerLevelsHasAdjustment()) return payload;
+  const image = new Image();
+  const source = `data:${payload.mime_type};base64,${payload.base64}`;
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error("downloaded frame could not be decoded"));
+    image.src = source;
+  });
+  if (!image.naturalWidth || !image.naturalHeight) throw new Error("downloaded frame has no dimensions");
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+  if (!ctx) throw new Error("download adjustment canvas unavailable");
+  ctx.drawImage(image, 0, 0);
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  clampStreamerLevels();
+  const black = Number(state.streamerLevels.black) || 0;
+  const white = Number(state.streamerLevels.white) || 255;
+  const scale = 255 / Math.max(1, white - black);
+  const lut = new Uint8ClampedArray(256);
+  for (let index = 0; index < 256; index += 1) {
+    lut[index] = clamp(Math.round((index - black) * scale), 0, 255);
+  }
+  for (let index = 0; index < pixels.data.length; index += 4) {
+    pixels.data[index] = lut[pixels.data[index]];
+    pixels.data[index + 1] = lut[pixels.data[index + 1]];
+    pixels.data[index + 2] = lut[pixels.data[index + 2]];
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return {
+    ...payload,
+    base64: canvas.toDataURL("image/png").split(",", 2)[1],
+    mime_type: "image/png",
+    format: "png",
+    frame_source: `${payload.frame_source || "frame"}_levels`,
+  };
+}
+
+function beginMatrixDropletPlacement(dropletId) {
+  if (state.matrixCommands.planning || !state.timeline.followLive) return false;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  const droplet = (matrixDropletsWithOverrides(scene?.droplets || []) || [])
+    .find((item) => Number(item?.id) === Number(dropletId) && item?.active !== false);
+  if (!droplet) return false;
+  setMatrixSelectedDropletIds([Number(dropletId)]);
+  const cells = uniqueMatrixCells(dropletDisplayCells(droplet));
+  const bbox = bboxFromCells(cells);
+  if (!bbox) return false;
+  state.matrixMoveGesture = {
+    mode: "placement",
+    id: Number(dropletId),
+    ids: [Number(dropletId)],
+    active: true,
+    moved: false,
+    offset: [Math.floor((bbox.row_max - bbox.row_min) / 2), Math.floor((bbox.col_max - bbox.col_min) / 2)],
+  };
+  state.matrixMovePreview.hover = null;
+  state.matrixMoveConfirmation = false;
+  $("matrixScene")?.classList.add("dragging");
+  scheduleMatrixSceneRender();
+  return true;
+}
+
+function endMatrixDropletPlacement(event) {
+  if (!state.matrixMoveGesture?.active) return;
+  updateMatrixMovePreviewFromPointer(event);
+  const preview = matrixMovePreviewState(
+    state.live?.scene?.result || state.live?.scene,
+    matrixDropletsWithOverrides((state.live?.scene?.result || state.live?.scene)?.droplets || []),
+  );
+  if (state.matrixMoveGesture?.mode === "placement" && preview?.valid && preview.changed) {
+    state.matrixMoveGesture = null;
+    $("matrixScene")?.classList.remove("dragging");
+    commitMatrixMovePreview();
+    return;
+  }
+  if (state.matrixMoveGesture?.mode === "placement" && preview && !preview.valid) {
+    state.matrixCommands.lastError = preview.reason || "Choose a different destination";
+    renderMatrixCommandPanel();
+  }
+}
+
+async function handleVisualizerDownload(data) {
   const visualizer = data.visualizer || "visualizer";
   const button = visualizer === "streamer" ? $("downloadStreamer") : $("downloadMatrix");
   if (button) button.classList.remove("busy");
-  const frame = data.frame?.result || data.frame;
+  let frame = data.frame?.result || data.frame;
   if (!frame?.base64) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -17198,6 +17441,18 @@ function handleVisualizerDownload(data) {
       message: `No ${visualizer} frame available to download`,
     });
     return;
+  }
+  if (visualizer === "streamer" && streamerLevelsHasAdjustment()) {
+    try {
+      frame = await applyStreamerLevelsToDownloadedFrame(frame);
+    } catch (error) {
+      appendEvent({
+        ts: new Date().toISOString(),
+        type: "ui_error",
+        level: "warning",
+        message: `Could not apply streamer levels to download: ${error?.message || "unknown error"}`,
+      });
+    }
   }
   const mime = frame.mime_type || "image/png";
   const extension = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";

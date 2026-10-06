@@ -5,6 +5,7 @@
   const ui = { revision: null, serial: 0, zoom: 1, selected: null, nodes: [], edges: [], layout: null };
   let enginePromise;
   let getScene;
+  let onViewInMatrix;
   const text = (tag, className, value) => {
     const node = document.createElement(tag);
     node.className = className;
@@ -99,8 +100,9 @@
     if (ui.selected !== null) focusNode(ui.selected);
   }
 
-  function init(sceneProvider) {
+  function init(sceneProvider, options = {}) {
     getScene = sceneProvider;
+    onViewInMatrix = typeof options.onViewInMatrix === "function" ? options.onViewInMatrix : null;
     $("matrixLineageToggle").onclick = () => open();
     $("matrixLineageClose").onclick = close;
     const panel = $("matrixLineagePanel");
@@ -276,6 +278,14 @@
       }
       panel.append(links);
     };
+    const view = text("button", "lineage-view-matrix", "View in Matrix");
+    view.type = "button";
+    view.title = "Close history and focus this droplet in the Matrix Visualizer";
+    view.onclick = () => {
+      close();
+      onViewInMatrix?.(node.id);
+    };
+    panel.append(view);
     addRelations("Parents", node.parent_ids);
     addRelations("Children", ui.edges.filter((edge) => edge.source === node.id).map((edge) => edge.target));
   }
