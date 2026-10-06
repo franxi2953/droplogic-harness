@@ -108,7 +108,7 @@ else:
         compact_pinned_context_file,
         guide_shard_catalog,
     )
-from .recorder import RunRecorder, utc_now
+    from .recorder import RunRecorder, utc_now
     from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .reporting import generate_run_report
