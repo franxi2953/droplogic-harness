@@ -135,12 +135,30 @@ def terminal_outcome(source: str, state: dict) -> dict | None:
 
 class StateEventsMixin:
     def wakeup_goal_is_current(self, run_id: str, goal_event_id: Any) -> bool:
+        """Return whether a wait still belongs to the requested run operation.
+
+        Event waits are independent continuations.  Completing the goal that
+        armed a wait must not discard the continuation: a terminal event can
+        arrive after the model marked the goal complete, and one-off requests
+        may be armed with no goal at all.  A wait bound to an active goal is
+        invalidated only when a later goal revision explicitly supersedes that
+        request.
+        """
         if goal_event_id is None:
             return True
         events = self.recorder.events_for_run(run_id)
-        latest = next((e for e in reversed(events) if e.get("type") == "goal_set"), {})
-        return latest.get("t") == goal_event_id and not any(
-            e.get("type") in {"goal_completed", "goal_cleared"} and self._event_time_value(e) > float(goal_event_id)
+        armed_at = self._event_time_value({"t": goal_event_id})
+        if armed_at <= 0:
+            # Legacy subscriptions may not have a numeric event timestamp;
+            # retain their previous exact identity check where possible.
+            latest = next(
+                (e for e in reversed(events) if e.get("type") in {"goal_set", "goal_updated"}),
+                {},
+            )
+            return latest.get("t") == goal_event_id
+        return not any(
+            e.get("type") in {"goal_set", "goal_updated"}
+            and self._event_time_value(e) > armed_at
             for e in events
         )
 

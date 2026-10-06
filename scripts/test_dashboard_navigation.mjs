@@ -99,5 +99,23 @@ try {
  await page.evaluate(()=>beginRunHistoryLoad('new-id'));assert.equal(await page.locator('.conversation-loading-bar').isVisible(),true);
  // No blank canvas can cover a perfectly valid stream while source snapshots load.
  await page.evaluate(()=>{state.streamerLevels.black=20;state.streamerLevels.processedReady=false;state.streamerView.directActive=true;state.streamerLevels.snapshotImage=null;updateStreamerLevelsDisplayMode();renderStreamerProcessedFrame();});assert.equal(await page.locator('#streamerCanvas').isVisible(),false);
+ // A processed canvas is only allowed to cover the live image for the exact
+ // snapshot it was rendered from; a newer snapshot exposes the live image
+ // until processing catches up.
+ await page.evaluate(()=>{
+   const image=new Image();
+   image.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="white"/></svg>');
+   state.streamerLevels.snapshotImage=image;
+   state.streamerLevels.snapshotSourceKey='synthetic-1';
+   state.streamerLevels.black=20;
+   state.streamerLevels.white=220;
+   state.streamerLevels.processedReady=false;
+   state.streamerLevels.processedSourceKey='';
+ });
+ await page.waitForFunction(()=>state.streamerLevels.snapshotImage?.complete&&state.streamerLevels.snapshotImage.naturalWidth>0);
+ assert.equal(await page.evaluate(()=>renderStreamerProcessedFrame()),true);
+ assert.equal(await page.locator('#streamerCanvas').isVisible(),true);
+ await page.evaluate(()=>{state.streamerLevels.snapshotSourceKey='synthetic-2';updateStreamerLevelsDisplayMode();});
+ assert.equal(await page.locator('#streamerCanvas').isVisible(),false);
  assert.deepEqual(errors,[]);console.log('Dashboard controls, reading anchors and loading Playwright checks passed');
 } finally {await browser.close();server.close();}
