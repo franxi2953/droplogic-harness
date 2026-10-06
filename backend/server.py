@@ -4052,6 +4052,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "values": [40, 40] + run_values[2:],
             "notes": "Whole-board holding profile for stationary incubation.",
         })
+        matrix.setdefault("VerifyVoltage", {
+            "values": [20, 20] + run_values[2:],
+            "notes": "Brief whole-board profile for droplet verification; restore the previous voltage afterwards.",
+        })
         normalized["electrode_matrix"] = matrix
         return normalized
 
@@ -4105,7 +4109,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         original_category = str(original_category or "").strip()
         original_name = str(original_name or "").strip()
         if (original_category == "electrode_matrix"
-                and original_name in {"RunVoltage", "StillVoltage"}
+                and original_name in {"RunVoltage", "StillVoltage", "VerifyVoltage"}
                 and (original_category, original_name) != (category, name)):
             raise ValueError(f"The required {original_name} preset cannot be renamed.")
         if not isinstance(value, dict):
@@ -4115,7 +4119,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if (not isinstance(values, list) or len(values) != 9
                     or any(type(item) is not int or item < 0 or item > 255 for item in values)):
                 raise ValueError("Voltage presets require nine integer values from 0 to 255.")
-            if name in {"RunVoltage", "StillVoltage"} and values[2:4] != [0, 0]:
+            if name in {"RunVoltage", "StillVoltage", "VerifyVoltage"} and values[2:4] != [0, 0]:
                 raise ValueError(f"{name} must keep V3 and V4 at 0 V.")
 
         config_path = resolve_config_path()

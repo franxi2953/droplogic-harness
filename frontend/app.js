@@ -4159,19 +4159,17 @@ function renderContextInspector(value) {
   if (!root) return;
   root.replaceChildren();
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const keys = Object.keys(value);
-    const guideText = extractContextGuideText(value);
-    if (guideText) keys.unshift("turn_scoped_guides");
+    const displayKeys = contextDisplayKeys(value);
     const tabs = document.createElement("div");
     tabs.className = "context-section-tabs";
     const panels = document.createElement("div");
     panels.className = "context-section-panels";
-    keys.forEach((key, index) => {
+    displayKeys.forEach((key, index) => {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
-      const sectionValue = key === "turn_scoped_guides" ? guideText : value[key];
-      appendContextLabelWithSize(tab, contextLabel(key), sectionValue);
+      const sectionValue = value[key];
+      appendContextLabelWithSize(tab, contextDisplayLabel(key), sectionValue);
       tab.dataset.section = key;
       tab.title = `${key} · ${contextValueType(value[key])}`;
       tab.addEventListener("click", () => {
@@ -4184,7 +4182,6 @@ function renderContextInspector(value) {
       panel.dataset.section = key;
       panel.hidden = index !== 0;
       if (key === "instructions") renderInstructionSections(value[key], panel);
-      else if (key === "turn_scoped_guides") renderGuideInspector(guideText, panel);
       else renderContextValue(sectionValue, panel, 0, key);
       panels.append(panel);
     });
@@ -6364,35 +6361,23 @@ function renderLiveOnly(options = {}) {
   renderLive(options);
 }
 
-function extractContextGuideText(value) {
-  const texts = [];
-  const collect = (item) => {
-    if (typeof item === "string") texts.push(item);
-    else if (Array.isArray(item)) item.forEach(collect);
-    else if (item && typeof item === "object") Object.values(item).forEach(collect);
-  };
-  collect(value.input || value.messages || []);
-  const blocks = texts.flatMap((text) => {
-    const marker = /CURRENT_OPERATING_GUIDES[^\n]*:\n/g;
-    const matches = [...text.matchAll(marker)];
-    return matches.map((match) => {
-      const start = match.index + match[0].length;
-      const tail = text.slice(start);
-      const boundary = tail.search(/\n\n(?:GUIDE_DECLARATION_FEEDBACK|CURRENT_STATE|CONVERSATION_UPDATE)\b/);
-      return tail.slice(0, boundary >= 0 ? boundary : undefined).trim();
-    });
-  });
-  if (blocks.length) return blocks[blocks.length - 1];
-  const claudeGuides = texts.filter((text) => text.startsWith("# Turn-Scoped Detailed Guide Expansions"));
-  return claudeGuides[claudeGuides.length - 1] || "";
+function contextDisplayKeys(value) {
+  const keys = Object.keys(value);
+  const providerOrder = ["tools", "instructions", "system", "input", "messages"];
+  return [
+    ...providerOrder.filter((key) => keys.includes(key)),
+    ...keys.filter((key) => !providerOrder.includes(key)),
+  ];
 }
 
-function renderGuideInspector(text, parent) {
-  const heading = document.createElement("div");
-  heading.className = "context-inspector-callout";
-  heading.textContent = "These are turn-scoped guides sent in the conversation input; they can be replaced on the next turn.";
-  parent.append(heading);
-  renderInstructionSections(text, parent);
+function contextDisplayLabel(key) {
+  return {
+    tools: "Tools / MCP schemas",
+    instructions: "Instructions",
+    system: "System blocks",
+    input: "Input sequence",
+    messages: "Messages sequence",
+  }[key] || contextLabel(key);
 }
 
 function renderInstructionSections(text, parent) {
