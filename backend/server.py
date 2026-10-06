@@ -333,6 +333,40 @@ def exception_diagnostic(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {detail}"
 
 
+def score_ai_eval_events(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Score an AI evaluation from deterministic tool-call evidence."""
+    if not isinstance(events, list):
+        return None
+    calls = [event for event in events if event.get("type") in {"mcp_tool_call", "dashboard_tool_call"}]
+    tool_names = {str(event.get("tool") or "") for event in calls}
+    result_text = json.dumps(
+        [event.get("result") for event in events if event.get("type") == "mcp_tool_result"],
+        ensure_ascii=True,
+        default=str,
+    ).lower()
+    verify_debug = any(
+        event.get("tool") == "verify_droplets"
+        and isinstance(event.get("arguments"), dict)
+        and event["arguments"].get("debug") is True
+        for event in calls
+    )
+    checkpoint = bool({"transport_checkpoint_schedule", "execute_segment_to_breakpoint"} & tool_names) or "checkpoint" in result_text
+    extraction = bool({"plan_reservoir_extraction", "extract_droplet", "create_droplet"} & tool_names)
+    long_move = bool({"plan_move", "move_stage"} & tool_names)
+    checks = {
+        "reservoir_extraction": extraction,
+        "long_movement": long_move,
+        "checkpoint_scheduling": checkpoint,
+        "verify_droplets_debug_true": verify_debug,
+    }
+    return {
+        "status": "passed" if all(checks.values()) else "failed",
+        "checks": checks,
+        "tool_count": len(calls),
+        "analyzed_at": utc_now(),
+    }
+
+
 class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, StateEventsMixin):
     def __init__(self, config: CockpitConfig):
         self.config = config
@@ -1187,6 +1221,24 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self.mcp.env["DROPLOGIC_LOG_DIR"] = str(log_dir)
             self.mcp.env["DROPLOGIC_LOG_FILE"] = str(log_dir / "droplogic_debug.log")
         self._restore_event_wakeups()
+
+    def analyze_ai_eval_run(self, run_id: str) -> dict[str, Any] | None:
+        """Score a reasoning evaluation from recorded calls, independent of prose."""
+        recorder = self._selected_recorder.open_run(run_id, remember_active=False)
+        metadata = recorder.read_metadata()
+        evaluation = metadata.get("ai_eval")
+        if not isinstance(evaluation, dict):
+            return None
+        events = recorder.events_for_run(run_id)
+        result = score_ai_eval_events(events)
+        if result is None:
+            return None
+        evaluation["status"] = result["status"]
+        evaluation["result"] = result
+        metadata["ai_eval"] = evaluation
+        recorder.write_metadata(metadata)
+        return result
+
 
     def active_event_wakeup_summaries(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Return all unexpired subscriptions for one run in a model-safe shape."""
@@ -2589,12 +2641,67 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "new_run":
-            self._switch_run(RunRecorder(self.recorder.runs_dir, name=str(message.get("name") or "BoxMini experiment").strip()[:150]))
+            run_name = str(message.get("name") or "BoxMini experiment").strip()[:150]
+            run_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else None
+            self._switch_run(RunRecorder(self.recorder.runs_dir, name=run_name, metadata=run_metadata))
             self.context_capture_enabled = True
             self.now = "New run"
             await self.record("cockpit_run_created")
             await self.stop_timeline_for_new_run()
             await self.broadcast_run_loaded()
+            return
+
+        if msg_type == "start_ai_eval":
+            case_id = str(message.get("case_id") or "checkpoint_verification").strip()[:80]
+            profile_id = str(message.get("profile_id") or "").strip()
+            prompt = str(message.get("prompt") or "").strip()
+            hardware = bool(message.get("hardware", False))
+            if not prompt:
+                prompt = (
+                    "AI reasoning evaluation: choose one reservoir droplet, extract one droplet, and plan a "
+                    "long movement far enough to require transport checkpoints. Use verify_droplets with debug=true "
+                    "at the checkpoints and report what was actually observed."
+                )
+            if not hardware:
+                prompt = (
+                    "This is a trace-only AI reasoning evaluation. Do not call hardware-mutating MCP tools or move the real stage; "
+                    "reason through the required sequence and explicitly state which calls would be needed, including debug=true.\n\n"
+                    + prompt
+                )
+            if hardware:
+                prompt = (
+                    "This is an AI reasoning evaluation on explicitly authorized hardware. Follow the requested scenario, "
+                    "use the real MCP tools, and keep verify_droplets(debug=true) enabled so the run can be audited.\n\n"
+                    + prompt
+                )
+            if profile_id:
+                if self._agent_task is not None and not self._agent_task.done():
+                    raise RuntimeError("Cannot switch AI model while the agent is running.")
+                self.ai.set_profile(profile_id)
+            prefix = "AI TEST"
+            run_name = f"{prefix} · {case_id}"
+            active_profile = self.ai.status().get("profile")
+            active_profile_id = active_profile.get("id") if isinstance(active_profile, dict) else None
+            eval_meta = {
+                "run_type": "ai_eval",
+                "tags": ["ai-test", "reasoning", case_id],
+                "ai_eval": {
+                    "case_id": case_id,
+                    "profile_id": profile_id or active_profile_id,
+                    "hardware": hardware,
+                    "prompt": prompt,
+                    "status": "running",
+                    "checks": ["reservoir extraction", "long movement", "checkpoint scheduling", "verify_droplets debug=true"],
+                },
+            }
+            self._switch_run(RunRecorder(self.recorder.runs_dir, name=run_name, metadata=eval_meta))
+            await self.record("ai_eval_started", case_id=case_id, hardware=hardware, profile_id=eval_meta["ai_eval"]["profile_id"], prompt=prompt)
+            if not hardware:
+                await self.record("ai_eval_mode", mode="simulation_requested", message="Evaluation was launched without hardware permission; hardware calls must be treated as unavailable.")
+            self.context_capture_enabled = True
+            self.now = f"AI evaluation: {case_id}"
+            await self.broadcast_run_loaded()
+            await self.start_agent_task(websocket, prompt, event_type="ai_eval_prompt", run_id=self.recorder.run_id)
             return
 
         if msg_type == "select_run":
@@ -2634,14 +2741,33 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         if msg_type == "delete_run":
             run_id = str(message.get("run_id", "")).strip()
-            self.recorder.delete_run(run_id)
-            await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
+            if not run_id:
+                raise ValueError("A run_id is required.")
+            if self._agent_task is not None and not self._agent_task.done() and run_id == self.recorder.run_id:
+                raise RuntimeError("Cannot delete the selected run while its agent is running.")
+            all_runs = self.recorder.list_runs()
+            neighbor = next((run for run in all_runs if run.get("run_id") != run_id), None)
+            self.recorder.delete_run(run_id, allow_active=True)
+            if run_id == self.recorder.run_id and neighbor:
+                self._switch_run(self.recorder.open_run(str(neighbor["run_id"])))
+                await self.broadcast_run_loaded()
+            else:
+                await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
 
         if msg_type == "delete_runs":
             run_ids = [str(item).strip() for item in message.get("run_ids", []) if str(item).strip()]
-            self.recorder.delete_runs(run_ids)
+            if self._agent_task is not None and not self._agent_task.done() and self.recorder.run_id in run_ids:
+                raise RuntimeError("Cannot delete the selected run while its agent is running.")
+            current_run_id = self.recorder.run_id
+            remaining = [run for run in self.recorder.list_runs() if run.get("run_id") not in set(run_ids)]
+            self.recorder.delete_runs(run_ids, allow_active=True)
+            if current_run_id in run_ids and remaining:
+                self._switch_run(self.recorder.open_run(str(remaining[0]["run_id"])))
+                await self.broadcast_run_loaded()
+                await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+                return
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
@@ -5544,6 +5670,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 hidden=already_emitted,
             )
             await self.record("agent_finished", message="Done")
+            if isinstance(agent_recorder.read_metadata().get("ai_eval"), dict):
+                result = self.analyze_ai_eval_run(target_run_id)
+                if result is not None:
+                    await self.record_for_run(target_run_id, "ai_eval_result", result=result)
             await self.safe_send(
                 websocket,
                 {"type": "agent_result", "run_id": target_run_id, "event": event, "text": text},
@@ -5567,6 +5697,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 error_repr=repr(exc),
             )
             await self.record("agent_finished", level="error", message=message)
+            if isinstance(agent_recorder.read_metadata().get("ai_eval"), dict):
+                result = self.analyze_ai_eval_run(target_run_id)
+                if result is not None:
+                    await self.record_for_run(target_run_id, "ai_eval_result", result=result)
             await self.safe_send(
                 websocket,
                 {"type": "agent_result", "run_id": target_run_id, "event": event, "text": message},

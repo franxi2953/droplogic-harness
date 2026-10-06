@@ -72,7 +72,7 @@ def utc_now() -> str:
 
 
 class RunRecorder:
-    def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True, *, name: str | None = None):
+    def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True, *, name: str | None = None, metadata: dict[str, Any] | None = None):
         self.runs_dir = runs_dir
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or self.new_run_id(name)
@@ -89,7 +89,7 @@ class RunRecorder:
         self._temperature_history_cache: dict[str, Any] | None = None
         self._last_temperature_history_sample: dict[str, Any] | None = None
         if not run_id:
-            self.write_run_metadata(name or "BoxMini experiment")
+            self.write_run_metadata(name or "BoxMini experiment", metadata=metadata)
         if remember_active:
             self.remember_active_run(self.run_id)
 
@@ -100,13 +100,15 @@ class RunRecorder:
         slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")[:48].rstrip("-") or "experiment"
         return f"{stamp}_{slug}_{uuid.uuid4().hex[:8]}"
 
-    def write_run_metadata(self, name: str = "") -> None:
+    def write_run_metadata(self, name: str = "", *, metadata: dict[str, Any] | None = None) -> None:
         payload = {
             "run_id": self.run_id,
             "name": name[:150],
             "created_at": utc_now(),
             "events_path": str(self.events_path),
         }
+        if isinstance(metadata, dict):
+            payload.update({key: value for key, value in metadata.items() if key not in {"run_id", "created_at", "events_path"}})
         self.run_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     def read_metadata(self, run_dir: Path | None = None) -> dict[str, Any]:
@@ -506,21 +508,24 @@ class RunRecorder:
             "event_count": event_count,
             "last_event_at": last_event_at,
             "preview": preview,
+            "run_type": str(metadata.get("run_type") or "experiment"),
+            "tags": list(metadata.get("tags") or []),
+            "ai_eval": metadata.get("ai_eval") if isinstance(metadata.get("ai_eval"), dict) else None,
         }
         _RUN_SUMMARY_CACHE[cache_key] = (signature, summary)
         return summary
 
-    def delete_run(self, run_id: str) -> None:
+    def delete_run(self, run_id: str, *, allow_active: bool = False) -> None:
         run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
-        if run_id == self.run_id:
+        if run_id == self.run_id and not allow_active:
             raise ValueError("Cannot delete the active run.")
         if run_dir.exists():
             shutil.rmtree(run_dir)
 
-    def delete_runs(self, run_ids: list[str]) -> None:
+    def delete_runs(self, run_ids: list[str], *, allow_active: bool = False) -> None:
         for run_id in run_ids:
-            self.delete_run(run_id)
+            self.delete_run(run_id, allow_active=allow_active)
 
     def rename_run(self, run_id: str, name: str) -> None:
         run_dir = self.runs_dir / run_id
