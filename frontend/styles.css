@@ -4081,6 +4081,51 @@ pre {
   font-weight: 600;
 }
 
+.run-heading {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.run-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 17px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.run-chip-ai {
+  color: #ffd166;
+  border-color: rgba(255, 209, 102, 0.55);
+  background: rgba(255, 209, 102, 0.1);
+}
+
+.run-chip-human {
+  color: #a9d7ff;
+  border-color: rgba(120, 190, 255, 0.45);
+  background: rgba(120, 190, 255, 0.09);
+}
+
+.run-chip-tag {
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.run-chip-hardware {
+  color: #ff9f9a;
+  border-color: rgba(255, 105, 97, 0.5);
+  background: rgba(255, 105, 97, 0.1);
+}
+
 .run-filter {
   display: grid;
   grid-template-columns: auto 1fr;

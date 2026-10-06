@@ -6590,8 +6590,23 @@ function renderRuns() {
     };
 
     const title = document.createElement("strong");
-    title.textContent = run.run_type === "ai_eval" ? `AI TEST · ${run.name || shortRunId(run.run_id)}` : (run.name || shortRunId(run.run_id));
+    title.textContent = run.name || shortRunId(run.run_id);
     title.title = run.name ? run.run_id : "";
+    const heading = document.createElement("div");
+    heading.className = "run-heading";
+    const typeChip = document.createElement("span");
+    typeChip.className = `run-chip ${run.run_type === "ai_eval" ? "run-chip-ai" : "run-chip-human"}`;
+    typeChip.textContent = run.run_type === "ai_eval" ? "AI test" : "Human";
+    heading.append(typeChip, title);
+    const tags = Array.isArray(run.tags) ? run.tags : [];
+    for (const rawTag of tags.slice(0, 4)) {
+      const tag = String(rawTag || "").trim();
+      if (!tag || tag.toLowerCase() === "ai-test") continue;
+      const chip = document.createElement("span");
+      chip.className = "run-chip run-chip-tag";
+      chip.textContent = tag.replaceAll("_", " ");
+      heading.appendChild(chip);
+    }
     const meta = document.createElement("span");
     meta.textContent = `${formatRunDate(run.last_event_at || run.created_at)} - ${run.event_count || 0} events`;
     const preview = document.createElement("small");
@@ -6600,9 +6615,14 @@ function renderRuns() {
       const tag = document.createElement("span");
       tag.className = "run-type-tag";
       tag.textContent = run.ai_eval?.status === "passed" ? "AI evaluation passed" : "AI evaluation";
-      main.append(title, tag);
+      if (run.ai_eval?.hardware === true) {
+        const hardwareChip = document.createElement("span");
+        hardwareChip.className = "run-chip run-chip-hardware";
+        hardwareChip.textContent = "Hardware";
+        heading.appendChild(hardwareChip);
+      }
     }
-    main.append(meta, preview);
+    main.append(heading, meta, preview);
 
     const rename = document.createElement("button");
     rename.className = "run-rename";
