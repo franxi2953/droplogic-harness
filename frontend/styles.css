@@ -4101,8 +4101,9 @@ pre {
   min-width: 0;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
+  overflow: hidden;
 }
 
 .run-chip {
@@ -4117,6 +4118,10 @@ pre {
   letter-spacing: 0;
   line-height: 1.1;
   white-space: nowrap;
+  flex: 0 0 auto;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .run-chip-ai {
@@ -4134,6 +4139,11 @@ pre {
 .run-chip-tag {
   color: var(--muted);
   background: rgba(255, 255, 255, 0.04);
+}
+
+.run-chip-more {
+  max-width: none;
+  color: var(--text);
 }
 
 .run-chip-hardware {

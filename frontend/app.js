@@ -6683,15 +6683,28 @@ function renderRuns() {
       .trim()
       .toLowerCase();
     const tags = Array.isArray(run.tags) ? run.tags : [];
-    for (const rawTag of tags.slice(0, 4)) {
+    const displayTags = [];
+    for (const rawTag of tags) {
       const tag = String(rawTag || "").trim();
       if (!tag || tag.toLowerCase() === "ai-test") continue;
       const normalizedTag = tag.replaceAll("_", " ").trim().toLowerCase();
       if (normalizedRunName && normalizedTag === normalizedRunName) continue;
+      displayTags.push(tag);
+    }
+    const visibleTags = displayTags.slice(0, 2);
+    for (const tag of visibleTags) {
       const chip = document.createElement("span");
       chip.className = "run-chip run-chip-tag";
       chip.textContent = tag.replaceAll("_", " ");
+      chip.title = tag;
       chipRow.appendChild(chip);
+    }
+    if (displayTags.length > visibleTags.length) {
+      const moreChip = document.createElement("span");
+      moreChip.className = "run-chip run-chip-tag run-chip-more";
+      moreChip.textContent = `+${displayTags.length - visibleTags.length}`;
+      moreChip.title = displayTags.slice(visibleTags.length).join(", ");
+      chipRow.appendChild(moreChip);
     }
     const meta = document.createElement("span");
     meta.textContent = `${formatRunDate(run.last_event_at || run.created_at)} - ${run.event_count || 0} events`;
