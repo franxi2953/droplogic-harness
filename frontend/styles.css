@@ -3092,6 +3092,15 @@ code {
   text-align: right;
 }
 
+.run-view-mode {
+  justify-self: end;
+  color: #ffd166;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  text-transform: uppercase;
+}
+
 .conversation li.prompt .conversation-meta,
 .conversation li.response .conversation-meta {
   top: 1px;
