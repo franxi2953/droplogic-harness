@@ -65,6 +65,8 @@
 .lineage-detail-status.inactive { color: #91a49a; border-color: #91a49a38; }
 .lineage-relatives { display: flex; flex-wrap: wrap; gap: 6px; }
 .lineage-relatives button { font-size: 11px; padding: 5px 7px; min-height: 27px; color: #c8dfd1; background: #95bfad08; border-color: #95bfad24; max-width: 100%; overflow-wrap: anywhere; }
+.lineage-view-matrix { width: 100%; margin: 4px 0 2px; padding: 9px 10px; border: 1px solid #80d5bb55; border-radius: 7px; background: #80d5bb16; color: #dff7ec; font-size: 11px; font-weight: 700; text-align: left; }
+.lineage-view-matrix:hover, .lineage-view-matrix:focus-visible { border-color: #80d5bb; background: #80d5bb28; }
 .lineage-footer { display: flex; gap: 20px; align-items: center; justify-content: space-between; padding: 12px 32px; color: #81978c; border-top: 1px solid #ffffff0c; font-size: 10px; }
 .lineage-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #a7efd2; margin-right: 5px; }
 .lineage-dot.inactive { background: #74857b; margin-left: 14px; }
