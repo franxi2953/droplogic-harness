@@ -4035,8 +4035,8 @@ pre {
   padding: 9px;
   display: grid;
   gap: 4px;
-  height: 82px;
-  min-height: 0;
+  height: 96px;
+  min-height: 96px;
   text-align: left;
   background: var(--panel-2);
 }
@@ -4053,7 +4053,7 @@ pre {
 .run-item.current::before {
   content: "";
   width: 3px;
-  min-height: 82px;
+  min-height: 96px;
   border-radius: 2px;
   background: var(--accent);
   align-self: stretch;
@@ -4082,6 +4082,13 @@ pre {
 }
 
 .run-heading {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+}
+
+.run-chip-row {
   min-width: 0;
   display: flex;
   align-items: center;
