@@ -6594,18 +6594,27 @@ function renderRuns() {
     title.title = run.name ? run.run_id : "";
     const heading = document.createElement("div");
     heading.className = "run-heading";
+    const chipRow = document.createElement("div");
+    chipRow.className = "run-chip-row";
     const typeChip = document.createElement("span");
     typeChip.className = `run-chip ${run.run_type === "ai_eval" ? "run-chip-ai" : "run-chip-human"}`;
     typeChip.textContent = run.run_type === "ai_eval" ? "AI test" : "Human";
-    heading.append(typeChip, title);
+    chipRow.appendChild(typeChip);
+    const normalizedRunName = String(run.name || "")
+      .replace(/^AI\s+TEST\s*[·:-]?\s*/i, "")
+      .replaceAll("_", " ")
+      .trim()
+      .toLowerCase();
     const tags = Array.isArray(run.tags) ? run.tags : [];
     for (const rawTag of tags.slice(0, 4)) {
       const tag = String(rawTag || "").trim();
       if (!tag || tag.toLowerCase() === "ai-test") continue;
+      const normalizedTag = tag.replaceAll("_", " ").trim().toLowerCase();
+      if (normalizedRunName && normalizedTag === normalizedRunName) continue;
       const chip = document.createElement("span");
       chip.className = "run-chip run-chip-tag";
       chip.textContent = tag.replaceAll("_", " ");
-      heading.appendChild(chip);
+      chipRow.appendChild(chip);
     }
     const meta = document.createElement("span");
     meta.textContent = `${formatRunDate(run.last_event_at || run.created_at)} - ${run.event_count || 0} events`;
@@ -6619,9 +6628,10 @@ function renderRuns() {
         const hardwareChip = document.createElement("span");
         hardwareChip.className = "run-chip run-chip-hardware";
         hardwareChip.textContent = "Hardware";
-        heading.appendChild(hardwareChip);
+        chipRow.appendChild(hardwareChip);
       }
     }
+    heading.append(chipRow, title);
     main.append(heading, meta, preview);
 
     const rename = document.createElement("button");
