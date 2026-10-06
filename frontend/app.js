@@ -93,6 +93,7 @@ const state = {
   liveRenderTimer: null,
   lastLiveRenderAt: 0,
   selectedRuns: new Set(),
+  runTypeFilter: "all",
   namingRuns: new Set(),
   temperatureSamples: [],
   temperatureTargetSamples: [],
@@ -1801,7 +1802,7 @@ function renderConversation() {
   const list = $("conversation");
   if (!list) return;
   if (state.runHistoryLoading) {
-    list.innerHTML = '<li class="conversation-loading" role="status"><span>Loading recent messages…</span><div class="conversation-loading-bar"></div><small>Earlier messages will be available as you read back.</small></li>';
+    list.innerHTML = '<li class="conversation-loading" role="status"><span>Loading conversation · recent messages…</span><div class="conversation-loading-bar"></div><small>Earlier messages will be available as you read back.</small></li>';
     return;
   }
   const allEvents = conversationRenderItems();
@@ -4556,7 +4557,17 @@ function connect() {
       state.presets.lastAppliedKey = failed ? "" : `${result.category || ""}.${result.name || ""}`;
       renderPresetsPanel();
     } else if (data.type === "runs") {
+      const previousSelected = state.selectedRunId;
       state.runs = data.runs || state.runs;
+      if (previousSelected && !state.runs.some((run) => run.run_id === previousSelected)) {
+        const visible = filteredRuns();
+        const next = visible[0];
+        if (next) {
+          state.selectedRunId = next.run_id;
+          beginRunHistoryLoad(next.run_id);
+          send({ type: "select_run", run_id: next.run_id });
+        }
+      }
       renderRuns();
     } else if (data.type === "older_events") {
       if (data.run_id && data.run_id !== (state.selectedRunId || state.status?.run_id || "")) return;
@@ -5327,7 +5338,12 @@ window.addEventListener("DOMContentLoaded", () => {
     renderRuns();
   };
   $("refreshRuns").onclick = () => send({ type: "list_runs" });
+  $("runTypeFilter").onchange = (event) => {
+    state.runTypeFilter = event.target.value || "all";
+    renderRuns();
+  };
   $("newRun").onclick = () => createAndJoinNewRun();
+  $("startAiEval").onclick = () => startAiReasoningEval();
   $("selectAllRuns").onclick = () => toggleSelectAllRuns();
   $("deleteSelectedRuns").onclick = () => deleteSelectedRuns();
   $("copyOutput").onclick = () => copyLastOutput();
@@ -5463,7 +5479,7 @@ function queueAgentPrompt() {
 function createAndJoinNewRun() {
   try {
     beginRunHistoryLoad("__new__");
-    state.runsOpen = false;
+    state.runsOpen = true;
     const prompt = $("agentPrompt");
     if (prompt) prompt.value = "";
     resetTimelineLiveBootstrap();
@@ -6382,6 +6398,25 @@ function renderLiveOnly(options = {}) {
   renderLive(options);
 }
 
+function startAiReasoningEval() {
+  const prompt = window.prompt(
+    "Optional evaluation prompt",
+    "Choose a reservoir droplet, extract one, plan a sufficiently long move to require checkpoints, and use verify_droplets with debug=true at checkpoints."
+  );
+  if (prompt === null) return;
+  const hardware = window.confirm("Run this AI reasoning test against BoxMini hardware? Cancel for a trace-only evaluation.");
+  state.runsOpen = true;
+  state.runTypeFilter = "ai_eval";
+  send({
+    type: "start_ai_eval",
+    case_id: "checkpoint_verification",
+    profile_id: state.status?.ai?.active_profile?.id || "",
+    prompt: prompt.trim(),
+    hardware,
+  });
+  renderRuns();
+}
+
 function extractContextGuideText(value) {
   const texts = [];
   const collect = (item) => {
@@ -6508,9 +6543,14 @@ function renderRuns() {
   if (!drawer || !list) return;
   drawer.classList.toggle("open", state.runsOpen);
   list.innerHTML = "";
-  const runs = state.runs || [];
+  const allRuns = state.runs || [];
+  const runs = state.runTypeFilter === "all"
+    ? allRuns
+    : allRuns.filter((run) => String(run.run_type || "experiment") === state.runTypeFilter);
+  const filter = $("runTypeFilter");
+  if (filter) filter.value = state.runTypeFilter;
   for (const runId of [...state.selectedRuns]) {
-    if (!runs.some((run) => run.run_id === runId)) state.selectedRuns.delete(runId);
+    if (!allRuns.some((run) => run.run_id === runId)) state.selectedRuns.delete(runId);
   }
   updateBatchRunControls();
   if (!runs.length) {
@@ -6524,6 +6564,7 @@ function renderRuns() {
     const item = document.createElement("li");
     item.className = "run-item";
     if (run.run_id === state.status?.run_id || run.active) item.classList.add("active");
+    if (run.run_id === state.selectedRunId) item.classList.add("current");
     if (state.selectedRuns.has(run.run_id)) item.classList.add("selected");
 
     const checkbox = document.createElement("input");
@@ -6549,13 +6590,19 @@ function renderRuns() {
     };
 
     const title = document.createElement("strong");
-    title.textContent = run.name || shortRunId(run.run_id);
+    title.textContent = run.run_type === "ai_eval" ? `AI TEST · ${run.name || shortRunId(run.run_id)}` : (run.name || shortRunId(run.run_id));
     title.title = run.name ? run.run_id : "";
     const meta = document.createElement("span");
     meta.textContent = `${formatRunDate(run.last_event_at || run.created_at)} - ${run.event_count || 0} events`;
     const preview = document.createElement("small");
     preview.textContent = run.preview || "No conversation yet";
-    main.append(title, meta, preview);
+    if (run.run_type === "ai_eval") {
+      const tag = document.createElement("span");
+      tag.className = "run-type-tag";
+      tag.textContent = run.ai_eval?.status === "passed" ? "AI evaluation passed" : "AI evaluation";
+      main.append(title, tag);
+    }
+    main.append(meta, preview);
 
     const rename = document.createElement("button");
     rename.className = "run-rename";
@@ -6572,9 +6619,10 @@ function renderRuns() {
     const del = document.createElement("button");
     del.className = "run-delete";
     del.textContent = "Delete";
-    del.disabled = run.run_id === state.status?.run_id || run.active;
+    del.disabled = state.agentBusy && run.run_id === state.status?.run_id;
     del.onclick = () => {
       if (confirm(`Delete run ${run.run_id}?`)) {
+        state.selectedRuns.delete(run.run_id);
         send({ type: "delete_run", run_id: run.run_id });
       }
     };
@@ -6602,7 +6650,12 @@ function updateBatchRunControls() {
 }
 
 function selectableRuns() {
-  return (state.runs || []).filter((run) => run.run_id !== state.status?.run_id && !run.active);
+  return filteredRuns().filter((run) => run.run_id !== state.status?.run_id && !run.active);
+}
+
+function filteredRuns() {
+  const runs = state.runs || [];
+  return state.runTypeFilter === "all" ? runs : runs.filter((run) => String(run.run_type || "experiment") === state.runTypeFilter);
 }
 
 function toggleSelectAllRuns() {

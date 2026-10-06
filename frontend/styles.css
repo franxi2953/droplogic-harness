@@ -4050,6 +4050,46 @@ pre {
   border-color: var(--purple);
 }
 
+.run-item.current::before {
+  content: "";
+  width: 3px;
+  min-height: 82px;
+  border-radius: 2px;
+  background: var(--accent);
+  align-self: stretch;
+}
+
+.run-item.current {
+  grid-template-columns: 3px auto minmax(0, 1fr) 68px;
+}
+
+.run-item.current .run-check {
+  grid-column: 2;
+}
+
+.run-item.current .run-select {
+  grid-column: 3;
+}
+
+.run-item.current .run-item-actions {
+  grid-column: 4;
+}
+
+.run-type-tag {
+  color: var(--accent) !important;
+  font-size: 10px !important;
+  font-weight: 600;
+}
+
+.run-filter {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .run-select strong,
 .run-select span,
 .run-select small {
