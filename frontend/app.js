@@ -35,6 +35,7 @@ const STREAMER_LEVELS_PREVIEW_EDGE = 1024;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
+const STREAMER_STALE_MS = 6000;
 const eventPayloadCache = new WeakMap();
 const timelineRangeEventCache = new WeakMap();
 const matrixPathRevisionCache = new WeakMap();
@@ -89,7 +90,7 @@ const state = {
   selectedRunId: "",
   activeRunId: "",
   viewingHistorical: false,
-  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "" },
+  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "", activeTab: "folders", customPaths: false },
   forceConversationRender: false,
   liveRenderQueued: false,
   liveRenderNeedsMatrix: false,
@@ -163,6 +164,12 @@ const state = {
     directActive: false,
     directLoaded: false,
     directFailedAt: 0,
+    directStreamId: "",
+    directStartedAt: 0,
+    directHealthTimer: null,
+    directRetryTimer: null,
+    directRetryCount: 0,
+    directChecking: false,
   },
   streamerLevels: {
     panelOpen: false,
@@ -3804,28 +3811,131 @@ function settingsFields(value, path, excluded = []) {
       : settingInput(next, key.replaceAll("_", " "));
   }).join("");
 }
+function settingsPathJoin(root, suffix) {
+  const base = String(root || "").trim().replace(/[\\/]+$/, "");
+  if (!base) return suffix;
+  const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  return `${base}${separator}${suffix.replaceAll("/", separator)}`;
+}
+function inferSettingsRoot(paths = {}) {
+  const explicit = String(paths.root || "").trim();
+  if (explicit) return explicit;
+  const captures = String(paths.droplogic?.captures || "").trim();
+  if (captures) return captures.replace(/[\\/]captures[\\/]?$/i, "");
+  const runs = String(paths.dashboard?.runs || "").trim();
+  return runs.replace(/[\\/]Experiments[\\/]?$/i, "") || "";
+}
+function settingsFolderMap(root) {
+  return {
+    dashboardRuns: settingsPathJoin(root, "Experiments"),
+    dashboardLogs: settingsPathJoin(root, "Logs/Dashboard"),
+    dashboardRuntime: settingsPathJoin(root, "Runtime/Dashboard"),
+    droplogicCaptures: settingsPathJoin(root, "Captures"),
+    droplogicLogs: settingsPathJoin(root, "Logs/DropLogic"),
+    droplogicRuntime: settingsPathJoin(root, "Runtime/DropLogic"),
+  };
+}
+function folderInfo(label, description) {
+  return `<button type="button" class="settings-info" title="${escapeHtml(description)}" aria-label="${escapeHtml(label)} information">?</button>`;
+}
+function settingsFolderCard(label, description, path, tone = "") {
+  const value = settingValue(path) || "";
+  return `<article class="settings-folder-card ${tone}"><header><strong>${escapeHtml(label)}</strong>${folderInfo(label, description)}</header><code>${escapeHtml(value)}</code><p>${escapeHtml(description)}</p></article>`;
+}
+function settingsPathField(path, label, description, options = {}) {
+  return `<label class="settings-field settings-path-field ${options.wide ? "wide" : ""}"><span>${escapeHtml(label)} ${folderInfo(label, description)}</span><input data-setting-path='${escapeHtml(JSON.stringify(path))}' data-setting-kind="string" type="text" value="${escapeHtml(settingValue(path) || "")}" ${options.readOnly ? "readonly" : ""} ${options.disabled ? "disabled" : ""} spellcheck="false"></label>`;
+}
+function syncDerivedSettingsPaths() {
+  const form = $("settingsForm");
+  const rootInput = form?.querySelector('[data-setting-path="[\\"paths\\",\\"root\\"]"]');
+  if (!rootInput || state.settings.customPaths) return;
+  const root = rootInput.value.trim();
+  const map = settingsFolderMap(root);
+  const paths = state.settings.config.paths ||= {};
+  paths.root = root;
+  paths.dashboard ||= {};
+  paths.droplogic ||= {};
+  const values = {
+    '["paths","dashboard","runs"]': map.dashboardRuns,
+    '["paths","dashboard","logs"]': map.dashboardLogs,
+    '["paths","dashboard","runtime"]': map.dashboardRuntime,
+    '["paths","droplogic","captures"]': map.droplogicCaptures,
+    '["paths","droplogic","logs"]': map.droplogicLogs,
+    '["paths","droplogic","runtime"]': map.droplogicRuntime,
+  };
+  for (const [encoded, value] of Object.entries(values)) {
+    const input = form.querySelector(`[data-setting-path='${encoded}']`);
+    if (input) input.value = value;
+  }
+  paths.dashboard.runs = map.dashboardRuns;
+  paths.dashboard.logs = map.dashboardLogs;
+  paths.dashboard.runtime = map.dashboardRuntime;
+  paths.droplogic.captures = map.droplogicCaptures;
+  paths.droplogic.logs = map.droplogicLogs;
+  paths.droplogic.runtime = map.droplogicRuntime;
+}
+function settingsTabButton(id, label, icon) {
+  return `<button type="button" class="settings-tab ${state.settings.activeTab === id ? "active" : ""}" data-settings-tab="${id}" aria-selected="${state.settings.activeTab === id}"><span aria-hidden="true">${icon}</span>${label}</button>`;
+}
 function renderSettings() {
   const form = $("settingsForm");
   if (!form || !state.settings.config) return;
   const c = state.settings.config;
+  c.paths ||= {};
+  if (!c.paths.root) c.paths.root = inferSettingsRoot(c.paths);
   const profiles = c.ai?.profiles || [];
+  const map = settingsFolderMap(c.paths.root);
+  const manual = Boolean(state.settings.customPaths);
   form.innerHTML = `
-    <section class="settings-section"><h3>Folders and dashboard</h3><div class="settings-grid">
-      ${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}
-      ${settingsFields(c.paths, ["paths"])}
-    </div><p class="settings-note">New runs use the saved folder. Existing runs and their files stay in their original folders. Network ports apply on the next explicit service start.</p></section>
-    <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid">
-      <label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>
-      ${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}
-    </div>
-    <fieldset class="settings-nested"><legend>Shared API keys</legend><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></fieldset>
-    ${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}
-    <div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div>
-    <details><summary>Context and other AI settings</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
-    <p class="settings-note">API formats: responses, anthropic_messages, chat_completions. Keys may be shared with api key id or set directly on a profile. A test sends one small request to the selected model.</p></section>
-    <section class="settings-section"><h3>Protocol notifications</h3><div class="settings-grid">${settingsFields(c.protocol_webhook, ["protocol_webhook"])}</div><div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">The signed webhook sends progress to Telegram. Images and credentials never enter the model context.</p></section>
-    ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details><summary>${{speech:"Voice input",mcp:"Hardware MCP launch settings",researcher:"Results Analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-    <section class="settings-section"><details><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>`;
+    <nav class="settings-tabs" aria-label="Settings categories">
+      ${settingsTabButton("folders", "Folders", "▦")}
+      ${settingsTabButton("ai", "AI & APIs", "✦")}
+      ${settingsTabButton("notifications", "Notifications", "◉")}
+      ${settingsTabButton("runtime", "Runtime", "⚙")}
+    </nav>
+    <div class="settings-tab-content">
+      <section class="settings-tab-panel ${state.settings.activeTab === "folders" ? "active" : ""}" data-settings-panel="folders">
+        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New dashboard and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
+          ${settingInput(["paths","root"], "Root folder", {wide:true})}
+          <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
+        </section>
+        <section class="settings-section"><h3>Where to find your experiment</h3><p class="settings-note">Start with these folders when reviewing a run. The question marks explain what belongs in each location.</p><div class="settings-folder-cards">
+          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","dashboard","runs"], "important")}
+          ${settingsFolderCard("Captures and visual results", "Camera frames, verification images, and visual artifacts.", ["paths","droplogic","captures"], "important")}
+          ${settingsFolderCard("Persistent recovery state", "Keep this folder. DropLogic uses it to recover the active matrix, plan, and runtime state if the runtime is reset during a run.", ["paths","droplogic","runtime"], "recovery")}
+        </div></section>
+        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and dashboard runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
+          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Experiment results: camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent recovery state. Required for recovery if the DropLogic runtime is reset during a run.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Internal dashboard and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Internal hardware-library logs for diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Internal live scene and dashboard runtime files. These are not experiment results.", {readOnly:!manual})}
+        </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></details></section>
+        <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
+        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
+          <details class="settings-collapsible"><summary>Shared API keys <span class="settings-summary-hint">${Object.keys(c.ai.api_keys || {}).length} configured</span></summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
+          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-profile-list">${profiles.map((p,i)=>`<details class="settings-profile"><summary><span>${escapeHtml(p.label||p.id)}</span><code>${escapeHtml(p.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${i}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div></div></details>`).join("")}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
+          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
+          <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
+        </section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "notifications" ? "active" : ""}" data-settings-panel="notifications">
+        <section class="settings-section"><h3>Protocol notifications</h3><p class="settings-note">The webhook is silent by default. An agent or operator must explicitly call <code>dashboard_send_protocol_update</code> (or use the test button below) to send a notification. System startup and ordinary MCP tools do not send messages automatically.</p>
+          <div class="settings-grid">${settingInput(["protocol_webhook","enabled"], "Webhook enabled")}${settingInput(["protocol_webhook","url"], "Webhook URL", {wide:true})}${settingInput(["protocol_webhook","secret"], "Signing secret")}${settingInput(["protocol_webhook","secret_env"], "Secret environment variable")}</div>
+          <details class="settings-collapsible"><summary>Automatic notifications <span class="settings-summary-hint">off by default</span></summary><p class="settings-note">Enable this only when you want recorded events forwarded without an explicit tool call. Choose the categories separately; these controls never affect explicit notifications.</p><div class="settings-grid">${settingInput(["protocol_webhook","automatic_events_enabled"], "Allow automatic event notifications")}${settingInput(["protocol_webhook","notify_start"], "Protocol start")}${settingInput(["protocol_webhook","notify_major_steps"], "Major protocol steps")}${settingInput(["protocol_webhook","notify_errors"], "Errors and blockers")}${settingInput(["protocol_webhook","notify_completion"], "Completion and cancellation")}${settingInput(["protocol_webhook","notify_handoffs"], "Operator handoffs and reminders")}</div></details>
+          <details class="settings-collapsible"><summary>Delivery and image limits</summary><div class="settings-grid">${settingInput(["protocol_webhook","timeout_seconds"], "Request timeout (seconds)")}${settingInput(["protocol_webhook","max_image_bytes"], "Maximum snapshot bytes")}${settingInput(["protocol_webhook","handoff_reminder_seconds"], "Handoff reminder delay (seconds)")}</div><p class="settings-note">Images are sent only when explicitly requested and never enter model context. A reminder is sent only for an automatic handoff notification when that category is enabled.</p></details>
+          <div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">A successful test means the saved URL accepted a signed request. The secret is never shown in logs or chat.</p>
+        </section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "runtime" ? "active" : ""}" data-settings-panel="runtime">
+        ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details class="settings-collapsible"><summary>${{speech:"Voice input",mcp:"Hardware MCP launch",researcher:"Results analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
+        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
+      </section>
+    </div>`;
+  syncDerivedSettingsPaths();
   $("settingsRevision").textContent = state.settings.configPath || "";
   updateSettingsBusy();
 }
@@ -5022,6 +5132,13 @@ window.addEventListener("DOMContentLoaded", () => {
   $("settingsSave")?.addEventListener("click", saveSettings);
   $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
   $("settingsForm")?.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-settings-tab]");
+    if (tab) {
+      state.settings.config = collectSettings();
+      state.settings.activeTab = tab.dataset.settingsTab || "folders";
+      renderSettings();
+      return;
+    }
     const reveal = event.target.closest("[data-reveal-setting]");
     if (reveal) revealSettingSecret(reveal.dataset.revealSetting);
     const test = event.target.closest("[data-test-settings]");
@@ -5054,7 +5171,19 @@ window.addEventListener("DOMContentLoaded", () => {
       }
     } catch (error) { settingsError(error.message); }
   });
-  $("settingsForm")?.addEventListener("input", (event) => { if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true"; });
+  $("settingsForm")?.addEventListener("change", (event) => {
+    if (event.target.id === "settingsCustomPaths") {
+      state.settings.config = collectSettings();
+      state.settings.customPaths = Boolean(event.target.checked);
+      renderSettings();
+    }
+  });
+  $("settingsForm")?.addEventListener("input", (event) => {
+    if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true";
+    if (event.target.dataset.settingPath === '["paths","root"]' && !state.settings.customPaths) {
+      syncDerivedSettingsPaths();
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (!state.settings.open) return;
     if (event.key === "Escape") { event.preventDefault(); closeSettings(); }
@@ -5135,11 +5264,15 @@ window.addEventListener("DOMContentLoaded", () => {
   streamerFrame?.addEventListener("load", () => {
     if (state.streamerView.firstFrameTimer) window.clearTimeout(state.streamerView.firstFrameTimer);
     state.streamerView.firstFrameTimer = null;
-    if (state.streamerView.directActive) state.streamerView.directLoaded = true;
+    if (state.streamerView.directActive) {
+      state.streamerView.directLoaded = true;
+      state.streamerView.directRetryCount = 0;
+      setStreamerConnectionState("connected");
+    }
     syncStreamerSnapshotDemand();
     applyStreamerView();
     requestStreamerResolutionUpdate();
-    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
     if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
     updateCalibrationOverlayGeometry();
@@ -7242,34 +7375,88 @@ function configureDirectStreamer(live) {
   const url = directStreamerUrlFromLive(live);
   const view = state.streamerView;
   if (!url) {
+    stopDirectStreamerMonitoring();
     if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
     view.firstFrameTimer = null;
     view.directUrl = "";
     view.directSrc = "";
     view.directActive = false;
     view.directLoaded = false;
+    setStreamerConnectionState("idle");
     syncStreamerSnapshotDemand();
     return false;
   }
-  if (Date.now() - Number(view.directFailedAt || 0) < 4000) return false;
   view.directUrl = url;
   view.directActive = true;
-  refreshDirectStreamerSrc();
+  if (!view.directRetryTimer) refreshDirectStreamerSrc();
   syncStreamerSnapshotDemand();
   return true;
 }
 
 function failDirectStreamer() {
   const view = state.streamerView;
+  if (!view.directActive || view.directRetryTimer) return;
   if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
   view.firstFrameTimer = null;
   view.directFailedAt = Date.now();
-  view.directActive = false;
   view.directLoaded = false;
   view.directSrc = "";
+  stopDirectStreamerMonitoring();
+  $("streamerFrame")?.removeAttribute("src");
+  setStreamerConnectionState("disconnected");
   syncStreamerSnapshotDemand();
-  ensureStreamerLevelsLiveLoop();
-  renderFrame("streamer", state.streamerLevels.snapshotFrame || state.live?.frames?.streamer);
+  const delay = Math.min(5000, 500 * (2 ** Math.min(view.directRetryCount++, 4)));
+  view.directRetryTimer = window.setTimeout(() => {
+    view.directRetryTimer = null;
+    if (view.directActive && view.directUrl) refreshDirectStreamerSrc(true);
+  }, delay);
+}
+
+function setStreamerConnectionState(value) {
+  const viewer = $("streamerFrame")?.closest(".viewer.streamer");
+  const status = $("streamerConnectionStatus");
+  if (!viewer || !status) return;
+  viewer.classList.toggle("stream-disconnected", value === "disconnected");
+  status.hidden = value !== "disconnected";
+  if (value === "disconnected") {
+    const processingStatus = $("streamerProcessingStatus");
+    if (processingStatus) processingStatus.hidden = true;
+  } else if (value === "connected") {
+    updateStreamerLevelsDisplayMode();
+  }
+}
+
+function stopDirectStreamerMonitoring() {
+  const view = state.streamerView;
+  if (view.directHealthTimer) window.clearInterval(view.directHealthTimer);
+  view.directHealthTimer = null;
+  if (view.directRetryTimer) window.clearTimeout(view.directRetryTimer);
+  view.directRetryTimer = null;
+  view.directChecking = false;
+}
+
+async function checkDirectStreamerHealth() {
+  const view = state.streamerView;
+  const id = view.directStreamId;
+  if (!id || !view.directActive || view.directChecking) return;
+  view.directChecking = true;
+  try {
+    const response = await fetch(`/stream/streamer-status?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error("stream status unavailable");
+    const activity = await response.json();
+    if (id !== view.directStreamId) return;
+    const lastByteAt = Number(activity.last_byte_at || 0) * 1000;
+    if (Date.now() - view.directStartedAt > STREAMER_STALE_MS
+        && (!activity.active || !lastByteAt || Date.now() - lastByteAt > STREAMER_STALE_MS)) {
+      failDirectStreamer();
+    }
+  } catch {
+    if (id === view.directStreamId && Date.now() - view.directStartedAt > STREAMER_STALE_MS) {
+      failDirectStreamer();
+    }
+  } finally {
+    view.directChecking = false;
+  }
 }
 
 function directStreamerUrlFromLive(live) {
@@ -7288,16 +7475,22 @@ function directStreamerUrlFromLive(live) {
   return "";
 }
 
-function refreshDirectStreamerSrc() {
+function refreshDirectStreamerSrc(force = false) {
   const view = state.streamerView;
   const img = $("streamerFrame");
   if (!view.directActive || !view.directUrl || !img) return false;
   const resolution = streamerResolutionForZoom();
   const url = directStreamerUrlWithOptions(view.directUrl, resolution);
-  if (url !== view.directSrc) {
+  if (force || url !== view.directSrc) {
+    stopDirectStreamerMonitoring();
+    view.directStreamId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    view.directStartedAt = Date.now();
+    const streamUrl = new URL(url, window.location.href);
+    streamUrl.searchParams.set("stream_id", view.directStreamId);
     view.directSrc = url;
     view.directLoaded = false;
-    img.src = url;
+    img.src = streamUrl.toString();
+    view.directHealthTimer = window.setInterval(checkDirectStreamerHealth, 2000);
     if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
     view.firstFrameTimer = window.setTimeout(() => {
       if (view.directActive && !view.directLoaded) failDirectStreamer();
@@ -13121,6 +13314,11 @@ function streamerLevelsHasAdjustment() {
   return Number(levels.black) > 0 || Number(levels.white) < 255;
 }
 
+function streamerLevelsProcessingEnabled() {
+  const levels = state.streamerLevels;
+  return Boolean(levels.panelOpen || levels.autoLive || streamerLevelsHasAdjustment());
+}
+
 function updateStreamerLevelsUi() {
   const black = $("streamerBlackLevel");
   const white = $("streamerWhiteLevel");
@@ -13162,6 +13360,7 @@ function setStreamerLevelsPanelOpen(open) {
   saveStreamerLevels();
   if (state.streamerLevels.panelOpen) {
     queueStreamerHistogramRefresh(true);
+    queueStreamerProcessedFrame();
   }
   updateStreamerLevelsDisplayMode();
   ensureStreamerLevelsLiveLoop();
@@ -13178,10 +13377,8 @@ function resetStreamerLevels() {
 }
 
 function streamerSnapshotDemanded() {
-  return Boolean(
-    state.streamerView.directUrl
-    && (!state.streamerView.directLoaded || state.streamerLevels.panelOpen || state.streamerLevels.autoLive || streamerLevelsHasAdjustment())
-  );
+  // The displayed MJPEG element is the sole source for histogram and levels.
+  return false;
 }
 
 function timelineMergedStopIntervals(markers) {
@@ -13245,31 +13442,22 @@ function cacheStreamerSnapshotFrame(frame) {
     if (state.streamerLevels.snapshotLoadingKey !== key) return;
     state.streamerLevels.snapshotLoadingKey = "";
     state.streamerLevels.snapshotSourceKey = key;
-    // The previous canvas belongs to the previous snapshot. Expose the raw
-    // MJPEG image until a processed canvas for this exact snapshot is ready.
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
+    // Keep the last processed frame visible while the new snapshot is being
+    // decoded and transformed. Showing the raw MJPEG image here causes the
+    // visible stream to alternate between processed and unprocessed frames.
     if (state.streamerLevels.panelOpen || state.streamerLevels.autoLive) {
       queueStreamerHistogramRefresh();
     }
-    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
   };
   img.onerror = () => {
     if (state.streamerLevels.snapshotLoadingKey === key) state.streamerLevels.snapshotLoadingKey = "";
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
   };
   img.src = `data:${mimeType};base64,${base64}`;
   return true;
 }
 
 function streamerLevelsSourceImage() {
-  if (state.streamerView.directActive) {
-    const snapshot = state.streamerLevels.snapshotImage;
-    return snapshot?.complete && snapshot.naturalWidth && snapshot.naturalHeight ? snapshot : null;
-  }
   return $("streamerFrame");
 }
 
@@ -13279,16 +13467,12 @@ function streamerLevelsSourceKey(img = streamerLevelsSourceImage()) {
   const source = rawSource.startsWith("data:")
     ? `${rawSource.length}:${rawSource.slice(-32)}`
     : rawSource;
-  return [
-    state.streamerView.directActive ? state.streamerLevels.snapshotSourceKey : source,
-    img.naturalWidth || 0,
-    img.naturalHeight || 0,
-  ].join("|");
+  return [source, img.naturalWidth || 0, img.naturalHeight || 0].join("|");
 }
 
 function ensureStreamerOffscreenCanvas(kind = "source") {
-  const key = kind === "histogram" ? "_histogramCanvas" : "_sourceCanvas";
-  const ctxKey = kind === "histogram" ? "_histogramCtx" : "_sourceCtx";
+  const key = `_${kind}Canvas`;
+  const ctxKey = `_${kind}Ctx`;
   if (!state.streamerLevels[key]) {
     state.streamerLevels[key] = document.createElement("canvas");
     state.streamerLevels[ctxKey] = state.streamerLevels[key].getContext("2d", {
@@ -13304,7 +13488,7 @@ function ensureStreamerOffscreenCanvas(kind = "source") {
 
 function drawStreamerSourceFrame(maxEdge = 2048) {
   const img = streamerLevelsSourceImage();
-  if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  if (!img || !img.naturalWidth || !img.naturalHeight) return null;
   const { canvas, ctx } = ensureStreamerOffscreenCanvas("source");
   if (!ctx) return null;
   const longestEdge = Math.max(img.naturalWidth, img.naturalHeight, 1);
@@ -13416,16 +13600,15 @@ function streamerAutoRangeFromHistogram(histogram = state.streamerLevels.histogr
       break;
     }
   }
-  if (white <= black) white = Math.min(255, black + 1);
+  // A nearly black transitional capture should not turn auto levels into a
+  // handful of values and make the next frame appear blank.
+  if (white - black < 16) return null;
   return { black, white };
 }
 
 function fitStreamerLevelsToHistogram(forceRefresh = false) {
   if (forceRefresh) refreshStreamerHistogram(true);
   if (!state.streamerLevels.histogram?.bins?.length || !state.streamerLevels.histogram.total) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
     return false;
   }
   const range = streamerAutoRangeFromHistogram();
@@ -13440,11 +13623,11 @@ function fitStreamerLevelsToHistogram(forceRefresh = false) {
   return true;
 }
 
-function refreshStreamerHistogram(force = false) {
+function refreshStreamerHistogram(force = false, sourceFrame = null) {
   if (!state.streamerLevels.panelOpen && !state.streamerLevels.autoLive) return;
   const now = performance.now();
   if (!force && now - Number(state.streamerLevels.histogramAt || 0) < STREAMER_HISTOGRAM_THROTTLE_MS) return;
-  const frame = drawStreamerSourceFrame(STREAMER_HISTOGRAM_SAMPLE_EDGE);
+  const frame = sourceFrame || drawStreamerSourceFrame(STREAMER_HISTOGRAM_SAMPLE_EDGE);
   if (!frame) {
     state.streamerLevels.histogram = null;
     renderStreamerHistogram(null);
@@ -13493,7 +13676,7 @@ function refreshStreamerHistogram(force = false) {
       updateStreamerLevelsUi();
       saveStreamerLevels();
       updateStreamerLevelsDisplayMode();
-      queueStreamerProcessedFrame();
+      if (!sourceFrame) queueStreamerProcessedFrame();
     }
   }
 }
@@ -13511,7 +13694,7 @@ function queueStreamerProcessedFrame() {
   if (state.streamerLevels.renderQueued) return;
   state.streamerLevels.renderQueued = true;
   const elapsed = performance.now() - Number(state.streamerLevels.processedAt || 0);
-  const delay = Math.max(0, 100 - elapsed);
+  const delay = Math.max(0, 65 - elapsed);
   state.streamerLevels.processedTimer = window.setTimeout(() => {
     state.streamerLevels.processedTimer = null;
     requestAnimationFrame(() => {
@@ -13525,15 +13708,14 @@ function queueStreamerProcessedFrame() {
 function updateStreamerLevelsDisplayMode() {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   if (!viewer) return;
-  const active = streamerLevelsHasAdjustment();
-  const currentKey = streamerLevelsSourceKey();
-  const processedCurrent = Boolean(
-    state.streamerLevels.processedReady
-    && state.streamerLevels.processedSourceKey
-    && state.streamerLevels.processedSourceKey === currentKey
-  );
-  viewer.classList.toggle("levels-active", active && processedCurrent);
+  const active = streamerLevelsProcessingEnabled();
+  viewer.classList.toggle("levels-active", active);
+  viewer.classList.toggle("levels-ready", active && state.streamerLevels.processedReady);
+  const processingStatus = $("streamerProcessingStatus");
+  if (processingStatus) processingStatus.hidden = !active || state.streamerLevels.processedReady || viewer.classList.contains("stream-disconnected");
   if (!active) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
     const canvas = $("streamerCanvas");
     if (canvas) {
       const ctx = canvas.getContext("2d");
@@ -13543,35 +13725,36 @@ function updateStreamerLevelsDisplayMode() {
   ensureStreamerLevelsLiveLoop();
 }
 
-function renderStreamerProcessedFrame() {
-  if (!streamerLevelsHasAdjustment()) {
+function renderStreamerProcessedFrame(sourceFrame = null) {
+  const ready = renderStreamerProcessedFrameOnce(sourceFrame);
+  const viewer = $("streamerFrame")?.closest(".viewer.streamer");
+  const status = $("streamerProcessingStatus");
+  if (status) {
+    status.hidden = !streamerLevelsProcessingEnabled()
+      || state.streamerLevels.processedReady
+      || viewer?.classList.contains("stream-disconnected");
+  }
+  return ready;
+}
+
+function renderStreamerProcessedFrameOnce(sourceFrame = null) {
+  if (!streamerLevelsProcessingEnabled()) {
     state.streamerLevels.processedReady = false;
     state.streamerLevels.processedSourceKey = "";
     return false;
   }
-  const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
+  const frame = sourceFrame || drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
   const canvas = $("streamerCanvas");
   if (!frame || !canvas) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source frame unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
-  // Set the backing dimensions before obtaining the context. Changing a
-  // canvas dimension clears its bitmap and can invalidate a context on some
-  // Chromium/GPU combinations.
-  if (canvas.width !== frame.width) canvas.width = frame.width;
-  if (canvas.height !== frame.height) canvas.height = frame.height;
-  const ctx = canvas.getContext("2d", {
-    alpha: false,
-    willReadFrequently: true,
-  });
+  const staged = ensureStreamerOffscreenCanvas("processed");
+  if (staged.canvas.width !== frame.width) staged.canvas.width = frame.width;
+  if (staged.canvas.height !== frame.height) staged.canvas.height = frame.height;
+  const ctx = staged.ctx;
   if (!ctx || ctx.isContextLost?.()) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "canvas context unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   clampStreamerLevels();
@@ -13579,17 +13762,11 @@ function renderStreamerProcessedFrame() {
   try {
     image = frame.ctx.getImageData(0, 0, frame.width, frame.height);
   } catch {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source pixels unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const data = image.data;
-  // A direct MJPEG stream can remain healthy while the optional snapshot
-  // used by the histogram/levels path is temporarily empty or black.  Do not
-  // hide the live <img> in that case: levels-active puts the canvas above it
-  // and would otherwise turn a healthy stream into a black panel.
+  // Keep the last displayed frame when the current capture has no signal.
   let signal = 0;
   const sampleStep = Math.max(1, Math.floor(Math.max(frame.width, frame.height) / 32));
   for (let y = 0; y < frame.height; y += sampleStep) {
@@ -13599,10 +13776,7 @@ function renderStreamerProcessedFrame() {
     }
   }
   if (signal === 0) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source frame has no signal";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const black = Number(state.streamerLevels.black) || 0;
@@ -13625,24 +13799,16 @@ function renderStreamerProcessedFrame() {
     }
   }
   if (processedSignal === 0) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "processed frame has no signal";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   try {
     ctx.putImageData(image, 0, 0);
   } catch (error) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = error?.message || "could not draw processed frame";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
-  // Verify the visible canvas itself. A successful putImageData call can still
-  // produce a blank surface after a GPU/context loss; keep the live stream
-  // visible instead of hiding it behind that blank canvas.
+  // Validate the staged bitmap before replacing the visible canvas.
   try {
     if (ctx.isContextLost?.()) throw new Error("canvas context lost");
     const visible = ctx.getImageData(0, 0, frame.width, frame.height).data;
@@ -13655,25 +13821,41 @@ function renderStreamerProcessedFrame() {
     }
     if (visibleSignal === 0) throw new Error("visible canvas is blank");
   } catch (error) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = error?.message || "visible canvas unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
+  if (canvas.width !== frame.width) canvas.width = frame.width;
+  if (canvas.height !== frame.height) canvas.height = frame.height;
+  const visibleCtx = canvas.getContext("2d", { alpha: false });
+  if (!visibleCtx || visibleCtx.isContextLost?.()) return false;
+  visibleCtx.drawImage(staged.canvas, 0, 0);
   state.streamerLevels.processedReady = true;
   state.streamerLevels.processedSourceKey = frame.key;
   state.streamerLevels.processedError = "";
   $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-active");
+  $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-ready");
+  const processingStatus = $("streamerProcessingStatus");
+  if (processingStatus) processingStatus.hidden = true;
   return true;
 }
 
 function ensureStreamerLevelsLiveLoop() {
-  if (state.streamerLevels.liveRaf) {
-    cancelAnimationFrame(state.streamerLevels.liveRaf);
-    state.streamerLevels.liveRaf = null;
-  }
   syncStreamerSnapshotDemand();
+  if (!streamerLevelsProcessingEnabled() || !state.streamerView.directLoaded) {
+    if (state.streamerLevels.liveRaf) window.clearTimeout(state.streamerLevels.liveRaf);
+    state.streamerLevels.liveRaf = null;
+    return;
+  }
+  if (state.streamerLevels.liveRaf) return;
+  const tick = () => {
+    state.streamerLevels.liveRaf = window.setTimeout(tick, 65);
+    if (!streamerLevelsProcessingEnabled() || !state.streamerView.directLoaded) return;
+    const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
+    if (!frame) return;
+    refreshStreamerHistogram(false, frame);
+    renderStreamerProcessedFrame(frame);
+  };
+  state.streamerLevels.liveRaf = window.setTimeout(tick, 0);
 }
 
 function streamerMetaText(baseText) {
@@ -13754,7 +13936,7 @@ function renderFrame(name, frame) {
     if (name === "streamer") {
       applyStreamerView();
       requestStreamerResolutionUpdate();
-      if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+      if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
       if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     }
   } else {

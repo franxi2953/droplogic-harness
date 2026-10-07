@@ -168,6 +168,21 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.call_args.kwargs['run_id'], 'settings-test')
         self.assertEqual(load_config(str(self.path), apply_environment=False).protocol_webhook.secret, 'hook-private-key')
 
+    async def test_webhook_automatic_forwarding_is_opt_in_and_categories_are_independent(self):
+        config = load_config(str(self.path), apply_environment=False)
+        self.assertFalse(config.protocol_webhook.automatic_events_enabled)
+        self.assertTrue(config.protocol_webhook.notify_start)
+        self.assertFalse(self.app._automatic_webhook_category_enabled("start"))
+
+        message = self.message()
+        message["config"]["protocol_webhook"]["automatic_events_enabled"] = True
+        message["config"]["protocol_webhook"]["notify_start"] = False
+        message["config"]["protocol_webhook"]["notify_errors"] = True
+        await self.app.handle_settings_message(None, message)
+        self.assertTrue(self.sent[-1]["ok"], self.sent[-1])
+        self.assertFalse(self.app._automatic_webhook_category_enabled("start"))
+        self.assertTrue(self.app._automatic_webhook_category_enabled("errors"))
+
     async def test_network_exception_does_not_echo_credential(self):
         message = self.message('settings_test'); message.update(target='api', profile_id='first')
         self.app.test_settings_connection = AsyncMock(side_effect=RuntimeError('sensitive-key-in-error'))

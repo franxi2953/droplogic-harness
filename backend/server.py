@@ -1203,24 +1203,42 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "report_generate_run_report",
         }
         if event_type in {"goal_set", "goal_updated"}:
-            return {"status": "running", "detail": "Protocol started."}
+            return {"category": "start", "status": "running", "detail": "Protocol started."}
         if event_type == "goal_completed":
-            return {"status": "success", "detail": str(event.get("summary") or "Protocol completed.")[:500]}
+            return {"category": "completion", "status": "success", "detail": str(event.get("summary") or "Protocol completed.")[:500]}
         if event_type == "goal_cleared":
-            return {"status": "cancelled", "detail": "Protocol goal was cancelled."}
+            return {"category": "completion", "status": "cancelled", "detail": "Protocol goal was cancelled."}
         if event_type == "goal_paused":
-            return {"status": "paused", "detail": "Protocol paused by the operator."}
+            return {"category": "completion", "status": "paused", "detail": "Protocol paused by the operator."}
         if event_type == "dashboard_handoff_suppressed":
-            return {"status": "running", "detail": "Routine blocker is being recovered autonomously."}
+            return {"category": "handoffs", "status": "running", "detail": "Routine blocker is being recovered autonomously."}
         if event_type == "dashboard_tool_result" and tool == GOAL_USER_INPUT_TOOL and result.get("handoff"):
-            return {"status": "paused", "detail": str(result.get("question") or "Operator action required.")[:500]}
+            return {"category": "handoffs", "status": "paused", "detail": str(result.get("question") or "Operator action required.")[:500]}
         if event_type in {"agent_response", "agent_finished"} and event.get("level") == "error":
-            return {"status": "error", "detail": str(event.get("error") or event.get("message") or "Agent error.")[:500]}
+            return {"category": "errors", "status": "error", "detail": str(event.get("error") or event.get("message") or "Agent error.")[:500]}
         if event_type == "mcp_tool_result" and tool in high_level_tools:
             if event.get("ok") is False:
-                return {"status": "error", "detail": str(result.get("error") or f"{tool} failed.")[:500]}
-            return {"status": "running", "detail": f"Major step completed: {tool}."}
+                return {"category": "errors", "status": "error", "detail": str(result.get("error") or f"{tool} failed.")[:500]}
+            return {"category": "major_steps", "status": "running", "detail": f"Major step completed: {tool}."}
         return None
+
+    def _automatic_webhook_category_enabled(self, category: str) -> bool:
+        """Return whether an internally recorded event may be forwarded.
+
+        Explicit dashboard_send_protocol_update calls do not use this gate.
+        Keeping the policy here makes automatic delivery auditable and keeps
+        initialization/tool traffic silent unless the operator opts in.
+        """
+        policy = self.config.protocol_webhook
+        if not policy.automatic_events_enabled:
+            return False
+        return {
+            "start": policy.notify_start,
+            "major_steps": policy.notify_major_steps,
+            "errors": policy.notify_errors,
+            "completion": policy.notify_completion,
+            "handoffs": policy.notify_handoffs,
+        }.get(category, False)
 
     async def notify_protocol_webhook(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
         if not self.protocol_webhook.enabled:
@@ -1228,10 +1246,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         spec = self._webhook_event_spec(recorder, event)
         if spec is None:
             return
+        if not self._automatic_webhook_category_enabled(str(spec.get("category") or "")):
+            return
         run_id = recorder.run_id
         key = f"{run_id}:{event.get('t')}:{event.get('type')}"
         events = recorder.events_for_run(run_id)
-        step = sum(1 for item in events if self._webhook_event_spec(recorder, item) is not None)
+        step = sum(
+            1 for item in events
+            if (item_spec := self._webhook_event_spec(recorder, item)) is not None
+            and self._automatic_webhook_category_enabled(str(item_spec.get("category") or ""))
+        )
         try:
             await self.protocol_webhook.send_once(
                 key,
@@ -1249,6 +1273,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
     def schedule_webhook_handoff_reminder(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
+        if not self._automatic_webhook_category_enabled("handoffs"):
+            return
         delay = float(self.config.protocol_webhook.handoff_reminder_seconds or 0)
         if delay <= 0:
             return
@@ -1275,7 +1301,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             ):
                 return
             events = recorder.events_for_run(recorder.run_id)
-            step = sum(1 for item in events if self._webhook_event_spec(recorder, item) is not None)
+            step = sum(
+                1 for item in events
+                if (spec := self._webhook_event_spec(recorder, item)) is not None
+                and self._automatic_webhook_category_enabled(str(spec.get("category") or ""))
+            )
             await self.protocol_webhook.send_once(
                 f"{recorder.run_id}:{event.get('t')}:handoff-reminder",
                 protocol=self._protocol_name_from_events(events),
@@ -7558,6 +7588,9 @@ def reveal_path_in_file_manager(path: Path) -> None:
 
 
 def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None, researcher=None, mjpeg_port: int = 8791) -> http.server.ThreadingHTTPServer:
+    stream_activity: dict[str, dict[str, Any]] = {}
+    stream_activity_lock = threading.Lock()
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -7572,6 +7605,18 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             if parsed.path == "/stream/streamer.mjpg":
                 self.serve_streamer(parsed.query)
                 return
+            if parsed.path == "/stream/streamer-status":
+                stream_id = (parse_qs(parsed.query).get("id") or [""])[0]
+                with stream_activity_lock:
+                    activity = dict(stream_activity.get(stream_id, {}))
+                body = json.dumps(activity or {"active": False, "last_byte_at": 0}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if parsed.path == "/run-artifact":
                 self.serve_run_artifact(parsed.query)
                 return
@@ -7579,6 +7624,13 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
 
         def serve_streamer(self, query: str) -> None:
             params = parse_qs(query)
+            stream_id = str((params.get("stream_id") or [""])[0])[:80]
+            if stream_id:
+                with stream_activity_lock:
+                    stream_activity[stream_id] = {"active": True, "last_byte_at": 0}
+                    if len(stream_activity) > 128:
+                        for old_id in list(stream_activity)[:-64]:
+                            stream_activity.pop(old_id, None)
             requested_source = str((params.get("source") or ["processed"])[0] or "processed").strip().lower()
             if requested_source not in {"latest", "processed", "snapshot", "raw", "camera_raw"}:
                 requested_source = "processed"
@@ -7610,11 +7662,19 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
                 headers_sent = True
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
+                    if stream_id:
+                        with stream_activity_lock:
+                            if stream_id in stream_activity:
+                                stream_activity[stream_id]["last_byte_at"] = time.time()
             except (OSError, http.client.HTTPException):
                 if not headers_sent:
                     self.send_error(502, "Camera stream unavailable")
             finally:
                 upstream.close()
+                if stream_id:
+                    with stream_activity_lock:
+                        if stream_id in stream_activity:
+                            stream_activity[stream_id]["active"] = False
 
         def do_POST(self) -> None:
             if researcher is not None and researcher.handle_http(self, "POST"):

@@ -3648,6 +3648,11 @@ def model_response_metrics(
         "round": round_index,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "status": data.get("status"),
+        # Keep the provider's complete usage object for post-hoc accounting.
+        # In particular, Responses may include input_tokens_details and
+        # attribution.items that cannot be represented by the normalized
+        # fields below.
+        "raw_usage": deepcopy(usage),
         "output_types": output_types,
         "tool_calls": [call["name"] for call in calls],
         "tool_call_count": len(calls),
@@ -3704,6 +3709,7 @@ def chat_model_response_metrics(
         "round": round_index,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "status": "completed",
+        "raw_usage": deepcopy(usage),
         "output_types": ["chat.completion"],
         "tool_calls": [call["name"] for call in calls],
         "tool_call_count": len(calls),

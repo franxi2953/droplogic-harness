@@ -90,10 +90,15 @@ supported API format. Other advanced settings can be omitted to use defaults.
 Set `[protocol_webhook].enabled = true`, the HTTPS `url`, and optionally
 `secret = "..."` in the private Dashboard configuration alongside the model
 API keys. For shared installations, `secret_env` (default
-`PROTOCOL_WEBHOOK_SECRET`) can provide the secret instead; the value in this file takes precedence. The Dashboard sends
-the raw JSON body with an HMAC-SHA256 `X-Webhook-Signature` and a unique
-`X-Request-ID`. It reports protocol start, major steps, errors/blockers,
-handoffs, and completion. It does not report every low-level hardware action.
+`PROTOCOL_WEBHOOK_SECRET`) can provide the secret instead; the value in this file takes precedence. The webhook is silent by default: the agent or operator must explicitly call `dashboard_send_protocol_update`, or use the Settings test button. System startup and ordinary MCP tools therefore do not send messages unexpectedly.
+
+Automatic forwarding can be enabled separately with
+`automatic_events_enabled = true`. The category switches
+`notify_start`, `notify_major_steps`, `notify_errors`, `notify_completion`,
+and `notify_handoffs` select which recorded events are forwarded. These
+switches do not restrict explicit notifications. The Dashboard sends the raw
+JSON body with an HMAC-SHA256 `X-Webhook-Signature` and a unique
+`X-Request-ID`; it never reports every low-level hardware action.
 
 The optional `handoff_reminder_seconds` sends one reminder if an operator has
 not answered a user handoff. It never times out or bypasses a protocol-required

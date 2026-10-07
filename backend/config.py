@@ -185,6 +185,14 @@ class SpeechConfig:
 @dataclass
 class ProtocolWebhookConfig:
     enabled: bool = False
+    # Automatic event forwarding is deliberately opt-in. Explicit calls to
+    # dashboard_send_protocol_update and the Settings test are unaffected.
+    automatic_events_enabled: bool = False
+    notify_start: bool = True
+    notify_major_steps: bool = True
+    notify_errors: bool = True
+    notify_completion: bool = True
+    notify_handoffs: bool = True
     url: str = ""
     secret: str = ""
     secret_env: str = "PROTOCOL_WEBHOOK_SECRET"
@@ -307,6 +315,12 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
         ),
         protocol_webhook=ProtocolWebhookConfig(
             enabled=bool(webhook_raw.get("enabled", False)),
+            automatic_events_enabled=bool(webhook_raw.get("automatic_events_enabled", False)),
+            notify_start=bool(webhook_raw.get("notify_start", True)),
+            notify_major_steps=bool(webhook_raw.get("notify_major_steps", True)),
+            notify_errors=bool(webhook_raw.get("notify_errors", True)),
+            notify_completion=bool(webhook_raw.get("notify_completion", True)),
+            notify_handoffs=bool(webhook_raw.get("notify_handoffs", True)),
             url=str(webhook_raw.get("url", "")),
             secret=str(webhook_raw.get("secret", "")),
             secret_env=str(webhook_raw.get("secret_env", "PROTOCOL_WEBHOOK_SECRET")),
@@ -383,8 +397,11 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
     dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
     if shared_root is not None and not dash_root:
         cfg.runs_dir = str(shared / "Experiments")
-        cfg.logs_dir = str(shared / ".runtime" / "dashboard" / "logs")
-        cfg.runtime_dir = str(shared / ".runtime" / "dashboard")
+        # Keep the operator-facing layout compact and predictable.  Runtime
+        # details remain separated by owner, while every destination is still
+        # visibly rooted under the one folder shown in Settings.
+        cfg.logs_dir = str(shared / "Logs" / "Dashboard")
+        cfg.runtime_dir = str(shared / "Runtime" / "Dashboard")
     for key in ("runs", "logs", "runtime"):
         value = dashboard.get(key)
         if value is not None or dash_root:
@@ -394,12 +411,21 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
     env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
                  "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
-    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else (str(shared / ".runtime" / "droplogic") if shared_root is not None else None)
+    explicit_drop_root = bool(droplogic.get("root"))
+    drop_root = absolute(droplogic["root"]) if explicit_drop_root else (str(shared) if shared_root is not None else None)
     for key, env_name in env_names.items():
         if key in droplogic:
             cfg.mcp.env[env_name] = absolute(droplogic[key])
         elif drop_root and key != "root":
-            cfg.mcp.env[env_name] = str(Path(drop_root) / key)
+            if explicit_drop_root:
+                derived = Path(drop_root) / key
+            else:
+                derived = {
+                    "captures": Path(drop_root) / "Captures",
+                    "logs": Path(drop_root) / "Logs" / "DropLogic",
+                    "runtime": Path(drop_root) / "Runtime" / "DropLogic",
+                }[key]
+            cfg.mcp.env[env_name] = str(derived)
     # An explicit logs directory supersedes an inherited per-file override.
     if drop_root or "logs" in droplogic:
         cfg.mcp.env["DROPLOGIC_LOG_FILE"] = str(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]) / "droplogic_debug.log")
@@ -457,6 +483,10 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     )
     cfg.protocol_webhook.enabled = parse_bool(
         os.environ.get("PROTOCOL_WEBHOOK_ENABLED"), cfg.protocol_webhook.enabled
+    )
+    cfg.protocol_webhook.automatic_events_enabled = parse_bool(
+        os.environ.get("PROTOCOL_WEBHOOK_AUTOMATIC_EVENTS_ENABLED"),
+        cfg.protocol_webhook.automatic_events_enabled,
     )
     cfg.protocol_webhook.timeout_seconds = float(
         os.environ.get("PROTOCOL_WEBHOOK_TIMEOUT_SECONDS", cfg.protocol_webhook.timeout_seconds)

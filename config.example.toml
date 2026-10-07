@@ -10,6 +10,14 @@ port = 8787
 # are never inserted into the model context.
 [protocol_webhook]
 enabled = false
+# Automatic forwarding is opt-in. Explicit dashboard_send_protocol_update
+# calls and the Settings test still work when this is false.
+automatic_events_enabled = false
+notify_start = true
+notify_major_steps = true
+notify_errors = true
+notify_completion = true
+notify_handoffs = true
 url = "https://example.invalid/webhooks/protocol-progress"
 # secret = "put-this-only-in-private-config.toml"
 secret_env = "PROTOCOL_WEBHOOK_SECRET"

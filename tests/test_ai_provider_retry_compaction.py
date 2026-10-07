@@ -1075,6 +1075,35 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertEqual(metrics["reasoning_summary_chars"], len("## Planning**Execution**"))
         self.assertTrue(metrics["reasoning_summary_heading_only"])
 
+    def test_response_metrics_preserve_complete_usage_breakdown(self) -> None:
+        usage = {
+            "input_tokens": 15_000,
+            "input_tokens_details": {
+                "cached_tokens": 12_000,
+                "cache_write_tokens": 3_000,
+            },
+            "output_tokens": 250,
+            "output_tokens_details": {"reasoning_tokens": 100},
+            "total_tokens": 15_250,
+            "attribution": {"items": [{"type": "message", "cached_tokens": 12_000}]},
+        }
+        metrics = model_response_metrics(
+            {"status": "completed", "output": [], "usage": usage},
+            round_index=0,
+            elapsed_seconds=0.1,
+        )
+
+        self.assertEqual(metrics["input_tokens"], 15_000)
+        self.assertEqual(metrics["cached_input_tokens"], 12_000)
+        self.assertEqual(metrics["cache_write_input_tokens"], 3_000)
+        self.assertEqual(metrics["raw_usage"], usage)
+        self.assertEqual(metrics["raw_usage"]["attribution"]["items"][0]["type"], "message")
+
+        # The event metrics own a copy, so later provider-object mutation
+        # cannot silently rewrite recorded telemetry.
+        usage["input_tokens_details"]["cached_tokens"] = 0
+        self.assertEqual(metrics["raw_usage"]["input_tokens_details"]["cached_tokens"], 12_000)
+
     def test_response_context_persistence_is_bound_to_profile_and_model(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "responses" / "codex.json"

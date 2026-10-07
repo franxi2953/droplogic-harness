@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=20261005-lineage" />
+    <link rel="stylesheet" href="/styles.css?v=20261007-settings-stream" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
   </head>
@@ -101,6 +101,8 @@
                   <div class="viewer streamer">
                     <img id="streamerFrame" alt="Streamer visualizer frame" />
                     <canvas id="streamerCanvas" aria-label="Streamer adjusted frame"></canvas>
+                    <div id="streamerConnectionStatus" class="streamer-connection-status" hidden>Stream disconnected. Retrying...</div>
+                    <div id="streamerProcessingStatus" class="streamer-processing-status" hidden>Processing latest frame...</div>
                     <div id="streamerEmpty" class="empty">No streamer frame yet</div>
                     <section id="streamerLevelsPanel" class="streamer-levels-panel" hidden>
                       <header>
@@ -431,10 +433,6 @@
                   </fieldset>
                 </details>
               </div>
-              <label class="ai-profile-picker composer-model-picker">
-                <span>Model</span>
-                <select id="aiProfileSelect" aria-label="AI model"></select>
-              </label>
               <div id="audioStatus" class="audio-status" aria-live="polite"></div>
             </div>
             <section id="conversationFilters" class="conversation-filters collapsed">
@@ -453,6 +451,10 @@
                   <span class="filter-chevron" aria-hidden="true"></span>
                   Conversation Filters
                 </button>
+                <label class="ai-profile-picker composer-model-picker">
+                  <span>Model</span>
+                  <select id="aiProfileSelect" aria-label="AI model"></select>
+                </label>
               </div>
             </section>
           </aside>
@@ -823,6 +825,6 @@
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/app.js?v=20261005-lineage"></script>
+    <script src="/app.js?v=20261007-settings-stream"></script>
   </body>
 </html>
