@@ -64,6 +64,7 @@ def to_toml(data):
 def migrate(source, destination):
     cfg = load_config(source)
     data = asdict(cfg)
+    data.pop("config_path", None)
     # Resolved built-in sources are implicit; serializing them would duplicate IDs.
     data["researcher"]["sources"] = [s for s in data["researcher"].get("sources", []) if s["id"] not in {"dashboard", "captures"}]
     data["ai"]["external_files_enabled"] = False

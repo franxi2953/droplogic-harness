@@ -5,7 +5,7 @@ already bounded request and do not decide which dashboard history to retain.
 
 ## Common ceiling
 
-`ai.max_context_tokens` / top-level `max_context_tokens` in `apis.local.json`
+`max_context_tokens` under `[ai]` in the primary `config.toml`
 is one dashboard-wide estimated input-token ceiling. It applies to every
 profile and wire format: OpenAI Responses, Anthropic Messages, and OpenAI Chat
 Completions. The default is 130,000 tokens, approximately 8,000 more than the

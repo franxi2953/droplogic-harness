@@ -12,10 +12,16 @@ const artifactPath = "artifacts/model_context/rounds/round-1.json";
 const summaryArtifactPath = "artifacts/model_context/rounds/summary-1.json";
 const artifact = {
   model: "gpt-test",
+  tools: [{ name: "mcp_tool", description: "stable schema" }],
   instructions: "Dashboard preface\n\n## Active Dashboard Goal Completion Contract\nFollow active goal.\n\n### agent-guide.md (default)\nPinned instructions.",
   input: [
     { role: "user", content: "CURRENT_OPERATING_GUIDES (current selection):\n### old.md\nOld guide" },
     { role: "user", content: "CURRENT_OPERATING_GUIDES (current selection):\n### current.md\nCurrent guide" },
+    { role: "user", content: "ACTIVE_GOAL (full objective and completion criteria):\nKeep the context stable." },
+    { role: "user", content: "HISTORICAL_TIMELINE (past events only, compactable):\nPast evidence." },
+    { type: "function_call", name: "execution_status_summary", call_id: "call-1", arguments: "{}" },
+    { type: "function_call_output", call_id: "call-1", output: "{\"ok\":true}" },
+    { role: "user", content: "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true}}" },
   ],
 };
 const summaryArtifact = { model: "gpt-test", input: [{ role: "user", content: "summary block evidence" }] };
@@ -153,11 +159,48 @@ await page.evaluate(() => openContextViewer(tokenSamples()[0]));
 await page.waitForFunction(() => document.querySelector("#contextViewerContent")?.textContent?.includes("Dashboard preface"));
 assert.match(await page.locator("#contextViewerTitle").textContent(), /Round 1/);
 const instructionsPanel = page.locator('.context-section-panel[data-section="instructions"]');
-const guidesPanel = page.locator('.context-section-panel[data-section="turn_scoped_guides"]');
+const inputPanel = page.locator('.context-section-panel[data-section="input"]');
+const responseTabs = await page.locator(".context-section-tab").allTextContents();
+assert.ok(responseTabs.findIndex((text) => text.includes("Tools / MCP schemas"))
+  < responseTabs.findIndex((text) => text.includes("Instructions")));
+assert.ok(responseTabs.findIndex((text) => text.includes("Instructions"))
+  < responseTabs.findIndex((text) => text.includes("Input sequence")));
 assert.match(await instructionsPanel.textContent(), /Dashboard preface/);
 assert.match(await instructionsPanel.textContent(), /Active Dashboard Goal Completion Contract/);
-assert.match(await guidesPanel.textContent(), /Current guide/);
-assert.doesNotMatch(await guidesPanel.textContent(), /Old guide/);
+assert.match(await inputPanel.textContent(), /Old guide/);
+assert.match(await inputPanel.textContent(), /Current guide/);
+const inputText = await inputPanel.textContent();
+assert.ok(inputText.indexOf("Old guide") < inputText.indexOf("Current guide"));
+assert.match(inputText, /01 · Operating guides/);
+assert.match(inputText, /02 · Operating guides/);
+assert.match(inputText, /03 · Active goal/);
+assert.match(inputText, /04 · Historical timeline/);
+assert.match(inputText, /05 · Tool call · execution_status_summary/);
+assert.match(inputText, /06 · Tool result/);
+assert.match(inputText, /07 · Current state/);
+
+// Anthropic carries replaceable guides in system[1], not in messages.
+await page.evaluate(() => renderContextInspector({
+  tools: [{ name: "mcp_tool" }],
+  system: [
+    { type: "text", text: "Stable instructions" },
+    { type: "text", text: "CURRENT_OPERATING_GUIDES (current selection, replaceable):\n# Turn-Scoped Detailed Guide Expansions\n### current.md\nCurrent guide" },
+  ],
+  messages: [
+    { role: "user", content: [
+      { type: "text", text: "CURRENT_USER_REQUEST:\nContinue" },
+      { type: "text", text: "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true}}" },
+    ] },
+  ],
+}));
+assert.equal(await page.locator('.context-section-tab[data-section="wire_order"]').count(), 0);
+const anthropicTabs = await page.locator(".context-section-tab").allTextContents();
+assert.ok(anthropicTabs.findIndex((text) => text.includes("System blocks"))
+  < anthropicTabs.findIndex((text) => text.includes("Messages sequence")));
+assert.match(await page.locator('.context-section-panel[data-section="system"]').textContent(), /Current guide/);
+assert.match(await page.locator('.context-section-panel[data-section="messages"]').textContent(), /01 · Transcript \+ current state/);
+assert.match(await page.locator('.context-section-panel[data-section="messages"]').textContent(), /01 · User request/);
+assert.match(await page.locator('.context-section-panel[data-section="messages"]').textContent(), /02 · Current state/);
 assert.equal(errors.length, 0, errors.join("\n"));
 
 await browser.close();

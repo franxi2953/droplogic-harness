@@ -49,6 +49,7 @@ from backend.goals import GOAL_MAX_CHARS, goal_status_from_events
 from backend.recorder import RunRecorder
 from backend.runtime_utils import websocket_closed_ok
 from backend.ai_provider import MODEL_ATTACHMENTS_KEY
+from backend.next_guides import strip_next_guides_metadata
 from backend.server import CockpitApp, exception_diagnostic, parse_next_guide_declaration
 
 
@@ -95,6 +96,81 @@ class AgentFailureDiagnosticTests(unittest.TestCase):
 class AgentContinuityGuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.app = object.__new__(CockpitApp)
+
+    def test_temperature_correction_prompt_detection(self) -> None:
+        self.assertTrue(CockpitApp.prompt_is_temperature_correction("perdona pon la incubacion a 35"))
+        self.assertTrue(CockpitApp.prompt_is_temperature_correction("change the incubation setpoint to 35 C"))
+        self.assertFalse(CockpitApp.prompt_is_temperature_correction("what happened to the temperature?"))
+        self.assertFalse(CockpitApp.prompt_is_temperature_correction("move droplet 35"))
+
+    def test_goal_keeps_latest_temperature_correction(self) -> None:
+        status = goal_status_from_events(
+            [
+                {"type": "goal_set", "t": 1.0, "objective": "Incubate the droplets at 30 C."},
+                {
+                    "type": "goal_updated",
+                    "t": 2.0,
+                    "objective": "Incubate the droplets at 30 C.",
+                    "user_instruction": "Set the incubation to 35 C.",
+                },
+            ]
+        )
+        self.assertEqual(status["objective"], "Incubate the droplets at 30 C.")
+        self.assertEqual(status["latest_user_instruction"], "Set the incubation to 35 C.")
+
+    def test_old_wakeup_is_invalidated_by_goal_correction(self) -> None:
+        app = object.__new__(CockpitApp)
+        events = [
+            {"type": "goal_set", "t": 1.0, "objective": "Incubate at 30 C."},
+            {
+                "type": "goal_updated",
+                "t": 2.0,
+                "objective": "Incubate at 30 C.",
+                "user_instruction": "Set incubation to 35 C.",
+            },
+        ]
+        app.recorder = SimpleNamespace(events_for_run=lambda _run_id: events)
+        self.assertFalse(app.wakeup_goal_is_current("run-1", 1.0))
+        self.assertTrue(app.wakeup_goal_is_current("run-1", 2.0))
+
+    def test_temperature_correction_cancels_routine_and_wakeup(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(run_id="run-1")
+        app.mcp = SimpleNamespace(running=True)
+        app._event_wakeups = {
+            "wake-old": {
+                "subscription_id": "wake-old",
+                "run_id": "run-1",
+                "event_types": ["melting_curve_capture_finished"],
+                "filter": {"operation_id": "op-old"},
+            }
+        }
+        app._agent_queue = [
+            {"run_id": "run-1", "event_type": "agent_event_wakeup", "prompt": "old"},
+            {"run_id": "run-1", "event_type": "agent_prompt", "prompt": "keep"},
+        ]
+        app._wakeup_outbox = {"delivery": {"run_id": "run-1", "prompt": "old"}}
+        app.persist_event_observers = MagicMock()
+        app.goal_status = lambda: {"status": "active", "objective": "Incubate at 30 C."}
+        app.record = AsyncMock()
+        app._record_event_wakeup_lifecycle = AsyncMock()
+        app.guarded_safe_tool = AsyncMock(
+            side_effect=[
+                {"ok": True, "result": {"running": True, "routine_id": "routine-old", "active_step": {"target_c": 30}}},
+                {"ok": True, "result": {"running": False, "cancel_requested": True}},
+                {"ok": True, "result": {"running": False}},
+            ]
+        )
+
+        result = asyncio.run(app.cancel_superseded_thermal_work("pon la incubacion a 35"))
+
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["previous_routine_id"], "routine-old")
+        self.assertEqual([item["event_type"] for item in app._agent_queue], ["agent_prompt"])
+        self.assertEqual(app._wakeup_outbox, {})
+        self.assertEqual(app._event_wakeups, {})
+        app._record_event_wakeup_lifecycle.assert_awaited_once()
+        self.assertTrue(any(call.args and call.args[0] == "goal_updated" for call in app.record.await_args_list))
 
     def test_successful_reset_blocks_destructive_repeat_and_requires_droplet(self) -> None:
         state: dict[str, object] = {}
@@ -1626,6 +1702,32 @@ class AgentGuideDeclarationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "valid")
         self.assertEqual(result["paths"], ["agent-guide/b.md", "agent-guide/a.md"])
+
+    def test_parses_multiline_and_fenced_next_guides_without_exposing_metadata(self) -> None:
+        text = (
+            "Work completed.\n```json\n"
+            'NEXT_GUIDES: ["agent-guide/b.md",\n "agent-guide/a.md"]\n'
+            "```\nContinue with the plan."
+        )
+        result = parse_next_guide_declaration(
+            text,
+            ["agent-guide/a.md", "agent-guide/b.md"],
+        )
+        self.assertEqual(result["status"], "valid")
+        self.assertEqual(result["paths"], ["agent-guide/b.md", "agent-guide/a.md"])
+
+    def test_parses_inline_suffix_and_strips_only_metadata(self) -> None:
+        text = 'Completed the step. NEXT_GUIDES: ["agent-guide/a.md"]'
+        result = parse_next_guide_declaration(text, ["agent-guide/a.md"])
+        self.assertEqual(result["status"], "valid")
+        self.assertEqual(strip_next_guides_metadata(text), "Completed the step.")
+
+    def test_rejects_duplicate_next_guides_declarations(self) -> None:
+        result = parse_next_guide_declaration(
+            'NEXT_GUIDES: ["agent-guide/a.md"]\nNEXT_GUIDES: ["agent-guide/b.md"]',
+            ["agent-guide/a.md", "agent-guide/b.md"],
+        )
+        self.assertEqual(result["status"], "invalid")
 
     def test_rejects_invented_guide_names(self) -> None:
         result = parse_next_guide_declaration(

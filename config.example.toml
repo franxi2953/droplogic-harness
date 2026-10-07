@@ -4,6 +4,19 @@
 host = "127.0.0.1"
 port = 8787
 
+# --- Protocol progress webhook (optional) -----------------------------------
+# The Dashboard signs HTTPS JSON notifications; keep the secret in the
+# private config file alongside API keys. Images are read from local capture paths only and
+# are never inserted into the model context.
+[protocol_webhook]
+enabled = false
+url = "https://example.invalid/webhooks/protocol-progress"
+# secret = "put-this-only-in-private-config.toml"
+secret_env = "PROTOCOL_WEBHOOK_SECRET"
+timeout_seconds = 15
+max_image_bytes = 8000000
+handoff_reminder_seconds = 900
+
 # --- Output folders -----------------------------------------------------------
 # Relative paths resolve beside this file, NOT relative to root below.
 # Windows paths use single quotes, e.g. 'D:\Experiments\dashboard'.
@@ -26,7 +39,6 @@ root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
 [ai]
 enabled = true
 active_profile = "gpt-5-6-sol"  # Profile ID selected on startup.
-external_files_enabled = false  # Do not load legacy separate API/key files.
 max_context_tokens = 130000     # Common input budget for ALL profiles (DGX-safe; ~8k more than the previous default).
 anthropic_cache_ttl = "1h"
 anthropic_cache_mode = "static_prefix"

@@ -13,7 +13,7 @@ model_list:
       api_key: EMPTY
 
 # For a gateway reachable beyond a trusted localhost network, enable an auth
-# key and put the same value in backend/apis.local.json under api_keys.dgx:
+# key and put the same value in the primary config.toml [ai.api_keys] table under api_keys.dgx:
 # general_settings:
 #   master_key: os.environ/DGX_GATEWAY_KEY
 

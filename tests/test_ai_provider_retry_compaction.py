@@ -46,10 +46,43 @@ from backend.ai_provider import (
     retry_after_seconds,
     response_stream_payload,
 )
+from backend.next_guides import strip_next_guides_metadata
 from backend.config import AiConfig
 
 
 class RetryPayloadCompactionTests(unittest.TestCase):
+    def test_ask_with_tools_redacts_next_guides_from_final_text(self) -> None:
+        async def exercise() -> dict:
+            provider = AiProvider(
+                AiConfig(
+                    base_url="https://example.invalid/v1",
+                    model="gpt-5.6-terra",
+                    api_key="test-key",
+                    wire_api="responses",
+                )
+            )
+
+            async def fake_once(*_args, **_kwargs):
+                return {
+                    "text": "Completed the step. NEXT_GUIDES: []",
+                    "tool_calls": [],
+                    "reasoning": [],
+                    "pending_tool_calls": [],
+                    "stopped_reason": None,
+                }
+
+            provider._ask_with_tools_once = fake_once
+            return await provider.ask_with_tools(
+                "continue",
+                [],
+                [],
+                lambda *_args: None,
+                current_state_provider=lambda: {},
+            )
+
+        result = asyncio.run(exercise())
+        self.assertEqual(result["text"], "Completed the step.")
+
     def test_next_guides_metadata_normalizes_dgx_handoff(self) -> None:
         data = {
             "dgx_routing": {
@@ -76,6 +109,17 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertEqual(next_guides_metadata(data)["next_guides"], ["agent-guide/a.md"])
         self.assertEqual(next_guides_metadata(data)["next_guides_status"], "declared")
 
+    def test_next_guides_metadata_reads_multiline_fenced_text(self) -> None:
+        data = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": '```json\nNEXT_GUIDES: [\n"agent-guide/a.md"\n]\n```',
+                }
+            ]
+        }
+        self.assertEqual(next_guides_metadata(data)["next_guides"], ["agent-guide/a.md"])
+
     def test_next_guides_metadata_distinguishes_invalid_from_missing(self) -> None:
         self.assertEqual(next_guides_metadata({})["next_guides_status"], "missing")
         self.assertEqual(
@@ -84,6 +128,14 @@ class RetryPayloadCompactionTests(unittest.TestCase):
             ],
             "invalid",
         )
+
+    def test_visible_provider_text_never_contains_a_next_guides_suffix(self) -> None:
+        for text in (
+            'Done. NEXT_GUIDES: []',
+            'Done.\nNEXT_GUIDES: [\n"agent-guide/a.md"\n]',
+            '```json\nNEXT_GUIDES: ["agent-guide/a.md"]\n```\nDone.',
+        ):
+            self.assertNotIn("NEXT_GUIDES", strip_next_guides_metadata(text))
 
     def test_provider_attempt_limit_defaults_to_six_and_accepts_single_attempt(self) -> None:
         self.assertEqual(normalized_provider_attempt_limit(None), 6)

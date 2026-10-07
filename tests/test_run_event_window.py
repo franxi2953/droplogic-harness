@@ -11,6 +11,30 @@ from backend.recorder import RunRecorder, read_run_text
 from backend.server import CockpitApp, FRONTEND_OMITTED_EVENT_TYPES
 
 
+def test_autonomous_mode_requires_explicit_no_disturb_language() -> None:
+    assert CockpitApp.autonomous_goal_mode("Move the droplet autonomously")
+    assert CockpitApp.autonomous_goal_mode("Continúa de forma autónoma y no me preguntes")
+    assert not CockpitApp.autonomous_goal_mode("Move the droplet and report failures")
+
+
+def test_autonomous_mode_only_allows_safety_critical_handoff() -> None:
+    assert CockpitApp.safety_critical_handoff("Stop", "Smoke detected near the cartridge")
+    assert CockpitApp.safety_critical_handoff("Need help", "manual injection is required")
+    assert not CockpitApp.safety_critical_handoff(
+        "Which reservoir should I use?", "droplet verification failed"
+    )
+    assert CockpitApp.protocol_handoff_allowed(
+        "The operator will inject four reagents and confirm injection.",
+        "Please inject the reagents now",
+        "Manual reagent loading is required by the protocol",
+    )
+    assert not CockpitApp.protocol_handoff_allowed(
+        "Move the droplet autonomously",
+        "Which reservoir should I use?",
+        "Verification failed",
+    )
+
+
 def test_long_run_window_keeps_messages_and_compact_photo_history() -> None:
     with tempfile.TemporaryDirectory() as directory:
         recorder = RunRecorder(Path(directory) / "runs")
@@ -43,6 +67,26 @@ def test_long_run_window_keeps_messages_and_compact_photo_history() -> None:
         assert payload["timeline_photo_events"][0]["capture"]["path"] == "images/0.png"
         assert "unused_large_field" not in payload["timeline_photo_events"][0]["capture"]
         assert "created_at" in payload["runs"][0]
+
+
+def test_run_loaded_window_keeps_initial_agent_prompt_visible() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        recorder = RunRecorder(Path(directory) / "runs")
+        recorder.append("cockpit_run_created")
+        recorder.append("agent_prompt", prompt="AI TEST: continue autonomously")
+        for index in range(500):
+            recorder.append("agent_message", text=f"Progress {index}")
+
+        app = object.__new__(CockpitApp)
+        app.recorder = recorder
+        app.status = lambda recorder=None: {"run_id": recorder.run_id}
+        app.historical_scene_for_run = lambda _run_id: None
+        with patch.object(recorder, "read_temperature_history", return_value={"samples": []}):
+            payload = app.run_loaded_payload()
+
+        assert payload["events"][0]["type"] == "agent_prompt"
+        assert payload["events"][0]["prompt"] == "AI TEST: continue autonomously"
+        assert payload["event_window"]["has_more"] is True
 
 
 def test_older_event_pages_skip_background_observations() -> None:

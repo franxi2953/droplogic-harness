@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from backend.recorder import temperature_samples_from_events
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from backend.recorder import append_temperature_sample_to_file, temperature_samples_from_events
 
 
 def test_temperature_history_does_not_treat_routine_schedule_as_observed_setpoints() -> None:
@@ -99,3 +103,26 @@ def test_repeated_routine_snapshots_emit_one_monotonic_target_per_step() -> None
     assert [(sample["step_index"], sample["target_c"]) for sample in targets] == [(0, 50.0), (1, 51.0)]
     assert [sample["t"] for sample in targets] == [100.0, 120.0]
     assert all(sample["routine_id"] == "curve-1" for sample in targets)
+
+
+def test_appending_temperature_sample_keeps_history_atomic_and_updates_timestamp() -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "temperature_history.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "run_id": "run-1",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "samples": [{"t": 1.0, "temperature_c": 25.0}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        append_temperature_sample_to_file(path, {"t": 2.0, "temperature_c": 25.1})
+
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert [sample["t"] for sample in payload["samples"]] == [1.0, 2.0]
+        assert payload["updated_at"] != "2026-01-01T00:00:00+00:00"

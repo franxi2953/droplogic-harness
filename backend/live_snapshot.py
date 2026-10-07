@@ -308,8 +308,17 @@ class LiveSnapshotMixin:
             interval = max(0.05, float(getattr(self.config, "live_scene_interval_seconds", 0.05)))
             await asyncio.sleep(max(0.01, interval - elapsed))
 
+    def scene_environment(self) -> dict:
+        # The producer keeps its launch-time scene path until an explicit
+        # MCP restart. Saving folders must not disconnect the live consumer.
+        mcp = getattr(self, "mcp", None)
+        launched = getattr(mcp, "launch_env", None)
+        if isinstance(launched, dict) and getattr(mcp, "running", False):
+            return launched
+        return self.config.mcp.env
+
     async def stage_readback_loop(self) -> None:
-        scene_path = Path(self.config.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"])
+        scene_path = Path(self.scene_environment()["DROPLOGIC_DASHBOARD_SCENE_PATH"])
         stage_path = scene_path.with_name("stage_readback.json")
         last_readback_key = None
         while self.mcp.running:
@@ -352,7 +361,7 @@ class LiveSnapshotMixin:
         )
 
     async def send_current_stage_readback(self, websocket: Any) -> None:
-        scene_path = self.config.mcp.env.get("DROPLOGIC_DASHBOARD_SCENE_PATH")
+        scene_path = self.scene_environment().get("DROPLOGIC_DASHBOARD_SCENE_PATH")
         if not scene_path or not isinstance(self.live, dict):
             return
         session_id = live_runtime_session_id(self.live.get("runtime"))
@@ -805,7 +814,7 @@ class LiveSnapshotMixin:
         self,
         runtime_session_id: str | None = None,
     ) -> dict[str, Any]:
-        path = self.config.mcp.env.get("DROPLOGIC_DASHBOARD_SCENE_PATH")
+        path = self.scene_environment().get("DROPLOGIC_DASHBOARD_SCENE_PATH")
         if not path:
             return {"available": False, "reason": "scene_path_not_configured"}
         scene_path = Path(path)

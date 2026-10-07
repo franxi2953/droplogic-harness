@@ -18,3 +18,6 @@ output/
 benchmarks/results/
 backend/*.log
 config.toml
+
+# Private Settings backups contain credentials.
+*.settings-backup

@@ -32,6 +32,7 @@
             <button class="tab" data-tab="context">Context Analysis</button>
             <button class="tab" data-tab="advanced">Advanced Tools</button>
             <button id="controlsBtn" type="button" aria-expanded="false" aria-controls="controlsPopover">Controls &amp; Shortcuts</button>
+            <button id="settingsBtn" type="button">Settings</button>
           </div></details>
         </div>
         <div id="controlsPopover" class="controls-popover" hidden>
@@ -482,6 +483,15 @@
               </div>
             </section>
           </div>
+        </div>
+      </section>
+
+      <section id="settingsOverlay" class="settings-overlay" hidden aria-label="Dashboard settings">
+        <div class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+          <header class="settings-header"><div><h2 id="settingsTitle">Settings</h2><p id="settingsMessage">Credentials and runtime configuration are stored in the main config file.</p></div><button id="settingsClose" type="button" class="settings-close" aria-label="Close settings">×</button></header>
+          <div id="settingsError" class="settings-error" hidden></div>
+          <div id="settingsForm" class="settings-form"><p class="settings-loading">Loading settings…</p></div>
+          <footer class="settings-footer"><span id="settingsRevision" class="settings-revision"></span><button id="settingsReload" type="button">Reload</button><button id="settingsSave" type="button" class="primary">Save &amp; apply</button></footer>
         </div>
       </section>
 

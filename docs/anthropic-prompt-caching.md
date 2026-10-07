@@ -109,17 +109,16 @@ only returned provider usage establishes observed reuse.
 
 ## Configuration
 
-In the canonical private `backend/apis.local.json`, use top-level fields:
+In the private primary `config.toml`, use the `[ai]` table:
 
-```json
-{
-  "anthropic_prompt_cache_enabled": true,
-  "anthropic_cache_mode": "static_prefix",
-  "anthropic_cache_ttl": "1h"
-}
+```toml
+[ai]
+anthropic_prompt_cache_enabled = true
+anthropic_cache_mode = "static_prefix"
+anthropic_cache_ttl = "1h"
 ```
 
-The same fields are accepted under `ai` in dashboard configuration. Environment
+Environment
 overrides are `COCKPIT_AI_ANTHROPIC_PROMPT_CACHE_ENABLED`,
 `COCKPIT_AI_ANTHROPIC_CACHE_MODE`, and `COCKPIT_AI_ANTHROPIC_CACHE_TTL`.
 Modes are `static_prefix` (default), `automatic` or `explicit`; TTLs are `5m` or `1h`.

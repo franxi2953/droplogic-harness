@@ -101,14 +101,9 @@ class AiConfig:
     reasoning_context: str | None = None
     chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
     api_key: str | None = None
-    # Single local source of truth for model endpoints, profiles, and keys.
-    ai_config_file: str = "backend/apis.local.json"
-    ai_auth_file: str = "backend/ai_auth.local.json"
-    # When false, the primary Cockpit config is self-contained: profiles and
-    # ``api_keys`` are read only from that file (or from per-profile
-    # ``api_key``/``api_key_env`` values).  The legacy split files remain the
-    # default for existing installations.
-    external_files_enabled: bool = True
+    # Deprecated switch retained only to read old primary configurations.
+    # Separate API files are never loaded.
+    external_files_enabled: bool = False
     active_profile: str | None = None
     profiles: list[AiProfile] = field(default_factory=list)
     # Authoritative dashboard-wide input budget. Every provider profile uses
@@ -188,7 +183,20 @@ class SpeechConfig:
 
 
 @dataclass
+class ProtocolWebhookConfig:
+    enabled: bool = False
+    url: str = ""
+    secret: str = ""
+    secret_env: str = "PROTOCOL_WEBHOOK_SECRET"
+    timeout_seconds: float = 15.0
+    max_image_bytes: int = 8_000_000
+    handoff_reminder_seconds: float = 900.0
+
+
+@dataclass
 class CockpitConfig:
+    config_path: str | None = field(default=None, repr=False)
+    history_runs_dirs: list[str] = field(default_factory=list)
     host: str = "127.0.0.1"
     port: int = 8787
     data_root: str = field(default_factory=lambda: str(data_root()))
@@ -204,10 +212,12 @@ class CockpitConfig:
     mcp: McpConfig = field(default_factory=McpConfig)
     ai: AiConfig = field(default_factory=AiConfig)
     speech: SpeechConfig = field(default_factory=SpeechConfig)
+    protocol_webhook: ProtocolWebhookConfig = field(default_factory=ProtocolWebhookConfig)
     researcher: dict[str, Any] = field(default_factory=dict)
 
 
-def load_config(path: str | None = None) -> CockpitConfig:
+def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = None,
+                apply_environment: bool = True) -> CockpitConfig:
     configured_path = path or os.environ.get("COCKPIT_CONFIG")
     if configured_path:
         config_path = Path(configured_path)
@@ -219,11 +229,17 @@ def load_config(path: str | None = None) -> CockpitConfig:
                             if (COCKPIT_ROOT / name).exists()), COCKPIT_ROOT / "config.example.toml")
     if not config_path.is_absolute():
         config_path = COCKPIT_ROOT / config_path
-    raw = load_json(config_path)
+    raw = load_json(config_path) if raw_config is None else raw_config
 
     mcp_raw = raw.get("mcp", {}) if isinstance(raw, dict) else {}
     ai_raw = raw.get("ai", {}) if isinstance(raw, dict) else {}
     speech_raw = raw.get("speech", {}) if isinstance(raw, dict) else {}
+    notifications_raw = raw.get("notifications", {}) if isinstance(raw, dict) else {}
+    webhook_raw = raw.get("protocol_webhook", {}) if isinstance(raw, dict) else {}
+    if not isinstance(webhook_raw, dict) or not webhook_raw:
+        webhook_raw = notifications_raw.get("protocol_webhook", {}) if isinstance(notifications_raw, dict) else {}
+    if not isinstance(webhook_raw, dict):
+        webhook_raw = {}
     cfg = CockpitConfig(
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8787)),
@@ -252,9 +268,7 @@ def load_config(path: str | None = None) -> CockpitConfig:
                 else {}
             ),
             api_key=ai_raw.get("api_key"),
-            ai_config_file=str(ai_raw.get("ai_config_file", "backend/apis.local.json")),
-            ai_auth_file=str(ai_raw.get("ai_auth_file", "backend/ai_auth.local.json")),
-            external_files_enabled=bool(ai_raw.get("external_files_enabled", True)),
+            external_files_enabled=False,
             active_profile=ai_raw.get("active_profile") or ai_raw.get("active_profile_id"),
             profiles=[
                 parse_ai_profile(item)
@@ -291,6 +305,15 @@ def load_config(path: str | None = None) -> CockpitConfig:
                 )
             ],
         ),
+        protocol_webhook=ProtocolWebhookConfig(
+            enabled=bool(webhook_raw.get("enabled", False)),
+            url=str(webhook_raw.get("url", "")),
+            secret=str(webhook_raw.get("secret", "")),
+            secret_env=str(webhook_raw.get("secret_env", "PROTOCOL_WEBHOOK_SECRET")),
+            timeout_seconds=float(webhook_raw.get("timeout_seconds", 15.0)),
+            max_image_bytes=int(webhook_raw.get("max_image_bytes", 8_000_000)),
+            handoff_reminder_seconds=float(webhook_raw.get("handoff_reminder_seconds", 900.0)),
+        ),
         speech=SpeechConfig(
             enabled=bool(speech_raw.get("enabled", True)),
             engine=str(speech_raw.get("engine", "faster_whisper")),
@@ -318,18 +341,19 @@ def load_config(path: str | None = None) -> CockpitConfig:
             max_audio_bytes=int(speech_raw.get("max_audio_bytes", 25_000_000)),
         ),
     )
-    # Inline credentials are supported for a single, private configuration
-    # file.  They are applied before the optional legacy files so that the
-    # latter can still fill missing keys without replacing explicit values.
+    # Credentials and profiles share the primary private configuration.
     inline_keys = ai_raw.get("api_keys") if isinstance(ai_raw, dict) else None
     if isinstance(inline_keys, dict):
         apply_ai_auth(cfg.ai, {"api_keys": inline_keys})
-    apply_dashboard_ai_files(cfg.ai)
-    apply_env_overrides(cfg)
+    if apply_environment:
+        apply_env_overrides(cfg)
     apply_output_paths(cfg, raw.get("paths", {}), config_path.parent)
     finalize_ai_profiles(cfg.ai)
     from .researcher import resolve_settings
     cfg.researcher = resolve_settings(raw.get("researcher", {}), config_path.parent, cfg)
+    cfg.config_path = str(config_path.resolve())
+    cfg.history_runs_dirs = [str((config_path.parent / Path(expand_path(str(p)))).resolve())
+                             for p in raw.get("history_runs_dirs", [])]
     return cfg
 
 
@@ -411,77 +435,6 @@ def parse_ai_profile(raw: dict[str, Any]) -> AiProfile:
     )
 
 
-def apply_dashboard_ai_files(ai: AiConfig) -> None:
-    if not ai.external_files_enabled:
-        return
-    explicit_config_path = os.environ.get("DASHBOARD_APIS_FILE") or os.environ.get("DASHBOARD_AI_CONFIG")
-    config_path = resolve_dashboard_path(
-        explicit_config_path or ai.ai_config_file,
-        default_filename="apis.local.json",
-    )
-    raw_config = load_json(config_path)
-    # Keep existing installations working while the unified APIs file becomes
-    # the canonical configuration.
-    if not raw_config and not explicit_config_path and config_path.name == "apis.local.json":
-        raw_config = load_json(
-            resolve_dashboard_path(
-                "backend/ai_config.local.json",
-                default_filename="ai_config.local.json",
-            )
-        )
-    if raw_config:
-        if "enabled" in raw_config:
-            ai.enabled = bool(raw_config["enabled"])
-        ai.base_url = raw_config.get("base_url", ai.base_url)
-        ai.model = raw_config.get("model", ai.model)
-        ai.provider_name = raw_config.get("provider_name", ai.provider_name)
-        ai.wire_api = str(raw_config.get("wire_api", ai.wire_api))
-        ai.reasoning_effort = raw_config.get("reasoning_effort", ai.reasoning_effort)
-        ai.reasoning_summary = raw_config.get("reasoning_summary", ai.reasoning_summary)
-        ai.reasoning_context = raw_config.get("reasoning_context", ai.reasoning_context)
-        if raw_config.get("max_context_tokens") is not None:
-            ai.max_context_tokens = int(raw_config["max_context_tokens"])
-        ai.api_key = raw_config.get("api_key", ai.api_key)
-        if isinstance(raw_config.get("chat_template_kwargs"), dict):
-            ai.chat_template_kwargs = dict(raw_config["chat_template_kwargs"])
-        ai.native_response_compaction_enabled = bool(
-            raw_config.get("native_response_compaction_enabled", ai.native_response_compaction_enabled)
-        )
-        ai.anthropic_prompt_cache_enabled = bool(
-            raw_config.get("anthropic_prompt_cache_enabled", ai.anthropic_prompt_cache_enabled)
-        )
-        ai.anthropic_cache_ttl = str(raw_config.get("anthropic_cache_ttl", ai.anthropic_cache_ttl))
-        ai.anthropic_cache_mode = str(raw_config.get("anthropic_cache_mode", ai.anthropic_cache_mode))
-        ai.responses_prompt_cache_key_enabled = bool(
-            raw_config.get(
-                "responses_prompt_cache_key_enabled",
-                ai.responses_prompt_cache_key_enabled,
-            )
-        )
-        ai.native_response_compaction_threshold = int(
-            raw_config.get("native_response_compaction_threshold", ai.native_response_compaction_threshold)
-        )
-        ai.active_profile = raw_config.get("active_profile") or raw_config.get("active_profile_id") or ai.active_profile
-        if isinstance(raw_config.get("profiles"), list):
-            ai.profiles = [
-                parse_ai_profile(item)
-                for item in raw_config["profiles"]
-                if isinstance(item, dict)
-            ]
-
-        inline_keys = raw_config.get("api_keys")
-        if isinstance(inline_keys, dict):
-            apply_ai_auth(ai, {"api_keys": inline_keys})
-
-    auth = load_json(
-        resolve_dashboard_path(
-            os.environ.get("DASHBOARD_AI_AUTH", ai.ai_auth_file),
-            default_filename="ai_auth.local.json",
-        )
-    )
-    apply_ai_auth(ai, auth)
-
-
 def apply_env_overrides(cfg: CockpitConfig) -> None:
     cfg.host = os.environ.get("COCKPIT_HOST", cfg.host)
     cfg.port = int(os.environ.get("COCKPIT_PORT", cfg.port))
@@ -498,6 +451,22 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     cfg.live_state_interval_seconds = float(
         os.environ.get("COCKPIT_LIVE_STATE_INTERVAL_SECONDS", cfg.live_state_interval_seconds)
     )
+    cfg.protocol_webhook.url = os.environ.get("PROTOCOL_WEBHOOK_URL", cfg.protocol_webhook.url)
+    cfg.protocol_webhook.secret_env = os.environ.get(
+        "PROTOCOL_WEBHOOK_SECRET_ENV", cfg.protocol_webhook.secret_env
+    )
+    cfg.protocol_webhook.enabled = parse_bool(
+        os.environ.get("PROTOCOL_WEBHOOK_ENABLED"), cfg.protocol_webhook.enabled
+    )
+    cfg.protocol_webhook.timeout_seconds = float(
+        os.environ.get("PROTOCOL_WEBHOOK_TIMEOUT_SECONDS", cfg.protocol_webhook.timeout_seconds)
+    )
+    cfg.protocol_webhook.handoff_reminder_seconds = float(
+        os.environ.get(
+            "PROTOCOL_WEBHOOK_HANDOFF_REMINDER_SECONDS",
+            cfg.protocol_webhook.handoff_reminder_seconds,
+        )
+    )
     cfg.ai.base_url = os.environ.get("COCKPIT_AI_BASE_URL", cfg.ai.base_url)
     cfg.ai.model = os.environ.get("COCKPIT_AI_MODEL", cfg.ai.model)
     cfg.ai.provider_name = os.environ.get("COCKPIT_AI_PROVIDER_NAME", cfg.ai.provider_name)
@@ -513,11 +482,6 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
                 cfg.ai.chat_template_kwargs = parsed_chat_template_kwargs
         except json.JSONDecodeError:
             pass
-    cfg.ai.ai_config_file = os.environ.get(
-        "DASHBOARD_APIS_FILE",
-        os.environ.get("DASHBOARD_AI_CONFIG", cfg.ai.ai_config_file),
-    )
-    cfg.ai.ai_auth_file = os.environ.get("DASHBOARD_AI_AUTH", cfg.ai.ai_auth_file)
     cfg.ai.active_profile = os.environ.get("COCKPIT_AI_PROFILE", cfg.ai.active_profile)
     profiles_json = os.environ.get("COCKPIT_AI_PROFILES_JSON")
     if profiles_json:
@@ -683,15 +647,6 @@ def finalize_ai_profiles(ai: AiConfig) -> None:
         ), None)
         ai.active_profile = (claude or configured or ai.profiles[0]).id if ai.profiles else None
     select_ai_profile(ai, ai.active_profile, raise_on_missing=False)
-
-
-def resolve_dashboard_path(value: str | None, default_filename: str) -> Path:
-    if not value:
-        return COCKPIT_ROOT / "backend" / default_filename
-    path = Path(expand_path(value) or value)
-    if path.is_absolute():
-        return path
-    return COCKPIT_ROOT / path
 
 
 def apply_ai_auth(ai: AiConfig, auth: dict[str, Any]) -> None:

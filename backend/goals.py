@@ -12,6 +12,8 @@ def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = Fal
     updated_at = None
     last_event_type = None
     revision = 0
+    latest_user_instruction = ""
+    latest_user_instruction_at = None
     for event in events:
         event_type = str(event.get("type") or "")
         if event_type in {"goal_set", "goal_updated"}:
@@ -24,6 +26,10 @@ def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = Fal
             updated_at = event.get("ts")
             last_event_type = event_type
             revision += 1
+            instruction = str(event.get("user_instruction") or "").strip()
+            if instruction:
+                latest_user_instruction = instruction
+                latest_user_instruction_at = event.get("ts")
         elif event_type == "goal_paused" and objective:
             status = "paused"
             updated_at = event.get("ts")
@@ -41,6 +47,8 @@ def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = Fal
             updated_at = event.get("ts")
             last_event_type = event_type
             revision += 1
+            latest_user_instruction = ""
+            latest_user_instruction_at = None
         elif event_type == "goal_completed" and objective:
             status = "complete"
             updated_at = event.get("ts")
@@ -58,5 +66,7 @@ def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = Fal
         "updated_at": updated_at,
         "last_event_type": last_event_type,
         "revision": revision,
+        "latest_user_instruction": latest_user_instruction,
+        "latest_user_instruction_at": latest_user_instruction_at,
         "max_chars": GOAL_MAX_CHARS,
     }

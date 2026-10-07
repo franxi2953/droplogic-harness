@@ -125,6 +125,15 @@ The BoxMini state grid also shows pending commands from compact `runtime_status`
 
 Saving injection holes writes `cartridge.default.json` in the first matching pinned BoxMini context root, normally `DropLogic/droplogic/mcp/context/boxmini/`. Focus calibration must be valid before stage positions can be converted to electrode coordinates for hole capture.
 
+## Settings
+
+Open **Tools → Settings** to edit models, APIs, output folders, voice options
+and the protocol webhook. Keys and secrets are masked with show/hide controls.
+Save applies supported settings immediately without restarting MCP; the panel
+reports any listener, launch or Docker mount changes that need a later explicit
+start. Existing runs keep their original files. Everything is saved in the
+primary private configuration; separate API files have been removed.
+
 ## AI Provider
 
 Copy [`config.example.toml`](config.example.toml) to private `config.toml`.
@@ -140,9 +149,8 @@ containing that line.
 
 When no `COCKPIT_CONFIG` is supplied, Dashboard uses `config.toml`, then an
 existing legacy `config.local.json`, then `config.example.toml`.
-Legacy JSON and separate API/key files remain readable for migration.
-The example sets `ai.external_files_enabled = false` so it is self-contained;
-this switch refers to legacy configuration files, not agent file access.
+Only the primary `config.toml` is read; separate API/key files are no longer supported.
+The primary `config.toml` is self-contained; API credentials and model endpoints stay in that file.
 
 The filesystem MCP integration has been removed. Output folders, artifact
 downloads and the constrained [run report generator](docs/reporting.md)
@@ -177,33 +185,7 @@ same `agent_thinking` events used by Codex and Claude. When a model returns a
 reasoning channel, it is replayed in the next assistant message so Qwen/gpt-oss
 can continue a tool-use turn without losing its reasoning state.
 
-Put one gateway profile in `backend/apis.local.json`:
-
-```json
-{
-  "active_profile": "dgx-gateway",
-  "max_context_tokens": 130000,
-  "api_keys": {
-    "dgx": "EMPTY"
-  },
-  "profiles": [
-    {
-      "id": "dgx-gateway",
-      "label": "DGX local model gateway",
-      "base_url": "http://DGX_HOST:4000/v1",
-      "model": "dgx-auto",
-      "provider_name": "dgx",
-      "wire_api": "chat_completions",
-      "reasoning_effort": "high",
-      "chat_template_kwargs": {
-        "enable_thinking": true,
-        "preserve_thinking": true
-      },
-      "api_key_id": "dgx"
-    }
-  ]
-}
-```
+Configure the DGX gateway as a `[[ai.profiles]]` entry in the private primary `config.toml`; credentials belong in `[ai.api_keys]`. The Settings panel can create and test this profile.
 
 `max_context_tokens` is dashboard-wide (130,000 by default): it applies equally to DGX, GPT-5.6,
 and Claude profiles. The dashboard estimates the complete serialized request
@@ -224,10 +206,7 @@ parser names. Its default maximum context is 262K, but start with 32K or 64K
 and raise it only after measuring free unified memory.
 
 The DGX configuration intentionally starts with one resident model and one
-gateway alias. The versioned `config.example.toml` and the provider code keep
-the existing RKAPI Codex and Claude adapters available; this DGX-only
-`apis.local.json` does not activate those remote profiles. Add them to the
-private file later if you want them in the same profile selector.
+gateway alias. The versioned `config.example.toml` and the provider code keep the existing RKAPI Codex and Claude adapters available as additional profiles in the same primary configuration.
 Adding `gpt-oss-120b` later is a separate deployment decision; it should not be
 treated as an automatic planner/executor pipeline. That would require an
 orchestrator which passes a structured plan to the executor and owns the
@@ -253,33 +232,7 @@ This option is disabled by default so model comparisons remain provider-neutral.
 for Chat Completions and Anthropic profiles. The active strategy is exposed in status and model
 response metrics as `dashboard` or `dashboard+native_responses`.
 
-The browser receives only public profile metadata such as label/model/configured status. It never receives API keys.
-
-Minimal shape of `backend/apis.local.json`:
-
-```json
-{
-  "active_profile": "codex-5-5",
-  "profiles": [
-    {
-      "id": "codex-5-5",
-      "label": "Codex 5.5",
-      "base_url": "https://rkapi.com/v1",
-      "wire_api": "responses",
-      "model": "gpt-5.5",
-      "reasoning_effort": "xhigh",
-      "api_key_id": "codex"
-    }
-  ],
-  "api_keys": {
-    "codex": "..."
-  }
-}
-```
-
-Set `DASHBOARD_APIS_FILE` when the file lives outside the repository. The
-older `DASHBOARD_AI_CONFIG` and `DASHBOARD_AI_AUTH` variables remain available
-for compatibility.
+Ordinary status and chat include only public profile metadata. Settings masks secrets and reveals an individual credential only on an explicit eye-button request.
 
 ## Local Speech Input
 

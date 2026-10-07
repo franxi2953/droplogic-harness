@@ -134,11 +134,17 @@ def terminal_outcome(source: str, state: dict) -> dict | None:
 
 
 class StateEventsMixin:
+    @staticmethod
+    def latest_goal_revision_event(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Return the latest event that can change an active goal's authority."""
+        revision_types = {"goal_set", "goal_updated", "goal_instruction", "user_instruction"}
+        return next((event for event in reversed(events) if event.get("type") in revision_types), None)
+
     def wakeup_goal_is_current(self, run_id: str, goal_event_id: Any) -> bool:
         if goal_event_id is None:
             return True
         events = self.recorder.events_for_run(run_id)
-        latest = next((e for e in reversed(events) if e.get("type") == "goal_set"), {})
+        latest = self.latest_goal_revision_event(events) or {}
         return latest.get("t") == goal_event_id and not any(
             e.get("type") in {"goal_completed", "goal_cleared"} and self._event_time_value(e) > float(goal_event_id)
             for e in events

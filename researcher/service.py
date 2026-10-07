@@ -93,6 +93,22 @@ class Runtime:
                 "permissions": self.config.get("permissions", ["read", "full"]), "default_profile": self.config.get("active_profile"),
                 "default_permission": self.config.get("default_permission", "full")}
 
+    def configure(self, body):
+        """Update credentials for future requests without cancelling a task."""
+        profiles = body.get("profiles")
+        if not isinstance(profiles, list) or any(not isinstance(p, dict) for p in profiles):
+            raise ValueError("profiles must be a list of model profiles")
+        permissions = body.get("permissions", self.config.get("permissions", ["read", "full"]))
+        if not permissions or set(permissions) - {"read", "full"}:
+            raise ValueError("Invalid permissions")
+        selected = {p["id"]: p for p in supported_profiles(profiles)}
+        with self.lock:
+            self.profiles = selected
+            self.config = {**self.config, **{k: body[k] for k in
+                ("active_profile", "default_permission", "request_timeout_seconds") if k in body},
+                "permissions": permissions}
+        return {"ok": True}
+
     def session(self, body):
         run_id = identifier(body["run_id"])
         sid = uuid.uuid4().hex
@@ -369,6 +385,8 @@ def handler(runtime):
                         result = runtime.steer(body)
                     elif url.path == "/goal":
                         result = runtime.update_goal(body)
+                    elif url.path == "/configure":
+                        result = runtime.configure(body)
                     else:
                         raise ValueError("Unknown endpoint")
                 self.respond(200, result)

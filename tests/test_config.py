@@ -161,6 +161,7 @@ external_files_enabled = false
             ai_path.write_text(json.dumps({"anthropic_prompt_cache_enabled": False,
                                            "anthropic_cache_mode": "explicit", "anthropic_cache_ttl": "1h"}),
                                encoding="utf-8")
+            config_path.write_text(json.dumps({"ai": json.loads(ai_path.read_text())}))
             env = {"DASHBOARD_AI_CONFIG": str(ai_path),
                    "DASHBOARD_AI_AUTH": str(Path(temp_dir) / "missing-auth.json")}
             with patch.dict("os.environ", env, clear=True):
@@ -243,8 +244,8 @@ external_files_enabled = false
         self.assertIsNone(config.ai.max_tool_rounds)
 
     def test_dgx_example_uses_one_gateway_model(self) -> None:
-        example_path = Path(__file__).resolve().parents[1] / "backend" / "apis.example.json"
-        example = json.loads(example_path.read_text(encoding="utf-8"))
+        example_path = Path(__file__).resolve().parents[1] / "config.example.toml"
+        example = tomllib.loads(example_path.read_text(encoding="utf-8"))["ai"]
 
         self.assertEqual(example["active_profile"], "gpt-5-6-sol")
         self.assertGreaterEqual(len(example["profiles"]), 1)
@@ -395,6 +396,7 @@ external_files_enabled = false
                 },
                 clear=False,
             ):
+                config_path.write_text(json.dumps({"ai": json.loads(ai_config_path.read_text())}))
                 config = load_config(str(config_path))
 
         self.assertEqual(config.ai.active_profile, "codex-5-6-terra")
@@ -435,6 +437,7 @@ external_files_enabled = false
                 },
                 clear=False,
             ):
+                config_path.write_text(json.dumps({"ai": json.loads(ai_config_path.read_text())}))
                 config = load_config(str(config_path))
 
         self.assertEqual(config.ai.wire_api, "chat_completions")
@@ -485,6 +488,7 @@ external_files_enabled = false
                 },
                 clear=False,
             ):
+                config_path.write_text(json.dumps({"ai": json.loads(ai_config_path.read_text())}))
                 config = load_config(str(config_path))
 
         self.assertEqual(config.ai.max_context_tokens, 100_000)
@@ -493,7 +497,7 @@ external_files_enabled = false
         self.assertEqual(config.ai.max_context_tokens, 100_000)
         self.assertEqual(active_ai_profile_public(config.ai)["max_context_tokens"], 100_000)
 
-    def test_unified_apis_file_is_single_source_for_profiles_and_keys(self) -> None:
+    def test_primary_config_is_single_source_for_profiles_and_keys(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.json"
             config_path.write_text("{}", encoding="utf-8")
@@ -530,6 +534,7 @@ external_files_enabled = false
                 },
                 clear=False,
             ):
+                config_path.write_text(json.dumps({"ai": json.loads(apis_path.read_text())}))
                 config = load_config(str(config_path))
 
         self.assertEqual(config.ai.active_profile, "dgx")

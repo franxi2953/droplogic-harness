@@ -33,6 +33,7 @@ from .context_builder import (
     unwrap_tool_result,
 )
 from .context_memory import fit_context_memory_summary
+from .next_guides import parse_next_guides_text, strip_next_guides_metadata
 
 
 RETRY_PAYLOAD_COMPACT_EVERY = 5
@@ -1060,7 +1061,7 @@ class AiProvider:
             current = options["current_state_provider"]() if options.get("current_state_provider") else {}
             objective = current.get("PENDING_OBJECTIVE") or {}
             waits = current.get("ACTIVE_EVENT_WAITS") or {}
-            visible = re.sub(r"(?im)^\s*NEXT_GUIDES\s*:.*$", "", str(result.get("text") or "")).strip()
+            visible = strip_next_guides_metadata(str(result.get("text") or ""))
             empty = visible in {"", "The model returned no user-facing text."}
             completed = any(successful_goal_completion(call.get("name"), call.get("result")) for call in all_calls)
             explicitly_yielded = bool(last_tool and successful_user_handoff(*last_tool))
@@ -1075,7 +1076,8 @@ class AiProvider:
                             and not waits.get("count") and not waits.get("waits")
                             and not completed and not yielded_wait and not result.get("stopped_reason"))
             if not should_retry:
-                return {**result, "tool_calls": all_calls, "reasoning": all_reasoning,
+                return {**result, "text": strip_next_guides_metadata(str(result.get("text") or "")),
+                        "tool_calls": all_calls, "reasoning": all_reasoning,
                         "semantic_retries": attempt}
             if attempt == 2:
                 raise RuntimeError("Agent ended an active goal without completion, an armed event continuation, "
@@ -1488,7 +1490,7 @@ class AiProvider:
             response_context_meta["persistence_error"] = save_response_context_session(response_session)
 
         return {
-            "text": text,
+            "text": strip_next_guides_metadata(text),
             "reasoning": all_reasoning,
             "tool_calls": tool_calls,
             "pending_tool_calls": pending_calls,
@@ -1721,7 +1723,7 @@ class AiProvider:
             text = "The model returned no user-facing text."
 
         return {
-            "text": text,
+            "text": strip_next_guides_metadata(text),
             "reasoning": all_reasoning,
             "tool_calls": tool_calls,
             "pending_tool_calls": pending_calls,
@@ -1949,7 +1951,7 @@ class AiProvider:
             stopped_reason = "max_tool_rounds" if pending_calls else None
 
         return {
-            "text": text,
+            "text": strip_next_guides_metadata(text),
             "reasoning": all_reasoning,
             "tool_calls": tool_calls,
             "pending_tool_calls": pending_calls,
@@ -2276,7 +2278,7 @@ class AiProvider:
         elif goal_handoff_result is not None:
             text = str(goal_handoff_result.get("question") or "Waiting for user input.")
         return {
-            "text": text or "The model returned no user-facing text.", "reasoning": all_reasoning,
+            "text": strip_next_guides_metadata(text) or "The model returned no user-facing text.", "reasoning": all_reasoning,
             "tool_calls": tool_calls, "pending_tool_calls": pending_calls,
             "stopped_reason": ("waiting_for_user" if goal_handoff_result is not None else
                                "max_tool_rounds" if pending_calls else None), "raw": data,
@@ -4518,9 +4520,6 @@ def extract_reasoning_summary(data: dict[str, Any]) -> list[str]:
     return summaries
 
 
-NEXT_GUIDES_METADATA_PATTERN = re.compile(r"(?im)^\s*NEXT_GUIDES\s*:\s*(\[[^\r\n]*\])\s*$")
-
-
 def next_guides_metadata(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize guide declarations exposed by DGX, Responses, Chat, or Claude."""
     direct_candidates: list[tuple[Any, str]] = []
@@ -4571,21 +4570,16 @@ def next_guides_metadata(data: dict[str, Any]) -> dict[str, Any]:
                         if isinstance(nested, str) and nested.strip():
                             text_candidates.append((nested, source))
     for text, source in text_candidates:
-        matches = NEXT_GUIDES_METADATA_PATTERN.findall(text)
-        if not matches:
+        parsed = parse_next_guides_text(text)
+        if parsed["status"] == "missing":
             continue
-        try:
-            value = json.loads(matches[-1])
-        except json.JSONDecodeError:
+        if parsed["status"] != "valid":
             return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
-        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
-            return {"next_guides": [], "next_guides_status": "invalid", "next_guides_source": source}
-        paths = []
-        for item in value:
-            path = item.strip().replace("\\", "/")
-            if path not in paths:
-                paths.append(path)
-        return {"next_guides": paths, "next_guides_status": "declared", "next_guides_source": source}
+        return {
+            "next_guides": parsed["paths"],
+            "next_guides_status": "declared",
+            "next_guides_source": source,
+        }
     return {"next_guides": [], "next_guides_status": "missing", "next_guides_source": None}
 
 

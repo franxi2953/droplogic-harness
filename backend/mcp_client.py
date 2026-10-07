@@ -60,6 +60,7 @@ class McpStdioClient:
         self.command = command
         self.args = args
         self.env = env or {}
+        self.launch_env: dict[str, str] | None = None
         self.cwd = cwd
         self.errlog_path = errlog_path
         self.run_output_provider = None
@@ -223,6 +224,7 @@ class McpStdioClient:
         try:
             env = os.environ.copy()
             env.update(self.env)
+            self.launch_env = dict(self.env)
             params = StdioServerParameters(
                 command=self.command,
                 args=self.args,

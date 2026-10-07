@@ -2,7 +2,7 @@
 
 Copy `config.example.toml` to `config.toml`. Edit the existing tables rather
 than adding a second `[ai]` or `[speech]` table: TOML rejects duplicate tables.
-Keep credentials in your private file or in environment variables.
+Keep credentials in the private primary `config.toml`; the Dashboard Settings panel masks them in the browser.
 
 | Section | Purpose |
 | --- | --- |
@@ -14,7 +14,33 @@ Keep credentials in your private file or in environment variables.
 | Each `[[ai.profiles]]` | One model: ID, URL, API format and model options |
 | `[mcp]`, `[mcp.env]` | DropLogic process and environment |
 | `[speech]` | Optional voice input |
+| `[protocol_webhook]` | Optional signed protocol progress and handoff notifications |
 | `[researcher]`, `[[researcher.sources]]` | Docker analysis runtime, writable sessions, extra read-only results mounts and allowed permissions; see [Results Analysis](results-analysis.md) |
+
+## Settings in the Dashboard
+
+Open **Tools → Settings** to edit the primary configuration visually. Model
+profiles can be added or removed; API keys, tokens and webhook secrets are
+masked, with explicit show/hide and clear controls. **Save & apply** validates
+settings, writes the primary config atomically and keeps a private
+`.settings-backup`. Credentials never enter run events or model context.
+
+Models, API credentials, webhook notifications and capture destinations apply
+without restarting hardware. An active AI request keeps its original model
+and credentials until it finishes. API tests send a small model request;
+**Send test notification** sends a signed webhook notification explicitly.
+
+New runs use the saved runs folder. Existing runs remain in their original
+folders and remain available in the run catalog. Changes to listener ports,
+MCP launch settings or hardware runtime directories apply on the next explicit
+service start. Live scene readers retain the running MCP's original path.
+Docker mount folders/resources require an explicit container start; its model
+credentials reload live when the analysis service supports `/configure`.
+The save result lists any settings whose application has been deferred.
+
+All APIs and model profiles belong in this main file. Legacy `apis.local.json`,
+`ai_config.local.json` and `ai_auth.local.json` are not loaded. Use
+`COCKPIT_CONFIG` to choose a different primary config location.
 
 ## Multiple profiles and kwargs
 
@@ -28,7 +54,6 @@ The example and migration use unquoted keys and inline kwargs for readability:
 ```toml
 [ai]
 active_profile = "local"
-external_files_enabled = false
 max_context_tokens = 130000
 
 [[ai.profiles]]
@@ -60,13 +85,30 @@ migrator resolves them into profiles and omits the duplicate fields.
 a tighter limit, but cannot increase that ceiling. Cache settings apply to the
 supported API format. Other advanced settings can be omitted to use defaults.
 
+## Protocol progress webhook
+
+Set `[protocol_webhook].enabled = true`, the HTTPS `url`, and optionally
+`secret = "..."` in the private Dashboard configuration alongside the model
+API keys. For shared installations, `secret_env` (default
+`PROTOCOL_WEBHOOK_SECRET`) can provide the secret instead; the value in this file takes precedence. The Dashboard sends
+the raw JSON body with an HMAC-SHA256 `X-Webhook-Signature` and a unique
+`X-Request-ID`. It reports protocol start, major steps, errors/blockers,
+handoffs, and completion. It does not report every low-level hardware action.
+
+The optional `handoff_reminder_seconds` sends one reminder if an operator has
+not answered a user handoff. It never times out or bypasses a protocol-required
+manual action such as reagent injection. A snapshot is sent only when a local
+capture path is explicitly supplied to the notification tool; the image is
+read and encoded in the Dashboard webhook worker and never enters model
+context. Use `visualizer_frame(..., include_base64=false, output_path=...)` to
+create a Matrix or Streamer image before sending it.
+
 ## Existing installations
 
 Discovery order: explicit config/`COCKPIT_CONFIG`, `config.toml`, legacy
 `config.local.json`, then `config.example.toml`. JSON remains readable so an
 existing installation can migrate without losing endpoints or credentials.
-`external_files_enabled = false` disables reading the legacy separate API/key
-configuration files; it does not describe agent filesystem permissions.
+All model URLs, profiles and credentials are read from this primary file. Separate API/key files are no longer supported.
 
 To reformat an existing JSON or TOML config, preserving resolved profiles,
 credentials and output folders, run:

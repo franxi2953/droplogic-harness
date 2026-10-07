@@ -10,6 +10,8 @@ DASHBOARD_CANCEL_EVENT_WAKE_TOOL = "dashboard_cancel_event_wait"
 DASHBOARD_LIST_EVENTS_TOOL = "dashboard_list_events"
 GOAL_USER_INPUT_TOOL = "dashboard_request_user_input"
 REPORT_GENERATE_TOOL = "report_generate_run_report"
+PROTOCOL_NOTIFY_TOOL = "dashboard_send_protocol_update"
+VISUALIZER_CAPTURE_TOOL = "dashboard_capture_visualizer_snapshot"
 
 
 def goal_user_input_tool() -> dict[str, Any]:
@@ -20,7 +22,13 @@ def goal_user_input_tool() -> dict[str, Any]:
             "missing decision or external action prevents safe progress. State the question in the "
             "user's language; the dashboard recognizes the tool result, not keywords in the text. "
             "The goal remains active and the next user message resumes it. Do not call this merely "
-            "because a long operation is running; arm dashboard_wait_for_event for that case."
+            "because a long operation is running; arm dashboard_wait_for_event for that case. "
+            "If the active goal explicitly requests autonomous operation or says not to disturb the "
+            "operator, do not use this for routine extraction, verification, routing, or recoverable "
+            "failures: try the documented recovery ladder and continue. Reserve handoff for an "
+            "explicit operator action required by the active protocol (for example manual reagent "
+            "injection), an immediate safety-critical physical intervention, or irreversible hardware "
+            "risk. Set protocol_step=true only when the protocol explicitly requires that operator step."
         ),
         "inputSchema": {
             "type": "object",
@@ -31,8 +39,59 @@ def goal_user_input_tool() -> dict[str, Any]:
                     "type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 120},
                     "maxItems": 8,
                 },
+                "protocol_step": {
+                    "type": "boolean",
+                    "description": "True only when the active protocol explicitly requires the operator to perform or confirm this step (for example reagent injection).",
+                },
             },
             "required": ["question", "reason"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def protocol_notify_tool() -> dict[str, Any]:
+    return {
+        "name": PROTOCOL_NOTIFY_TOOL,
+        "description": (
+            "Send one concise protocol-progress notification through the configured signed Dashboard "
+            "webhook. Use only at protocol start, after a major step, on an error/blocker, or at final "
+            "completion; never for each low-level hardware action. The image stays outside model context: "
+            "pass a saved local snapshot_path only, never base64. Capture with visualizer_frame using "
+            "include_base64=false first when a Matrix or Streamer image is genuinely useful."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["running", "success", "error", "blocked", "paused", "cancelled"]},
+                "step": {"type": ["integer", "string"]},
+                "total_steps": {"type": ["integer", "string"]},
+                "detail": {"type": "string", "minLength": 1, "maxLength": 500},
+                "snapshot_path": {"type": "string", "maxLength": 1000},
+            },
+            "required": ["status", "step", "total_steps", "detail"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def visualizer_capture_tool() -> dict[str, Any]:
+    return {
+        "name": VISUALIZER_CAPTURE_TOOL,
+        "description": (
+            "Capture a Matrix or Streamer visualizer image for a protocol webhook. The result contains "
+            "only a local path and metadata; image bytes are deliberately not returned to the model. "
+            "Use this only when a progress, error, handoff, or completion notification genuinely benefits "
+            "from a snapshot."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "visualizer": {"type": "string", "enum": ["matrix", "streamer"]},
+                "frame_source": {"type": "string", "enum": ["snapshot", "processed", "raw"]},
+                "image_format": {"type": "string", "enum": ["jpg", "jpeg", "png"]},
+            },
+            "required": ["visualizer"],
             "additionalProperties": False,
         },
     }
