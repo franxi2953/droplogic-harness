@@ -3827,7 +3827,11 @@ function settingsFolderMap(root) {
   };
 }
 function folderInfo(label, description) {
-  return `<button type="button" class="settings-info" title="${escapeHtml(description)}" aria-label="${escapeHtml(label)} information">i</button>`;
+  return `<button type="button" class="settings-info" title="${escapeHtml(description)}" aria-label="${escapeHtml(label)} information">?</button>`;
+}
+function settingsFolderCard(label, description, path, tone = "") {
+  const value = settingValue(path) || "";
+  return `<article class="settings-folder-card ${tone}"><header><strong>${escapeHtml(label)}</strong>${folderInfo(label, description)}</header><code>${escapeHtml(value)}</code><p>${escapeHtml(description)}</p></article>`;
 }
 function settingsPathField(path, label, description, options = {}) {
   return `<label class="settings-field settings-path-field ${options.wide ? "wide" : ""}"><span>${escapeHtml(label)} ${folderInfo(label, description)}</span><input data-setting-path='${escapeHtml(JSON.stringify(path))}' data-setting-kind="string" type="text" value="${escapeHtml(settingValue(path) || "")}" ${options.readOnly ? "readonly" : ""} ${options.disabled ? "disabled" : ""} spellcheck="false"></label>`;
@@ -3886,20 +3890,25 @@ function renderSettings() {
           ${settingInput(["paths","root"], "Root folder", {wide:true})}
           <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
         </section>
-        <section class="settings-section"><h3>Standard folder layout</h3><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location.</p><div class="settings-grid settings-folder-grid">
-          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Run event history, plans, and conversation records.", {readOnly:!manual})}
-          ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
-          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Dashboard service logs and MCP stderr output.", {readOnly:!manual})}
-          ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Hardware runtime logs emitted by DropLogic.", {readOnly:!manual})}
-          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Live scene snapshots and dashboard-only runtime state.", {readOnly:!manual})}
-          ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent runtime state used by the hardware library.", {readOnly:!manual})}
-        </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></section>
+        <section class="settings-section"><h3>Where to find your experiment</h3><p class="settings-note">Start with these folders when reviewing a run. The question marks explain what belongs in each location.</p><div class="settings-folder-cards">
+          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","dashboard","runs"], "important")}
+          ${settingsFolderCard("Captures and visual results", "Camera frames, verification images, and visual artifacts.", ["paths","droplogic","captures"], "important")}
+          ${settingsFolderCard("Persistent recovery state", "Keep this folder. DropLogic uses it to recover the active matrix, plan, and runtime state if the runtime is reset during a run.", ["paths","droplogic","runtime"], "recovery")}
+        </div></section>
+        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and dashboard runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
+          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Experiment results: camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent recovery state. Required for recovery if the DropLogic runtime is reset during a run.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Internal dashboard and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Internal hardware-library logs for diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Internal live scene and dashboard runtime files. These are not experiment results.", {readOnly:!manual})}
+        </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></details></section>
         <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
         <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
-          <details class="settings-collapsible" open><summary>Shared API keys</summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
-          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured</span></summary>${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}<div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
+          <details class="settings-collapsible"><summary>Shared API keys <span class="settings-summary-hint">${Object.keys(c.ai.api_keys || {}).length} configured</span></summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
+          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-profile-list">${profiles.map((p,i)=>`<details class="settings-profile"><summary><span>${escapeHtml(p.label||p.id)}</span><code>${escapeHtml(p.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${i}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div></div></details>`).join("")}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
           <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
           <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
         </section>

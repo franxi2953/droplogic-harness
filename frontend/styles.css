@@ -344,7 +344,7 @@ button:disabled {
   grid-template-rows: 28px 8px minmax(0, 1fr);
 }
 
-.settings-overlay { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 24px; background: rgba(0,0,0,.72); backdrop-filter: blur(9px); }
+.settings-overlay { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 24px; background: rgba(0,0,0,.72); backdrop-filter: blur(9px); }
 .settings-overlay[hidden] { display: none; }
 .settings-panel { width: min(1050px, 96vw); max-height: min(900px, 94vh); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; border: 1px solid rgba(100,210,255,.32); border-radius: 14px; background: #17181d; box-shadow: 0 24px 80px rgba(0,0,0,.55); }
 .settings-header, .settings-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); }
@@ -368,6 +368,13 @@ button:disabled {
 .settings-folder-grid .settings-field input[readonly] { color:#b9c5cc; background:#0d0f13; }
 .settings-folder-grid .settings-field input:disabled { opacity:.7; }
 .settings-path-note { margin:0; }
+.settings-folder-cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+.settings-folder-card { min-width:0; display:grid; gap:7px; padding:12px; border:1px solid rgba(255,255,255,.1); border-radius:9px; background:rgba(255,255,255,.025); }
+.settings-folder-card.important { border-color:rgba(100,210,255,.34); background:linear-gradient(145deg,rgba(100,210,255,.11),rgba(255,255,255,.025)); }
+.settings-folder-card.recovery { border-color:rgba(156,244,213,.38); background:linear-gradient(145deg,rgba(156,244,213,.1),rgba(255,255,255,.025)); }
+.settings-folder-card header { display:flex; align-items:center; gap:6px; color:var(--text); font-size:12px; }
+.settings-folder-card code { overflow:hidden; color:#c7e9f5; font:11px ui-monospace,monospace; text-overflow:ellipsis; white-space:nowrap; }
+.settings-folder-card p { margin:0; color:var(--muted); font-size:10px; line-height:1.45; }
 .settings-summary-hint { float:right; color:var(--muted); font-size:10px; font-weight:400; }
 .settings-collapsible { border:1px solid var(--line); border-radius:8px; padding:10px; }
 .settings-collapsible > summary { padding:0; color:var(--text); font-weight:600; }
@@ -381,7 +388,12 @@ button:disabled {
 .settings-field input, .settings-field select { width:100%; min-height:32px; border:1px solid var(--line); border-radius:6px; padding:6px 8px; color:var(--text); background:#101115; }
 .settings-secret { display:grid; grid-template-columns:1fr auto auto; gap:5px; }
 .settings-secret button { width:34px; border:1px solid var(--line); border-radius:6px; color:var(--muted); background:#22242a; cursor:pointer; }
+.settings-profile-list { display:grid; gap:8px; }
 .settings-profile { border:1px solid rgba(100,210,255,.16); border-radius:8px; padding:10px; display:grid; gap:8px; }
+.settings-profile > summary { display:flex; align-items:center; justify-content:space-between; gap:10px; color:var(--text); font-size:12px; cursor:pointer; }
+.settings-profile > summary code { color:var(--muted); font:10px ui-monospace,monospace; }
+.settings-profile-body { display:grid; gap:8px; }
+.settings-profile-actions { justify-content:flex-end; }
 .settings-profile-title { display:flex; justify-content:space-between; color:var(--text); font-size:12px; }
 .settings-actions { display:flex; gap:7px; align-items:center; }
 .settings-actions button, .settings-footer button { border:1px solid var(--line); border-radius:6px; padding:7px 11px; color:var(--text); background:#25272d; cursor:pointer; }
@@ -395,6 +407,7 @@ button:disabled {
 .settings-section summary { cursor:pointer; padding:4px 0 10px; }
 .settings-test-result { font-size:11px; }
 .settings-actions button:disabled, .settings-footer button:disabled { opacity:.5; cursor:wait; }
+@media (max-width:850px) { .settings-folder-cards { grid-template-columns:1fr; } }
 @media (max-width:700px) { .settings-overlay { padding:8px; } .settings-header,.settings-footer { padding:12px; } .settings-form { padding:12px; } .settings-tabs { top:-12px; overflow:auto; } .settings-tab { flex:0 0 auto; } .settings-hero { grid-template-columns:1fr; } }
 
 .layout-collapse-streamer .visual-grid {
@@ -5329,7 +5342,9 @@ pre {
 .matrix-initialization-overlay {
   position: absolute;
   inset: 0;
-  z-index: 100;
+  /* Settings, calibration, and other dialogs must remain usable while
+     BoxMini initialization is in progress. */
+  z-index: 20;
   background: rgba(36, 42, 49, 0.16);
   display: grid;
   place-items: center;
