@@ -18,9 +18,9 @@ def goal_user_input_tool() -> dict[str, Any]:
     return {
         "name": GOAL_USER_INPUT_TOOL,
         "description": (
-            "Dashboard orchestration: explicitly hand an active goal to the user when a specific "
+            "Harness orchestration: explicitly hand an active goal to the user when a specific "
             "missing decision or external action prevents safe progress. State the question in the "
-            "user's language; the dashboard recognizes the tool result, not keywords in the text. "
+            "user's language; the harness recognizes the tool result, not keywords in the text. "
             "The goal remains active and the next user message resumes it. Do not call this merely "
             "because a long operation is running; arm dashboard_wait_for_event for that case. "
             "If the active goal explicitly requests autonomous operation or says not to disturb the "
@@ -54,7 +54,7 @@ def protocol_notify_tool() -> dict[str, Any]:
     return {
         "name": PROTOCOL_NOTIFY_TOOL,
         "description": (
-            "Send one concise protocol-progress notification through the configured signed Dashboard "
+            "Send one concise protocol-progress notification through the configured signed Harness "
             "webhook. Use only at protocol start, after a major step, on an error/blocker, or at final "
             "completion; never for each low-level hardware action. Automatic event forwarding is off by "
             "default, so this explicit tool is the normal way to notify an operator. The image stays outside model context: "
@@ -98,7 +98,7 @@ def visualizer_capture_tool() -> dict[str, Any]:
     }
 
 
-# Authoritative event names that the dashboard actually records and can route
+# Authoritative event names that the harness actually records and can route
 # through ``dashboard_wait_for_event``.  Keep this catalog conservative: an
 # event must not be advertised merely because a similarly named field exists
 # inside an MCP result.
@@ -145,7 +145,7 @@ DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
     "mcp_tool_result": {
         "category": "tool",
         "description": (
-            "A concrete MCP tool call returned. This is emitted only for a call the dashboard made; "
+            "A concrete MCP tool call returned. This is emitted only for a call the harness made; "
             "it does not independently monitor a background operation after the agent round ends."
         ),
         "producer": "dashboard MCP tool wrapper",
@@ -163,7 +163,7 @@ DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
     },
     "matrix_waypoint_plan_result": {
         "category": "planning",
-        "description": "A waypoint plan requested from the dashboard UI completed.",
+        "description": "A waypoint plan requested from the harness UI completed.",
         "producer": "dashboard matrix planner",
         "filter_fields": ["ok", "mode"],
         "terminal": True,
@@ -171,7 +171,7 @@ DASHBOARD_EVENT_CATALOG: dict[str, dict[str, Any]] = {
     },
     "matrix_selection_plan_result": {
         "category": "planning",
-        "description": "A matrix-selection plan requested from the dashboard UI completed.",
+        "description": "A matrix-selection plan requested from the harness UI completed.",
         "producer": "dashboard matrix planner",
         "filter_fields": ["ok", "mode"],
         "terminal": True,
@@ -263,7 +263,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
         {
             "name": DASHBOARD_LIST_EVENTS_TOOL,
             "description": (
-                "Dashboard orchestration: list the authoritative event names that can be used with "
+                "Harness orchestration: list the authoritative event names that can be used with "
                 "dashboard_wait_for_event, including descriptions and supported exact-match filter fields. "
                 "The result also lists every active wait in the current run. Call this before arming a wait when "
                 "the exact event name is not already known, and never invent names or duplicate an active wait."
@@ -286,8 +286,8 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
         {
             "name": DASHBOARD_EVENT_WAKE_TOOL,
             "description": (
-                "Dashboard orchestration: arm a background continuation for a future recorded event. "
-                "This returns immediately; when a matching event occurs the dashboard queues a new agent turn "
+                "Harness orchestration: arm a background continuation for a future recorded event. "
+                "This returns immediately; when a matching event occurs the harness queues a new agent turn "
                 "with the current state and the event. It works with an active goal, a completed goal, or no goal "
                 "for one-off requests. A completed goal does not cancel an explicitly armed wait. Use this after starting a background routine "
                 "or wait, and do not claim completion merely because the wakeup was armed. Event names must come "
@@ -317,7 +317,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                             "path": {"type": "string", "description": "For source=state only: dotted MCP state path, e.g. temperature.current."},
                         },
                         "required": ["source"], "additionalProperties": False,
-                        "description": "Start/join a read-only state observer. Use event_types=[state_changed] and optional conditions. Dashboard polls hardware without model inference, binds the operation_id automatically and also wakes on observer failure or timeout.",
+                        "description": "Start/join a read-only state observer. Use event_types=[state_changed] and optional conditions. Harness polls hardware without model inference, binds the operation_id automatically and also wakes on observer failure or timeout.",
                     },
                     "conditions": {
                         "type": "array", "maxItems": 10,
@@ -358,7 +358,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
         {
             "name": DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
             "description": (
-                "Dashboard orchestration: cancel an event-wakeup subscription previously returned by "
+                "Harness orchestration: cancel an event-wakeup subscription previously returned by "
                 "dashboard_wait_for_event. This does not affect hardware or an already running agent turn."
             ),
             "inputSchema": {
@@ -378,7 +378,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
 
 
 def report_tools() -> list[dict[str, Any]]:
-    """Dashboard-local, non-hardware report operation.
+    """Harness-local, non-hardware report operation.
 
     This deterministic operation creates report artifacts without exposing a
     general-purpose shell to the hardware agent.

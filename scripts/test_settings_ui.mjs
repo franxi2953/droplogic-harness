@@ -41,8 +41,8 @@ const errors=[]; page.on('pageerror', error=>errors.push(String(error)));
 const input = (path) => page.locator(`[data-setting-path='${JSON.stringify(path)}']`);
 try {
   const deadline=Date.now()+12000;
-  while (!startup.includes('DropLogic Dashboard:') && Date.now()<deadline && server.exitCode==null) await new Promise(r=>setTimeout(r,100));
-  assert.ok(startup.includes('DropLogic Dashboard:'),startup);
+  while (!startup.includes('DropLogic Harness:') && Date.now()<deadline && server.exitCode==null) await new Promise(r=>setTimeout(r,100));
+  assert.ok(startup.includes('DropLogic Harness:'),startup);
   await page.goto('http://127.0.0.1:18887/',{waitUntil:'domcontentloaded'});
   await page.locator('.menu-category').filter({hasText:'Tools'}).locator('summary').click();
   await page.locator('#settingsBtn').click();

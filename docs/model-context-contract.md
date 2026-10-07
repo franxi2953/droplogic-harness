@@ -37,7 +37,7 @@ positions and statuses supersede older snapshots.
    - Tool results are evidence; a successful planning call is not proof of execution.
 3. `PENDING_OBJECTIVE`
    - The active dashboard goal, or the current user request when no goal exists.
-   - The goal remains the completion criterion until the dashboard records it as
+   - The goal remains the completion criterion until the harness records it as
      complete or clears it.
    - The full active text is sent once in the leading `ACTIVE_GOAL` section (or
      `CURRENT_USER_REQUEST` for a one-off request); `PENDING_OBJECTIVE` carries
@@ -51,7 +51,7 @@ positions and statuses supersede older snapshots.
 
 ## Long-term memory
 
-`LONG_TERM_MEMORY` is a small persistent block shared by all Dashboard runs.
+`LONG_TERM_MEMORY` is a small persistent block shared by all Harness runs.
 It is reserved for durable, high-value facts such as confirmed calculations,
 operator decisions, and stable constraints. The agent must keep notes to a few
 factual lines and must not store live state, plans, routine observations,
@@ -68,7 +68,7 @@ every `COMPLETED_STEPS` entry. The current-state ledger contains only timestampe
 confirmed calls with bounded arguments/outcomes. This avoids carrying pre-action
 reasoning and obsolete machine descriptions into the authoritative state block.
 
-There is no separate unbounded gateway memory in the dashboard. The full event
+There is no separate unbounded gateway memory in the harness. The full event
 log remains in `events.jsonl`, while the ledger is rebuilt from that run's
 events and therefore resets when a new dashboard run starts.
 

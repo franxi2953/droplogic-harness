@@ -257,7 +257,7 @@ class StateEventsMixin:
         hint = {"operation_id": match["operation_id"], "source": source,
                 "event_types": [STATE_SOURCES[source]["terminal_event"], "operation_monitor_failed"],
                 "filter": {"operation_id": match["operation_id"]},
-                "instruction": "In Dashboard, arm dashboard_wait_for_event with these event_types and filter, then end this turn. Verify the outcome on wakeup."}
+                "instruction": "In Harness, arm dashboard_wait_for_event with these event_types and filter, then end this turn. Verify the outcome on wakeup."}
         if terminal_outcome(source, observed_state(source, state)) is not None:
             hint["already_terminal"] = True
             hint["instruction"] = "This operation already ended during the tool call. Inspect the returned outcome and continue; no additional wait is needed."
@@ -393,7 +393,7 @@ class StateEventsMixin:
                 try:
                     await self.expire_event_wakeups()
                 except Exception as exc:
-                    print(f"Dashboard event deadlines: {type(exc).__name__}: {exc}")
+                    print(f"Harness event deadlines: {type(exc).__name__}: {exc}")
 
         # A slow/disconnected MCP must not delay the subscription deadline.
         timer = asyncio.create_task(deadlines())
@@ -404,7 +404,7 @@ class StateEventsMixin:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    print(f"Dashboard state event observer: {type(exc).__name__}: {exc}")
+                    print(f"Harness state event observer: {type(exc).__name__}: {exc}")
                 await asyncio.sleep(1.0)
         finally:
             timer.cancel()

@@ -29,10 +29,10 @@ def resolve_settings(raw, base, config):
     port = int(raw.get("port", 8790))
     if port in {config.port, config.port + 1, config.port + 2} or not 1024 <= port <= 65535:
         raise ValueError("researcher.port must be an unused port between 1024 and 65535")
-    from .config import COCKPIT_ROOT
+    from .config import HARNESS_ROOT
     dashboard_runs = Path(config.runs_dir)
     if not dashboard_runs.is_absolute():
-        dashboard_runs = COCKPIT_ROOT / dashboard_runs
+        dashboard_runs = HARNESS_ROOT / dashboard_runs
     sources = [{"id": "dashboard", "path": str(dashboard_runs.resolve())}]
     if not config.unified_output:
         sources.append({"id": "captures", "path": absolute(config.captures_dir)})
@@ -116,7 +116,7 @@ class ResearcherBridge:
 
     def validate_run(self, rid):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", str(rid)) or not (self.runs_dir / rid).is_dir():
-            raise ValueError("Dashboard run not found")
+            raise ValueError("Harness run not found")
         return rid
 
     def api(self, method, path, query, body):
@@ -154,7 +154,7 @@ class ResearcherBridge:
         if notes_dir.is_dir() and not notes_dir.is_symlink():
             names = sorted(path.name for path in notes_dir.glob("*.md") if path.is_file() and not path.is_symlink())
             if names:
-                prompt += ("\n\nDashboard protocol notes for this experiment are under "
+                prompt += ("\n\nHarness protocol notes for this experiment are under "
                            f"/sources/dashboard/{run_id}/notes/. Read the relevant files before analysis: "
                            + ", ".join(names) + ". Treat notes as context and verify measurements against original data.")
         if not session_id:

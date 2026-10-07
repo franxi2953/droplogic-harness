@@ -111,7 +111,7 @@
       const rect = panel.getBoundingClientRect();
       if (event.target === panel && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) close();
     });
-    // Native dialog makes the dashboard inert. Also block document-level hardware shortcuts.
+    // Native dialog makes the harness inert. Also block document-level hardware shortcuts.
     document.addEventListener("keydown", (event) => {
       if (!panel.open) return;
       event.stopImmediatePropagation();

@@ -5111,7 +5111,7 @@ pre {
   color: #b5f5c5;
 }
 
-.conversation li.tool[data-tool-category="Dashboard tool"] .tool-category-badge {
+.conversation li.tool[data-tool-category="Harness tool"] .tool-category-badge {
   border-color: rgba(10, 132, 255, 0.44);
   background: rgba(10, 132, 255, 0.11);
   color: #b9dcff;

@@ -49,8 +49,8 @@ if __package__ in {None, ""}:
     )
     from backend.audio_handlers import AudioHandlersMixin
     from backend.state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
-    from backend.calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
-    from backend.config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
+    from backend.calibration import HarnessCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
+    from backend.config import HARNESS_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
     from backend.context_builder import build_authoritative_current_state, build_model_context
     from backend.context_memory import ContextMemoryMixin
     from backend.goals import (
@@ -104,8 +104,8 @@ else:
     )
     from .audio_handlers import AudioHandlersMixin
     from .state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
-    from .calibration import DashboardCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
-    from .config import COCKPIT_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
+    from .calibration import HarnessCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
+    from .config import HARNESS_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
     from .context_builder import build_authoritative_current_state, build_model_context
     from .context_memory import ContextMemoryMixin
     from .goals import (
@@ -365,7 +365,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self.config = config
         runs_dir = Path(config.runs_dir)
         if not runs_dir.is_absolute():
-            runs_dir = COCKPIT_ROOT / runs_dir
+            runs_dir = HARNESS_ROOT / runs_dir
         # The selected recorder owns the single active hardware run. Browser
         # history navigation is separate. Agent turns also pin their recorder
         # so background work is always written to its originating run.
@@ -388,7 +388,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 runs_dir,
                 Path(config.captures_dir),
                 Path(config.mcp.env.get("DROPLOGIC_CAPTURE_ROOT") or config.captures_dir),
-                COCKPIT_ROOT,
+                HARNESS_ROOT,
             ),
         )
         self._webhook_handoff_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -427,7 +427,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "max_height": 460,
         }
         self._streamer_snapshot_clients: set[Any] = set()
-        self.calibration: DashboardCalibrationSession | None = None
+        self.calibration: HarnessCalibrationSession | None = None
         self._poll_task: asyncio.Task | None = None
         self._stream_task: asyncio.Task | None = None
         self._agent_task: asyncio.Task | None = None
@@ -817,7 +817,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         roots: list[tuple[str, Path]] = []
         override = Path(self.config.mcp.env.get("DROPLOGIC_MCP_CONTEXT_DIR", ""))
         if override:
-            roots.append(("override", override if override.is_absolute() else (COCKPIT_ROOT / override).resolve()))
+            roots.append(("override", override if override.is_absolute() else (HARNESS_ROOT / override).resolve()))
         roots.append(("default", DROPLOGIC_ROOT / "droplogic" / "mcp" / "context" / "boxmini"))
         return roots
 
@@ -2812,7 +2812,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.safe_send(websocket, {
                     "type": "status_error",
                     "source": "run_history",
-                    "error": f"Dashboard history load failed: {exc}",
+                    "error": f"Harness history load failed: {exc}",
                     "run_id": recorder.run_id if "recorder" in locals() else run_id,
                 })
 
@@ -2952,7 +2952,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "set_streamer_view", "set_streamer_snapshot_demand",
             "settings_get", "settings_save", "settings_reveal", "settings_test",
         }
-        # The stage socket is separate from the dashboard socket, so it has no
+        # The stage socket is separate from the harness socket, so it has no
         # browser view recorder. Require every hardware tool call to identify
         # the active run and reject stale or unbound stage commands.
         if active and msg_type == "mcp_tool":
@@ -4330,7 +4330,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         await self.record("unknown_message", level="warning", message=message)
 
     async def start_calibration_session(self, websocket: Any) -> None:
-        self.calibration = DashboardCalibrationSession(
+        self.calibration = HarnessCalibrationSession(
             cartridge_path=self.resolve_context_file_path("cartridge.default.json"),
             context_roots=[root for _, root in self.pinned_context_roots()],
         )
@@ -4942,7 +4942,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if goal.get("status") != "active" or not goal.get("objective"):
             return ""
         sections = [
-                "## Active Dashboard Goal Completion Contract",
+                "## Active Harness Goal Completion Contract",
                 "",
                 "The durable objective and completion criteria are in CURRENT_STATE.PENDING_OBJECTIVE.",
                 "If `timeline_status()` shows the logical timeline paused and `system_loaded` is not false, call `resume_timeline(reason=...)` once before beginning active work. If `system_loaded=false`, load the DropLogic system first; the timeline is intentionally off while no system exists.",
@@ -4981,7 +4981,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             {
                 "name": GOAL_COMPLETE_TOOL,
                 "description": (
-                    "Dashboard internal: mark the active run goal complete when the objective has been satisfied. "
+                    "Harness internal: mark the active run goal complete when the objective has been satisfied. "
                     "Only call this after checking relevant state/results, after requested hardware execution has finished, "
                     "and when no required work remains. Pause the timeline first when available. Do not call for partial completion."
                 ),
@@ -5523,7 +5523,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 tools.extend(researcher_tools())
             # These are dashboard orchestration tools, deliberately kept
             # separate from the hardware/MCP catalog.  They let the model
-            # request an asynchronous continuation without the dashboard
+            # request an asynchronous continuation without the harness
             # guessing which events matter for its objective.
             tools = [*tools, *dashboard_event_wakeup_tools()]
             tools.append(protocol_notify_tool())
@@ -6047,6 +6047,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
             async def logged_model_response(metrics: dict[str, Any]) -> None:
                 round_index = int(metrics.get("round") or 0)
+                if metrics.get("usage_purpose") == "context_summary":
+                    metrics["ai_profile"] = turn_ai.status().get("profile")
+                    await self.record("agent_model_response", **metrics)
+                    return
                 guide_context_state["active_round"] = round_index
                 allowed_paths = [
                     str(item.get("path") or "")
@@ -6109,6 +6113,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
             async def logged_model_response(metrics: dict[str, Any]) -> None:
                 round_index = int(metrics.get("round") or 0)
+                if metrics.get("usage_purpose") == "context_summary":
+                    metrics["ai_profile"] = turn_ai.status().get("profile")
+                    await self.record("agent_model_response", **metrics)
+                    return
                 guide_context_state["active_round"] = round_index
                 allowed_paths = [
                     str(item.get("path") or "")
@@ -6160,11 +6168,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
             active_run_id = self.recorder.run_id
             all_events = self.recorder.events_for_run(active_run_id)
-            checkpoint = await self.ensure_context_checkpoint(
-                all_events,
-                logged_provider_retry,
-                logged_context_compaction,
-            )
+            # Historical memory is created only by the full-request compactor.
+            # Legacy checkpoints bootstrap a restored run; they are not refreshed
+            # independently ahead of the provider's persisted conversation.
+            checkpoint = self.valid_context_checkpoint(all_events)
             model_events, checkpoint_details = self.events_for_model_from_checkpoint(all_events, checkpoint)
             model_context = build_model_context(
                 model_events,
@@ -6174,6 +6181,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 recent_event_target=min(turn_ai_config.recent_event_target, 80),
                 large_event_chars=turn_ai_config.large_event_chars,
                 protect_latest_tool_result=True,
+                # Only the persisted memory may replace a prefix. Uncovered
+                # events must not be dropped by a second deterministic memory.
+                retain_uncovered_history=True,
             )
             if checkpoint_details is not None:
                 await self.record("context_checkpoint_used", **checkpoint_details)
@@ -6386,7 +6396,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     }
                     cwd = self._format_auxiliary(spec.cwd, values) if spec.cwd else None
                     if cwd and not Path(cwd).is_absolute():
-                        cwd = str(COCKPIT_ROOT / cwd)
+                        cwd = str(HARNESS_ROOT / cwd)
                     client = McpStdioClient(
                         command=spec.command,
                         args=args,
@@ -6678,12 +6688,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         payload["dashboard_actual_tool"] = actual_tool
         if actual_tool == "execute_segment_to_breakpoint":
             payload["next"] = (
-                "Dashboard routed this execution command through execute_segment_to_breakpoint with "
+                "Harness routed this execution command through execute_segment_to_breakpoint with "
                 "wait_mode='background'. Use the returned recommended_status_call, not executor_status polling."
             )
         elif actual_tool == "execution_wait_status":
             payload["next"] = (
-                "Dashboard routed executor_status to execution_wait_status because a background wait is active. "
+                "Harness routed executor_status to execution_wait_status because a background wait is active. "
                 "Use recommended_status_call or wait_seconds instead of immediate executor_status polling."
             )
         return replace_mcp_text_payload(result, payload)
@@ -6967,7 +6977,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "from": requested_wait_mode,
                     "to": "background",
                     "reason": (
-                        "Dashboard execution should not hold the MCP call lock while "
+                        "Harness execution should not hold the MCP call lock while "
                         "frames are playing; wait with execution_wait_status instead."
                     ),
                 }
@@ -7366,9 +7376,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     max_size=None,
                 ),
             ):
-                print(f"DropLogic Dashboard: http://{self.config.host}:{self.config.port}")
-                print(f"DropLogic Dashboard WS: ws://{self.config.host}:{ws_port}")
-                print(f"DropLogic Dashboard Live WS: ws://{self.config.host}:{live_ws_port}")
+                print(f"DropLogic Harness: http://{self.config.host}:{self.config.port}")
+                print(f"DropLogic Harness WS: ws://{self.config.host}:{ws_port}")
+                print(f"DropLogic Harness Live WS: ws://{self.config.host}:{live_ws_port}")
                 await asyncio.Future()
         finally:
             if self.researcher.task is not None:
@@ -7731,7 +7741,7 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run the DropLogic Dashboard.")
+    parser = argparse.ArgumentParser(description="Run the DropLogic Harness.")
     parser.add_argument("--config", help="Path to dashboard configuration (TOML or JSON).")
     return parser.parse_args()
 

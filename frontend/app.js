@@ -2,7 +2,8 @@ const MATRIX_VIEW_STORAGE_KEY = "droplogic.matrixView.v1";
 const MATRIX_SCENE_STORAGE_KEY = "droplogic.matrixScene.v1";
 const STREAMER_VIEW_STORAGE_KEY = "droplogic.streamerView.v1";
 const STREAMER_LEVELS_STORAGE_KEY = "droplogic.streamerLevels.v1";
-const DASHBOARD_LAYOUT_STORAGE_KEY = "droplogic.dashboardLayout.v1";
+const HARNESS_LAYOUT_STORAGE_KEY = "droplogic.harnessLayout.v1";
+const LEGACY_DASHBOARD_LAYOUT_STORAGE_KEY = "droplogic.dashboardLayout.v1";
 const TEMPERATURE_HISTORY_STORAGE_PREFIX = "droplogic.temperatureHistory.v1.";
 const TIMELINE_MIN_VISIBLE_SECONDS = 1;
 const TIMELINE_RANGE_MIN_HANDLE_GAP_PX = 14;
@@ -599,7 +600,7 @@ function saveStreamerView() {
 
 function restoreDashboardLayout() {
   try {
-    const raw = window.localStorage?.getItem(DASHBOARD_LAYOUT_STORAGE_KEY);
+    const raw = window.localStorage?.getItem(HARNESS_LAYOUT_STORAGE_KEY) || window.localStorage?.getItem(LEGACY_DASHBOARD_LAYOUT_STORAGE_KEY);
     if (!raw) return;
     const saved = JSON.parse(raw);
     if (!saved || typeof saved !== "object") return;
@@ -614,14 +615,14 @@ function restoreDashboardLayout() {
     if (Number.isFinite(bottomHeight)) state.layout.bottomHeight = clamp(bottomHeight, 96, 520);
     if (Number.isFinite(streamerRatio)) state.layout.streamerRatio = clamp(streamerRatio, 0.18, 0.82);
   } catch {
-    // Layout persistence should never block the dashboard.
+    // Layout persistence should never block the harness.
   }
 }
 
 function saveDashboardLayout() {
   try {
     window.localStorage?.setItem(
-      DASHBOARD_LAYOUT_STORAGE_KEY,
+      HARNESS_LAYOUT_STORAGE_KEY,
       JSON.stringify({
         collapsed: state.layout.collapsed,
         chatWidth: state.layout.chatWidth,
@@ -1550,7 +1551,7 @@ function syncSpeechConfig(speech) {
 }
 
 function render() {
-  window.ResultsAnalysis?.setDashboardModel(state.status?.ai?.active_profile || "");
+  window.ResultsAnalysis?.setHarnessModel(state.status?.ai?.active_profile || "");
   window.ResultsAnalysis?.setRun(state.selectedRunId || state.status?.run_id || "");
   setText("runId", state.status?.run_id || "-");
   setText("runIdAdvanced", state.status?.run_id || "-");
@@ -2404,7 +2405,7 @@ function toggleGoalPaused() {
 function toolConversationCategory(event) {
   const via = String(event?.via || event?.tool_invocation_origin || "").toLowerCase();
   if (event?.type === "dashboard_tool_call" || event?.type === "dashboard_tool_result" || via.includes("dashboard")) {
-    return via.includes("user") ? "User tool" : "Dashboard tool";
+    return via.includes("user") ? "User tool" : "Harness tool";
   }
   if (via === "agent" || via.includes("model") || via.includes("qwen") || via.includes("claude")) return "Agent tool";
   if (via.includes("proxy")) return "MCP proxy tool";
@@ -3820,14 +3821,14 @@ function inferSettingsRoot(paths = {}) {
   if (explicit) return explicit;
   const captures = String(paths.droplogic?.captures || "").trim();
   if (captures) return captures.replace(/[\\/]captures[\\/]?$/i, "");
-  const runs = String(paths.dashboard?.runs || "").trim();
+  const runs = String(paths.harness?.runs || paths.dashboard?.runs || "").trim();
   return runs.replace(/[\\/]Experiments[\\/]?$/i, "") || "";
 }
 function settingsFolderMap(root) {
   return {
     dashboardRuns: settingsPathJoin(root, "Experiments"),
-    dashboardLogs: settingsPathJoin(root, "Logs/Dashboard"),
-    dashboardRuntime: settingsPathJoin(root, "Runtime/Dashboard"),
+    dashboardLogs: settingsPathJoin(root, "Logs/Harness"),
+    dashboardRuntime: settingsPathJoin(root, "Runtime/Harness"),
     droplogicCaptures: settingsPathJoin(root, "Captures"),
     droplogicLogs: settingsPathJoin(root, "Logs/DropLogic"),
     droplogicRuntime: settingsPathJoin(root, "Runtime/DropLogic"),
@@ -3851,12 +3852,13 @@ function syncDerivedSettingsPaths() {
   const map = settingsFolderMap(root);
   const paths = state.settings.config.paths ||= {};
   paths.root = root;
-  paths.dashboard ||= {};
+  paths.harness = {...(paths.dashboard || {}), ...(paths.harness || {})};
+  paths.dashboard = paths.harness;
   paths.droplogic ||= {};
   const values = {
-    '["paths","dashboard","runs"]': map.dashboardRuns,
-    '["paths","dashboard","logs"]': map.dashboardLogs,
-    '["paths","dashboard","runtime"]': map.dashboardRuntime,
+    '["paths","harness","runs"]': map.dashboardRuns,
+    '["paths","harness","logs"]': map.dashboardLogs,
+    '["paths","harness","runtime"]': map.dashboardRuntime,
     '["paths","droplogic","captures"]': map.droplogicCaptures,
     '["paths","droplogic","logs"]': map.droplogicLogs,
     '["paths","droplogic","runtime"]': map.droplogicRuntime,
@@ -3865,9 +3867,9 @@ function syncDerivedSettingsPaths() {
     const input = form.querySelector(`[data-setting-path='${encoded}']`);
     if (input) input.value = value;
   }
-  paths.dashboard.runs = map.dashboardRuns;
-  paths.dashboard.logs = map.dashboardLogs;
-  paths.dashboard.runtime = map.dashboardRuntime;
+  paths.harness.runs = map.dashboardRuns;
+  paths.harness.logs = map.dashboardLogs;
+  paths.harness.runtime = map.dashboardRuntime;
   paths.droplogic.captures = map.droplogicCaptures;
   paths.droplogic.logs = map.droplogicLogs;
   paths.droplogic.runtime = map.droplogicRuntime;
@@ -3898,19 +3900,19 @@ function renderSettings() {
           <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
         </section>
         <section class="settings-section"><h3>Where to find your experiment</h3><p class="settings-note">Start with these folders when reviewing a run. The question marks explain what belongs in each location.</p><div class="settings-folder-cards">
-          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","dashboard","runs"], "important")}
+          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","harness","runs"], "important")}
           ${settingsFolderCard("Captures and visual results", "Camera frames, verification images, and visual artifacts.", ["paths","droplogic","captures"], "important")}
           ${settingsFolderCard("Persistent recovery state", "Keep this folder. DropLogic uses it to recover the active matrix, plan, and runtime state if the runtime is reset during a run.", ["paths","droplogic","runtime"], "recovery")}
         </div></section>
         <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and dashboard runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
-          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
+          ${settingsPathField(["paths","harness","runs"], "Harness experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Experiment results: camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent recovery state. Required for recovery if the DropLogic runtime is reset during a run.", {readOnly:!manual})}
-          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Internal dashboard and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","harness","logs"], "Harness logs", "Internal Harness and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Internal hardware-library logs for diagnostics. These are not experiment results.", {readOnly:!manual})}
-          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Internal live scene and dashboard runtime files. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","harness","runtime"], "Harness runtime", "Internal live scene and Harness runtime files. These are not experiment results.", {readOnly:!manual})}
         </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></details></section>
-        <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
+        <section class="settings-section"><details open><summary>Harness network</summary><div class="settings-grid">${settingInput(["host"], "Harness host")}${settingInput(["port"], "Harness port")}</div><p class="settings-note">Host and port apply on the next explicit Harness start.</p></details></section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
         <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
@@ -4776,7 +4778,7 @@ function connect() {
     state.wsLastMessageAt = 0;
     state.wsLastHeartbeatAt = 0;
     state.audio.transcribing = false;
-    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the dashboard reconnects."); }
+    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the harness reconnects."); }
     updateAudioUi();
     appendEvent({ ts: new Date().toISOString(), type: "ui_disconnected", level: "warning" });
     setTimeout(connect, 1000);
@@ -6960,7 +6962,7 @@ function contextDisplayLabel(key) {
 
 function renderInstructionSections(text, parent) {
   const value = String(text || "").trim();
-  const matches = [...value.matchAll(/^(?:###\s+[^\n]+\.(?:md|json)(?:\s+[^\n]*)?|## Active Dashboard Goal Completion Contract|# Turn-Scoped Detailed Guide Expansions)$/gm)];
+  const matches = [...value.matchAll(/^(?:###\s+[^\n]+\.(?:md|json)(?:\s+[^\n]*)?|## Active (?:Harness|Dashboard) Goal Completion Contract|# Turn-Scoped Detailed Guide Expansions)$/gm)];
   if (!matches.length) {
     renderContextValue(value, parent, 0, "instructions");
     return;
@@ -6973,7 +6975,7 @@ function renderInstructionSections(text, parent) {
     details.className = "context-instruction-section";
     details.open = true;
     const summary = document.createElement("summary");
-    summary.textContent = "Dashboard instructions and pinned context";
+    summary.textContent = "Harness instructions and pinned context";
     const body = document.createElement("div");
     body.className = "context-instruction-body";
     body.textContent = preface;
@@ -9160,7 +9162,7 @@ function toggleLogicalTimeline() {
   const scene = state.live?.scene?.result || state.live?.scene;
   const paused = Boolean(timelineControlStatus(scene)?.paused);
   callTimelineExecutionTool(paused ? "resume_timeline" : "pause_timeline", {
-    reason: paused ? "Dashboard user resumed recording" : "Dashboard user stopped recording",
+    reason: paused ? "Harness user resumed recording" : "Harness user stopped recording",
   });
 }
 

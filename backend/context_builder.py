@@ -205,7 +205,7 @@ def build_authoritative_current_state(
             set_fact("mcp_running", False, event, "dashboard_lifecycle")
             set_fact("system_loaded", False, event, "dashboard_lifecycle")
             continue
-        if event_type != "mcp_tool_result":
+        if event_type not in {"mcp_tool_result", "dashboard_tool_result"}:
             continue
 
         tool = str(event.get("tool") or "")
@@ -223,6 +223,8 @@ def build_authoritative_current_state(
         }
         if event.get("error"):
             latest_tool["error"] = short_text(str(event.get("error")), 2_000)
+        if event_type == "dashboard_tool_result":
+            continue
         if not ok:
             continue
         if tool in {"load_system", "restart_system", "close_system", "clear_droplet_state"}:
@@ -1111,6 +1113,11 @@ def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESUL
         "recommended_wait_seconds",
         "next_check_after_seconds",
         "job_id",
+        "routine_id",
+        "operation_id",
+        "execution_id",
+        "output_dir",
+        "metadata_path",
         "method",
         "primitive",
         "running",
@@ -1186,9 +1193,15 @@ def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESUL
             "recommended_status_call",
             "recommended_wait_seconds",
             "job_id",
+            "routine_id",
+            "operation_id",
+            "execution_id",
+            "output_dir",
+            "metadata_path",
             "method",
             "running",
             "completed",
+            "cancel_requested",
             "current_frame",
             "total_frames",
             "progress",
@@ -1321,6 +1334,7 @@ def build_model_context(
     large_event_chars: int = DEFAULT_LARGE_EVENT_CHARS,
     ai_summary: str | None = None,
     protect_latest_tool_result: bool = True,
+    retain_uncovered_history: bool = False,
 ) -> ModelContext:
     events = compact_repeated_noisy_live_events(events)
     checkpoint_event = next((event for event in events if event.get("type") == "run_context_checkpoint"), None)
@@ -1336,6 +1350,12 @@ def build_model_context(
     latest_tool_result_index = latest_tool_result_event_index(events) if protect_latest_tool_result else None
 
     for index, event in enumerate(events):
+        if event.get("type") in {"agent_prompt", "agent_steer", "goal_set", "goal_updated"}:
+            # A late operator correction must not disappear behind a preview.
+            # If these messages need space, historical memory receives them in
+            # full before their source prefix is retired.
+            compacted_events.append(dict(event))
+            continue
         if index in old_tool_indices:
             compacted_events.append(compact_old_tool_event(event))
             large_events += 1
@@ -1385,12 +1405,16 @@ def build_model_context(
     omitted_events = 0
     memory: dict[str, Any] | None = None
 
-    if should_summarize_event_history(after_compact_chars, len(compacted_events), target_chars, recent_event_target):
-        memory = build_run_memory(events)
+    if not retain_uncovered_history and should_summarize_event_history(after_compact_chars, len(compacted_events), target_chars, recent_event_target):
+        # Keep the pre-compaction summary only as a sizing aid. If a persistent
+        # checkpoint exists, the final memory block below is rebuilt from the
+        # omitted post-checkpoint tail so it does not repeat that checkpoint.
+        sizing_memory = build_run_memory(events)
+        memory = sizing_memory
         selected_reversed: list[dict[str, Any]] = []
         checkpoint_chars = encoded_json_length(checkpoint_event) + 2 if checkpoint_event is not None else 0
         budget = max(0, target_chars - checkpoint_chars)
-        current_chars = encoded_json_length([memory])
+        current_chars = encoded_json_length([sizing_memory])
 
         for event in reversed(compacted_events):
             if event.get("type") == "run_context_checkpoint":
@@ -1410,11 +1434,20 @@ def build_model_context(
             compacted_events,
             selected_events,
             latest_tool_result_index,
-            memory,
+            sizing_memory,
             budget,
             recent_event_target,
         )
-        omitted_events = max(0, len(compacted_events) - len(selected_events) - (checkpoint_event is not None))
+        selected_ids = {id(event) for event in selected_events}
+        # The checkpoint covers the old prefix; run_memory covers only events
+        # omitted from its newer tail, without repeating the retained evidence.
+        omitted_source = [
+            event for event, compacted_event in zip(events, compacted_events)
+            if id(compacted_event) not in selected_ids
+            and event.get("type") != "run_context_checkpoint"
+        ]
+        omitted_events = len(omitted_source)
+        memory = build_run_memory(omitted_source) if omitted_source else None
 
     model_events = selected_events
     if memory is not None:
@@ -1577,7 +1610,7 @@ def compact_tool_output_for_model(
         "_compacted_for_model": True,
         "_compaction_note": (
             "This tool output was summarized before sending it back to the model. "
-            "The complete output remains in the dashboard event log."
+            "The complete output remains in the harness event log."
         ),
         "tool": tool,
         "summary": compacted,
@@ -1628,7 +1661,7 @@ def stale_state_snapshot_indices(events: list[dict[str, Any]]) -> set[int]:
 def tool_call_arguments_by_event_id(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     calls: dict[str, dict[str, Any]] = {}
     for event in events:
-        if event.get("type") != "mcp_tool_call":
+        if event.get("type") not in {"mcp_tool_call", "dashboard_tool_call"}:
             continue
         event_id = event.get("t")
         if event_id is None:
@@ -2141,7 +2174,6 @@ def build_run_memory(events: list[dict[str, Any]]) -> dict[str, Any]:
         "recent_agent_responses": [short_text(item, 700) for item in responses[-4:]],
         "recent_errors": errors[-8:],
         "latest_tool_events": latest_tools[-16:],
-        "latest_state_snapshots": list(latest_state_snapshots.values())[-20:],
         "working_state": {key: value for key, value in working_state.items() if value not in ("", [], {})},
     }
 

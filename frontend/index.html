@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>DropLogic Dashboard</title>
+    <title>DropLogic Harness</title>
     <link rel="stylesheet" href="/styles.css?v=20261007-settings-stream" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
@@ -12,11 +12,11 @@
     <main class="app">
       <section class="topbar">
         <div class="brand">
-          <h1>Dashboard</h1>
+          <h1>Harness</h1>
           <p id="subtitle">BoxMini live control surface</p>
         </div>
         <div id="topMenu" class="top-menu">
-          <nav class="tabs" aria-label="Dashboard sections">
+          <nav class="tabs" aria-label="Harness sections">
             <button class="tab active" data-tab="main">Main Control</button>
             <button class="tab analysis-nav" data-tab="results"><span aria-hidden="true">◈</span> Results Analysis</button>
           </nav>
@@ -442,7 +442,7 @@
                 <label><input type="checkbox" data-filter="tools" checked /> Tool calls</label>
                 <label><input type="checkbox" data-filter="origin_operator" checked /> Operator</label>
                 <label><input type="checkbox" data-filter="origin_agent" checked /> Agent</label>
-                <label><input type="checkbox" data-filter="origin_dashboard" checked /> Dashboard</label>
+                <label><input type="checkbox" data-filter="origin_dashboard" checked /> Harness</label>
                 <label><input type="checkbox" data-filter="context" checked /> Context</label>
                 <label><input type="checkbox" data-filter="system" checked /> System</label>
               </div>
@@ -501,7 +501,7 @@
         </div>
       </section>
 
-      <section id="settingsOverlay" class="settings-overlay" hidden aria-label="Dashboard settings">
+      <section id="settingsOverlay" class="settings-overlay" hidden aria-label="Harness settings">
         <div class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
           <header class="settings-header"><div><h2 id="settingsTitle">Settings</h2><p id="settingsMessage">Credentials and runtime configuration are stored in the main config file.</p></div><button id="settingsClose" type="button" class="settings-close" aria-label="Close settings">×</button></header>
           <div id="settingsError" class="settings-error" hidden></div>

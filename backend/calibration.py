@@ -271,7 +271,7 @@ def rounded_position(position: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
-class DashboardCalibrationSession:
+class HarnessCalibrationSession:
     def __init__(
         self,
         config_path: Path | None = None,
@@ -685,3 +685,7 @@ def positive_float_or_none(value: Any) -> float | None:
     if parsed != parsed or parsed <= 0:
         return None
     return parsed
+
+
+# Compatibility alias for extensions that imported the former product name.
+DashboardCalibrationSession = HarnessCalibrationSession

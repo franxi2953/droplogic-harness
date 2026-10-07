@@ -49,7 +49,7 @@ class ProtocolWebhook:
             return None
         path = Path(raw).expanduser().resolve()
         if self.allowed_roots and not any(path == root or root in path.parents for root in self.allowed_roots):
-            raise ValueError("snapshot_path is outside the configured Dashboard capture roots")
+            raise ValueError("snapshot_path is outside the configured Harness capture roots")
         if not path.is_file():
             raise FileNotFoundError(f"Snapshot does not exist: {path}")
         if path.stat().st_size > self.max_image_bytes:
@@ -95,7 +95,7 @@ class ProtocolWebhook:
                 "Content-Type": "application/json",
                 "X-Webhook-Signature": signature,
                 "X-Request-ID": str(uuid.uuid4()),
-                "User-Agent": "droplogic-dashboard/1.0",
+                "User-Agent": "droplogic-harness/1.0",
             },
         )
         try:

@@ -145,7 +145,7 @@ class Harness:
                 args += ["--dangerously-bypass-approvals-and-sandbox"]
             overrides = {
                 "model_provider": "researcher",
-                "model_providers.researcher.name": "Dashboard researcher",
+                "model_providers.researcher.name": "Harness researcher",
                 "model_providers.researcher.base_url": url,
                 "model_providers.researcher.env_key": "RESEARCHER_MODEL_API_KEY",
                 "model_providers.researcher.wire_api": "responses",
@@ -162,7 +162,7 @@ class Harness:
                 args.append(self.session_id)
             args.append("-")
         else:
-            # Anthropic SDK appends /v1/messages; Dashboard profiles include /v1.
+            # Anthropic SDK appends /v1/messages; Harness profiles include /v1.
             env["ANTHROPIC_BASE_URL"] = url[:-3] if url.endswith("/v1") else url
             env["ANTHROPIC_API_KEY"] = self.profile["api_key"]
             env["CLAUDE_CONFIG_DIR"] = str(self.state_dir)

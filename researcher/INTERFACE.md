@@ -1,6 +1,6 @@
-# Dashboard–Researcher interface contract
+# Harness–Researcher interface contract
 
-This file documents the boundary between the DropLogic Dashboard running on the
+This file documents the boundary between the DropLogic Harness running on the
 laboratory host and the Results Analysis service running in Docker. It describes
 the implementation as deployed, not a hypothetical architecture.
 
@@ -9,12 +9,12 @@ the implementation as deployed, not a hypothetical architecture.
 ```text
 Browser
   |
-  | Dashboard HTTP and WebSocket
+  | Harness HTTP and WebSocket
   v
-Dashboard backend (host)
+Harness backend (host)
   |
   | authenticated HTTP/JSON on 127.0.0.1:8790
-  | Dashboard always initiates the connection
+  | Harness always initiates the connection
   v
 Researcher service (Docker)
   |
@@ -22,8 +22,8 @@ Researcher service (Docker)
   `-- official Claude Code CLI
 ```
 
-The Researcher never opens a connection to Dashboard. There is no Researcher
-webhook, callback, MCP connection or Researcher-to-Dashboard WebSocket. Dashboard
+The Researcher never opens a connection to Harness. There is no Researcher
+webhook, callback, MCP connection or Researcher-to-Harness WebSocket. Harness
 is always the HTTP client and the container is the HTTP server.
 
 There are two contracts across this boundary:
@@ -40,7 +40,7 @@ There are two contracts across this boundary:
   `127.0.0.1:8790`.
 - The port is loopback-only and is not intended to be exposed through the
   laboratory tunnel.
-- Every Dashboard-to-Researcher request carries:
+- Every Harness-to-Researcher request carries:
 
 ```http
 Authorization: Bearer <generated-local-token>
@@ -83,7 +83,7 @@ Credentials and the bearer token are never returned.
 
 #### `GET /sessions?run_id=<dashboard-run-id>`
 
-Lists analysis conversations belonging to one Dashboard run.
+Lists analysis conversations belonging to one Harness run.
 
 #### `POST /sessions`
 
@@ -139,7 +139,7 @@ Response:
 #### `GET /tasks`
 
 Returns all tasks. `GET /tasks?run_id=<id>` restricts the result to one
-Dashboard run. Task states are:
+Harness run. Task states are:
 
 - `queued`
 - `running`
@@ -216,15 +216,15 @@ changing a goal does not itself start an inference.
 
 The host bridge checks that:
 
-- the Dashboard run exists;
+- the Harness run exists;
 - the selected Researcher session belongs to that run; and
 - cancellation targets a task belonging to that run.
 
 The browser never calls port 8790 directly. It calls `/analysis/...` on the
-Dashboard HTTP server. Dashboard validates ownership and proxies the allowed
+Harness HTTP server. Harness validates ownership and proxies the allowed
 operation to Researcher.
 
-## Return path: how Researcher results reach Dashboard
+## Return path: how Researcher results reach Harness
 
 The return path is pull-based:
 
@@ -234,25 +234,25 @@ Codex/Claude emits native JSON
 Researcher stores tasks and events in SQLite
   ^
   | GET /events and GET /tasks
-Dashboard polls as the HTTP client
+Harness polls as the HTTP client
   v
-Dashboard records the terminal event in the originating run
-  +-- pushes a notification to the browser on Dashboard's WebSocket
-  `-- wakes a Dashboard control agent waiting for researcher_task_finished
+Harness records the terminal event in the originating run
+  +-- pushes a notification to the browser on Harness's WebSocket
+  `-- wakes a Harness control agent waiting for researcher_task_finished
 ```
 
 There are currently two polling loops:
 
-1. While Results Analysis is visible, the browser asks Dashboard for incremental
-   session events and task state approximately every **2 seconds**. Dashboard
+1. While Results Analysis is visible, the browser asks Harness for incremental
+   session events and task state approximately every **2 seconds**. Harness
    performs the corresponding Researcher HTTP requests.
-2. Independently, the Dashboard backend asks Researcher for terminal task state
+2. Independently, the Harness backend asks Researcher for terminal task state
    approximately every **3 seconds**. This observer works even when no browser is
    viewing Results Analysis. When it sees a new terminal task, it writes one
-   `researcher_task_finished` event to the originating Dashboard run and sends a
-   `researcher_notification` through Dashboard's existing browser WebSocket.
+   `researcher_task_finished` event to the originating Harness run and sends a
+   `researcher_notification` through Harness's existing browser WebSocket.
 
-Generated files do not act as the notification mechanism. Dashboard first learns
+Generated files do not act as the notification mechanism. Harness first learns
 that a task is terminal through `/tasks`; it then exposes files from the mounted
 artifact directory.
 
@@ -263,9 +263,9 @@ requests are inexpensive at the present scale. They are not ideal for agent
 wake-ups: terminal delivery can be delayed by nearly three seconds, and the UI
 and backend perform overlapping state queries.
 
-The preferred future design is one persistent event channel between Dashboard
+The preferred future design is one persistent event channel between Harness
 and Researcher—SSE, a WebSocket, or a long-poll endpoint with an event sequence
-cursor. Dashboard should be the only host-side consumer. It would then:
+cursor. Harness should be the only host-side consumer. It would then:
 
 - receive task and event changes immediately;
 - persist terminal events and wake control agents;
@@ -280,7 +280,7 @@ would increase SQLite/HTTP churn.
 
 | Container path | Host source | Access | Meaning |
 | --- | --- | --- | --- |
-| `/sources/dashboard` | Dashboard runs directory | Read-only | Experiment run data |
+| `/sources/dashboard` | Harness runs directory | Read-only | Experiment run data |
 | `/sources/captures` | Legacy separate captures directory, if configured | Read-only | Camera/capture data |
 | `/sources/<id>` | Explicit configured source | Read-only | Additional scientific inputs |
 | `/runs` | `researcher.runs_dir` | Read/write | Sessions, workspaces, artifacts and SQLite |
@@ -309,12 +309,12 @@ concurrently.
 With the shared `[paths].root`, `/sources/dashboard` is
 `Documents/DropLogic/Experiments`, while `/runs` defaults to
 `Documents/DropLogic/.researcher/runs`. The Researcher writes there during a
-task. After a terminal task, Dashboard copies finished artifacts into
+task. After a terminal task, Harness copies finished artifacts into
 `Experiments/<run-id>/analysis/<session-id>/artifacts/` before recording its
 completion event. The per-run file browser reads those published copies, never
 another experiment's workspace. Legacy data is not automatically migrated.
 
-The Researcher is not given the Dashboard repository, host home directory,
+The Researcher is not given the Harness repository, host home directory,
 Docker socket, MCP connection or BoxMini hardware tools. Consequently, this
 filesystem contract permits analysis and report generation but not direct
 hardware control.
@@ -335,8 +335,8 @@ hidden reasoning or estimate usage from visible text.
 
 - Tasks are processed one at a time in persistent priority/FIFO order.
 - Retrying the same accepted request does not duplicate it.
-- Closing the browser or Dashboard does not stop an active Docker job.
-- Dashboard reconciles terminal tasks after reconnecting.
+- Closing the browser or Harness does not stop an active Docker job.
+- Harness reconciles terminal tasks after reconnecting.
 - Restarting the container marks uncertain running work `interrupted`; it never
   silently replays it. Queued work remains queued.
 - The launcher does not replace a reachable container while it has queued or

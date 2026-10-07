@@ -79,7 +79,7 @@ function Stop-ExistingDashboardProcesses {
         Select-Object -ExpandProperty OwningProcess -Unique |
         Where-Object { $_ -and $_ -ne 0 }
     foreach ($owner in $remainingOwners) {
-        Write-Warning "Port cleanup failed for process $owner. Run PowerShell as Administrator before starting the dashboard."
+        Write-Warning "Port cleanup failed for process $owner. Run PowerShell as Administrator before starting the harness."
     }
     if ($processIds.Count -gt 0) {
         Start-Sleep -Milliseconds 800
@@ -106,7 +106,7 @@ if ($existingProcessIds.Count -gt 0 -and -not $Restart) {
     if ($Open) {
         Start-Process $url
     }
-    Write-Host "Dashboard is already running. Existing MCP and hardware state were preserved."
+    Write-Host "Harness is already running. Existing MCP and hardware state were preserved."
     return
 }
 

@@ -9,10 +9,10 @@ from typing import Any
 from .output_layout import data_root
 
 
-COCKPIT_ROOT = Path(__file__).resolve().parents[1]
-GITHUB_ROOT = COCKPIT_ROOT.parent
+HARNESS_ROOT = Path(__file__).resolve().parents[1]
+GITHUB_ROOT = HARNESS_ROOT.parent
 DROPLOGIC_ROOT = Path(os.environ.get("DROPLOGIC_REPO", GITHUB_ROOT / "DropLogic"))
-COCKPIT_CONTEXT_ROOT = COCKPIT_ROOT / "context" / "boxmini"
+HARNESS_CONTEXT_ROOT = HARNESS_ROOT / "context" / "boxmini"
 
 
 def expand_path(value: str | None) -> str | None:
@@ -106,7 +106,7 @@ class AiConfig:
     external_files_enabled: bool = False
     active_profile: str | None = None
     profiles: list[AiProfile] = field(default_factory=list)
-    # Authoritative dashboard-wide input budget. Every provider profile uses
+    # Authoritative harness-wide input budget. Every provider profile uses
     # the same ceiling so switching transports cannot silently change the
     # amount of context retained. 130k is the largest practical shared value
     # below the DGX 131,072-token window while leaving gateway/output headroom.
@@ -134,12 +134,15 @@ class AiConfig:
     # Responses API: group requests from one run/profile so compatible
     # gateways can route an append-only conversation to the same prompt cache.
     responses_prompt_cache_key_enabled: bool = True
-    # Keep the dashboard compaction policy provider-neutral. Native Responses
+    # Supported GPT-5.6/6 Responses models: keep explicit history endpoints
+    # before replaceable guides/state. Disable for gateways rejecting the API.
+    responses_explicit_cache_enabled: bool = True
+    # Keep the harness compaction policy provider-neutral. Native Responses
     # compaction is an explicit opt-in because compatible gateways may reject it.
     native_response_compaction_enabled: bool = False
     native_response_compaction_threshold: int = 200_000
     pinned_context_files: list[str] = field(
-        default_factory=lambda: ["agent-guide.md", "cockpit-mode.md", "cartridge.default.json"]
+        default_factory=lambda: ["agent-guide.md", "harness-mode.md", "cartridge.default.json"]
     )
 
 
@@ -232,11 +235,11 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
     else:
         # A private full configuration is preferred when present.  Keep the
         # versioned example as a zero-setup fallback for existing installs.
-        config_path = next((COCKPIT_ROOT / name for name in
+        config_path = next((HARNESS_ROOT / name for name in
                             ("config.toml", "config.local.json", "config.example.toml")
-                            if (COCKPIT_ROOT / name).exists()), COCKPIT_ROOT / "config.example.toml")
+                            if (HARNESS_ROOT / name).exists()), HARNESS_ROOT / "config.example.toml")
     if not config_path.is_absolute():
-        config_path = COCKPIT_ROOT / config_path
+        config_path = HARNESS_ROOT / config_path
     raw = load_json(config_path) if raw_config is None else raw_config
 
     mcp_raw = raw.get("mcp", {}) if isinstance(raw, dict) else {}
@@ -303,6 +306,7 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
             responses_prompt_cache_key_enabled=bool(
                 ai_raw.get("responses_prompt_cache_key_enabled", True)
             ),
+            responses_explicit_cache_enabled=bool(ai_raw.get("responses_explicit_cache_enabled", True)),
             native_response_compaction_enabled=bool(ai_raw.get("native_response_compaction_enabled", False)),
             native_response_compaction_threshold=int(ai_raw.get("native_response_compaction_threshold", 200_000)),
             pinned_context_files=[
@@ -386,10 +390,18 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         cfg.data_root = absolute(shared_root)
         cfg.unified_output = True
     shared = Path(cfg.data_root)
-    dashboard = paths.get("dashboard", {})
+    # Harness is the canonical product name. Read the legacy dashboard table
+    # as a migration alias so existing private configs keep working.
+    legacy_dashboard = paths.get("dashboard", {})
+    harness = paths.get("harness", {})
+    if not isinstance(legacy_dashboard, dict):
+        legacy_dashboard = {}
+    if not isinstance(harness, dict):
+        harness = {}
+    dashboard = {**legacy_dashboard, **harness}
     droplogic = paths.get("droplogic", {})
     for name, values, allowed in (
-        ("dashboard", dashboard, {"root", "runs", "logs", "runtime"}),
+        ("harness", dashboard, {"root", "runs", "logs", "runtime"}),
         ("droplogic", droplogic, {"root", "captures", "logs", "runtime"}),
     ):
         if not isinstance(values, dict) or set(values) - allowed:
@@ -400,15 +412,21 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         # Keep the operator-facing layout compact and predictable.  Runtime
         # details remain separated by owner, while every destination is still
         # visibly rooted under the one folder shown in Settings.
-        cfg.logs_dir = str(shared / "Logs" / "Dashboard")
-        cfg.runtime_dir = str(shared / "Runtime" / "Dashboard")
+        new_logs = shared / "Logs" / "Harness"
+        old_logs = shared / "Logs" / "Dashboard"
+        new_runtime = shared / "Runtime" / "Harness"
+        old_runtime = shared / "Runtime" / "Dashboard"
+        # Keep existing installations readable while new roots use Harness names.
+        cfg.logs_dir = str(old_logs if old_logs.exists() and not new_logs.exists() else new_logs)
+        cfg.runtime_dir = str(old_runtime if old_runtime.exists() and not new_runtime.exists() else new_runtime)
     for key in ("runs", "logs", "runtime"):
         value = dashboard.get(key)
         if value is not None or dash_root:
             setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
     # Scene producer and consumer must share the very same path.
     if dashboard.get("runtime") is not None or dash_root or shared_root is not None:
-        cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
+        cfg.mcp.env["DROPLOGIC_HARNESS_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
+        cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = cfg.mcp.env["DROPLOGIC_HARNESS_SCENE_PATH"]
     env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
                  "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
     explicit_drop_root = bool(droplogic.get("root"))
@@ -564,6 +582,10 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
         os.environ.get("COCKPIT_AI_RESPONSES_PROMPT_CACHE_KEY_ENABLED"),
         cfg.ai.responses_prompt_cache_key_enabled,
     )
+    cfg.ai.responses_explicit_cache_enabled = parse_bool(
+        os.environ.get("COCKPIT_AI_RESPONSES_EXPLICIT_CACHE_ENABLED"),
+        cfg.ai.responses_explicit_cache_enabled,
+    )
     cfg.ai.native_response_compaction_threshold = int(
         os.environ.get(
             "COCKPIT_AI_NATIVE_RESPONSE_COMPACTION_THRESHOLD",
@@ -624,18 +646,26 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     env.setdefault("PYTHONPATH", str(DROPLOGIC_ROOT))
     env.setdefault("DROPLOGIC_COCKPIT_MODE", "1")
     env.setdefault("DROPLOGIC_VISUALIZER_HEADLESS", "1")
-    env.setdefault("DROPLOGIC_MCP_CONTEXT_DIR", str(COCKPIT_CONTEXT_ROOT))
+    env.setdefault("DROPLOGIC_MCP_CONTEXT_DIR", str(HARNESS_CONTEXT_ROOT))
     env.setdefault("DROPLOGIC_COCKPIT_URL", f"http://{cfg.host}:{cfg.port}")
-    env.setdefault("DROPLOGIC_DASHBOARD_SCENE_PATH", str(COCKPIT_ROOT / "runtime" / "dashboard_scene.json"))
-    env.setdefault("DROPLOGIC_DASHBOARD_SCENE_INTERVAL_SECONDS", str(cfg.live_scene_interval_seconds))
-    env.setdefault("DROPLOGIC_DASHBOARD_STATE_INTERVAL_SECONDS", str(cfg.live_state_interval_seconds))
+    default_scene_path = str(HARNESS_ROOT / "runtime" / "dashboard_scene.json")
+    scene_path_value = env.get("DROPLOGIC_HARNESS_SCENE_PATH") or env.get("DROPLOGIC_DASHBOARD_SCENE_PATH") or default_scene_path
+    # Harness is the canonical name; retain the old variable as a wire-compatible alias.
+    env["DROPLOGIC_HARNESS_SCENE_PATH"] = scene_path_value
+    env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = scene_path_value
+    scene_interval = env.get("DROPLOGIC_HARNESS_SCENE_INTERVAL_SECONDS") or env.get("DROPLOGIC_DASHBOARD_SCENE_INTERVAL_SECONDS") or str(cfg.live_scene_interval_seconds)
+    env["DROPLOGIC_HARNESS_SCENE_INTERVAL_SECONDS"] = scene_interval
+    env["DROPLOGIC_DASHBOARD_SCENE_INTERVAL_SECONDS"] = scene_interval
+    state_interval = env.get("DROPLOGIC_HARNESS_STATE_INTERVAL_SECONDS") or env.get("DROPLOGIC_DASHBOARD_STATE_INTERVAL_SECONDS") or str(cfg.live_state_interval_seconds)
+    env["DROPLOGIC_HARNESS_STATE_INTERVAL_SECONDS"] = state_interval
+    env["DROPLOGIC_DASHBOARD_STATE_INTERVAL_SECONDS"] = state_interval
     context_dir = Path(env["DROPLOGIC_MCP_CONTEXT_DIR"])
     if not context_dir.is_absolute():
-        context_dir = (COCKPIT_ROOT / context_dir).resolve()
+        context_dir = (HARNESS_ROOT / context_dir).resolve()
     env["DROPLOGIC_MCP_CONTEXT_DIR"] = str(context_dir)
     scene_path = Path(env["DROPLOGIC_DASHBOARD_SCENE_PATH"])
     if not scene_path.is_absolute():
-        scene_path = (COCKPIT_ROOT / scene_path).resolve()
+        scene_path = (HARNESS_ROOT / scene_path).resolve()
     env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(scene_path)
     cfg.mcp.env = env
 
@@ -744,7 +774,7 @@ def select_ai_profile(
     ai.reasoning_effort = profile.reasoning_effort
     ai.reasoning_summary = profile.reasoning_summary
     ai.reasoning_context = profile.reasoning_context
-    # max_context_tokens is a dashboard-wide ceiling, not active-profile
+    # max_context_tokens is a harness-wide ceiling, not active-profile
     # state. A profile may advertise a tighter model limit, but selecting a
     # profile must never remove or enlarge the common dashboard budget.
     ai.chat_template_kwargs = dict(profile.chat_template_kwargs)

@@ -31,11 +31,11 @@ else:
 
 
 INSTRUCTIONS = """
-DropLogic Dashboard MCP proxy.
+DropLogic Harness MCP proxy.
 
 Use the exposed DropLogic tools normally. This proxy forwards calls to the real
 DropLogic MCP server, records the run, and renders the matrix/streamer visualizers
-in the dashboard browser. In dashboard mode, OpenCV visualizer windows are disabled;
+in the harness browser. In dashboard mode, OpenCV visualizer windows are disabled;
 use visualizer_status and visualizer_frame for visual feedback. A bounded
 LONG_TERM_MEMORY scratchpad is available through the long_term_memory_* tools;
 use it only for durable, high-value facts and keep notes very short.
@@ -79,7 +79,7 @@ async def run_proxy(config_path: str | None = None) -> None:
     await app.record("cockpit_proxy_started", host=config.host, port=config.port)
 
     server = Server(
-        "DropLogic Dashboard",
+        "DropLogic Harness",
         version="0.1.0",
         instructions=INSTRUCTIONS,
         website_url=f"http://{config.host}:{config.port}",
@@ -254,7 +254,7 @@ async def run_proxy(config_path: str | None = None) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run the DropLogic Dashboard MCP proxy.")
+    parser = argparse.ArgumentParser(description="Run the DropLogic Harness MCP proxy.")
     parser.add_argument("--config", help="Path to dashboard configuration (TOML or JSON).")
     return parser.parse_args()
 

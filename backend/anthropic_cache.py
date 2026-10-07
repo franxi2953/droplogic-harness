@@ -14,7 +14,7 @@ from typing import Any
 from .transcript import exchange_groups
 
 
-CACHE_POLICY = "stable_transcript_suffix_v3"
+CACHE_POLICY = "stable_transcript_suffix_v4"
 VOLATILE_GUIDE_HEADING = re.compile(
     r"^# (?:Turn-Scoped Detailed Guide Expansions|Next-turn guide declaration)\s*$",
     re.MULTILINE,
@@ -65,6 +65,7 @@ def cached_messages_payload(
     previous_boundary: int | None = None,
     automatic: bool = False,
     static_prefix: bool = False,
+    cache_enabled: bool = True,
 ) -> dict[str, Any]:
     """Cache conversation evidence, never accumulate state/guide snapshots.
 
@@ -86,14 +87,14 @@ def cached_messages_payload(
     # Only strip protocol markers, never a schema property named cache_control.
     for tool in copied_tools:
         tool.pop("cache_control", None)
-    if copied_tools:
+    if copied_tools and cache_enabled:
         copied_tools[-1]["cache_control"] = dict(control)
     messages = deepcopy(transcript)
     for message in messages:
         if isinstance(message.get("content"), list):
             for block in message["content"]:
                 block.pop("cache_control", None)
-    boundaries = ([] if static_prefix else [len(messages) - 1] if automatic
+    boundaries = ([] if not cache_enabled or static_prefix else [len(messages) - 1] if automatic
                   else sorted({len(messages) - 1, previous_boundary} - {None}))
     for index in boundaries:
         if not 0 <= index < len(messages):
@@ -110,13 +111,14 @@ def cached_messages_payload(
         content[-1]["cache_control"] = dict(control)
     if isinstance(messages[-1]["content"], str):
         messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}]
-    suffix = volatile_text
-    messages[-1]["content"].append({"type": "text", "text": suffix})
-    system_blocks = [{"type": "text", "text": system, "cache_control": dict(control)}]
-    system_blocks.append({
+    messages[-1]["content"].append({
         "type": "text",
         "text": "CURRENT_OPERATING_GUIDES (current selection, replaceable):\n" + (guide_text or "(none)"),
     })
+    messages[-1]["content"].append({"type": "text", "text": volatile_text})
+    system_blocks = [{"type": "text", "text": system}]
+    if cache_enabled:
+        system_blocks[0]["cache_control"] = dict(control)
     payload = {
         "tools": copied_tools,
         "model": model,
@@ -124,7 +126,7 @@ def cached_messages_payload(
         "messages": messages,
         "max_tokens": 8192,
     }
-    if automatic:
+    if automatic and cache_enabled:
         payload["cache_control"] = dict(control)
     return payload
 
@@ -150,9 +152,9 @@ def cache_prefix_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     """Fingerprint the reusable prefix, never infer billed tokens from bytes."""
     static = {key: payload[key] for key in ("model", "tools", "system", "thinking", "output_config", "tool_choice") if key in payload}
     encoded = json.dumps(static, ensure_ascii=True, sort_keys=True, default=str)
-    suffix = payload["messages"][-1]["content"][-1]
+    suffixes = payload["messages"][-1]["content"][-2:]
     return {"static_prefix_sha256": hashlib.sha256(encoded.encode()).hexdigest(),
-            "static_prefix_chars": len(encoded), "replaceable_suffix_chars": len(suffix.get("text", "")),
+            "static_prefix_chars": len(encoded), "replaceable_suffix_chars": sum(len(s.get("text", "")) for s in suffixes),
             "reuse_source": "provider_usage_only",
             "prefix_note": "Matching hashes show static request stability, not a provider cache hit."}
 
@@ -169,7 +171,12 @@ def compact_cached_transcript(original, head, make_payload, *, char_limit, targe
         messages = head + [message for group in retained for message in group]
         payload = make_payload(messages)
         after = len(json.dumps(payload, ensure_ascii=True, default=str))
-        if after <= target_chars or len(retained) <= 1:
+        if after <= target_chars or not retained:
+            break
+        if len(retained) == 1 and any(
+            block.get("type") in {"tool_use", "tool_result"}
+            for message in retained[0] for block in message.get("content", [])
+        ):
             break
         retained.pop(0)
     if after > char_limit:
@@ -216,6 +223,8 @@ class AnthropicTranscript:
         self.loaded_from_disk = False
         self.reset_reason: str | None = None
         self.persistence_error: str | None = None
+        self.history_cursor: float | None = None
+        self.represented_call_ids: list[str] = []
         if path is None or not path.exists():
             return
         try:
@@ -228,6 +237,8 @@ class AnthropicTranscript:
                 self.reset_reason = "incomplete_tool_exchange"
             else:
                 self.messages = record["messages"]
+                self.history_cursor = record.get("history_cursor")
+                self.represented_call_ids = record.get("represented_call_ids", [])
                 self.loaded_from_disk = True
         except (OSError, ValueError, TypeError):
             self.reset_reason = "unreadable_session"
@@ -247,7 +258,9 @@ class AnthropicTranscript:
                                              prefix=self.path.name + ".", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 json.dump({"version": 1, "identity": self.identity, "complete": valid,
-                           "turn_index": self.turn_index, "messages": self.messages},
+                           "turn_index": self.turn_index, "messages": self.messages,
+                           "history_cursor": self.history_cursor,
+                           "represented_call_ids": self.represented_call_ids},
                           handle, ensure_ascii=True, separators=(",", ":"))
             temporary.replace(self.path)
             self.persistence_error = None

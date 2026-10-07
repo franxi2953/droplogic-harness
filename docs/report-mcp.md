@@ -25,7 +25,7 @@ Configure it under `mcp.auxiliary_servers`:
 
 The dashboard prefixes the server tools (`report_read_text_file`,
 `report_write_file`, and so on), records their provenance, and stops the
-auxiliary process when the run changes or the dashboard exits.  A failure to
+auxiliary process when the run changes or the harness exits.  A failure to
 start this optional server is logged as `auxiliary_mcp_error` and does not
 replace or restart the hardware MCP.
 

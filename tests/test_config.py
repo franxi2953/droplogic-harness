@@ -39,7 +39,7 @@ class CockpitConfigTests(unittest.TestCase):
             self.assertNotIn("chat_template_kwargs", saved["ai"])
             self.assertNotIn("api_key", saved["ai"])
             self.assertNotIn("auxiliary_servers", saved["mcp"])
-            self.assertLess(text.index("[paths.dashboard]"), text.index("\n[ai]"))
+            self.assertLess(text.index("[paths.harness]"), text.index("\n[ai]"))
             self.assertIn("chat_template_kwargs = { enable_thinking = true }", text)
             self.assertNotIn('["ai"', text)
             select_ai_profile(cfg.ai, "second")
@@ -83,7 +83,7 @@ captures = "images"
 [ai]
 external_files_enabled = false
 ''')
-            with patch.dict("os.environ", {}, clear=True), patch("backend.config.COCKPIT_ROOT", root):
+            with patch.dict("os.environ", {}, clear=True), patch("backend.config.HARNESS_ROOT", root):
                 cfg = load_config()
             self.assertEqual(Path(cfg.runs_dir), root / "data/dashboard/runs")
             self.assertEqual(Path(cfg.logs_dir), root / "data/dashboard/logs")
@@ -102,7 +102,7 @@ external_files_enabled = false
             self.assertTrue(cfg.unified_output)
             self.assertEqual(Path(cfg.data_root), root / "lab-data")
             self.assertEqual(Path(cfg.runs_dir), root / "lab-data/Experiments")
-            self.assertEqual(Path(cfg.logs_dir), root / "lab-data/Logs/Dashboard")
+            self.assertEqual(Path(cfg.logs_dir), root / "lab-data/Logs/Harness")
             self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "lab-data/Runtime/DropLogic")
             self.assertEqual(Path(cfg.researcher["runs_dir"]), root / "lab-data/.researcher/runs")
             self.assertEqual(Path(cfg.researcher["private_dir"]), root / "lab-data/.runtime/researcher")
@@ -133,7 +133,7 @@ external_files_enabled = false
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
             root = Path(temp)
             (root / "config.example.toml").write_text('port = 9124\n[ai]\nexternal_files_enabled = false\n')
-            with patch("backend.config.COCKPIT_ROOT", root):
+            with patch("backend.config.HARNESS_ROOT", root):
                 self.assertEqual(load_config().port, 9124)
 
     def test_config_local_is_preferred_when_no_config_path_is_given(self) -> None:
@@ -141,7 +141,7 @@ external_files_enabled = false
             local_root = Path(temp_dir)
             local_config = local_root / "config.local.json"
             local_config.write_text(json.dumps({"port": 9123}), encoding="utf-8")
-            with patch("backend.config.COCKPIT_ROOT", local_root), patch.dict(
+            with patch("backend.config.HARNESS_ROOT", local_root), patch.dict(
                 "os.environ",
                 {
                     "COCKPIT_CONFIG": "",

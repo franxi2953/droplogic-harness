@@ -199,7 +199,7 @@ class McpStdioClient:
             if self._restart_requires_explicit and not explicit:
                 raise RuntimeError(
                     "MCP transport ended unexpectedly. Automatic restart is blocked because a "
-                    "new process would lose the in-memory hardware state. Use the dashboard "
+                    "new process would lose the in-memory hardware state. Use the harness "
                     "Start MCP control to acknowledge and recover explicitly."
                 )
             if self._lifecycle_task is not None and not self._lifecycle_task.done():

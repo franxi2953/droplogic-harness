@@ -88,7 +88,7 @@ def mark_item_breakpoint(item: dict[str, Any]) -> None:
 def split_state_and_guides(payload: dict[str, Any]) -> tuple[str, str]:
     item = payload["input"][-1]
     if item.get("role") != "user" or not isinstance(item.get("content"), str):
-        raise ValueError("Expected the final captured item to be the dashboard state message")
+        raise ValueError("Expected the final captured item to be the harness state message")
     state, separator, guides = item["content"].partition(GUIDE_HEADER)
     if not separator:
         raise ValueError("Captured dashboard state has no turn-scoped guide section")

@@ -1,4 +1,4 @@
-# Dashboard navigation and conversation history
+# Harness navigation and conversation history
 
 - The droplet family uses ordinary wheel zoom, background drag to pan, or middle/Ctrl drag over nodes. Metadata updates preserve the current zoom and scroll. Clicking a droplet in the matrix opens its family with that ID selected.
 - A matrix drag must be held for at least 300 ms and move at least four pixels. Releasing it opens a destination confirmation; Enter confirms and Escape/Delete cancels. Confirmation requests a SIPP plan, rather than executing hardware frames. The preview is checked against current occupancy before submitting. Background drag still selects a group, and dragging a member of that group preserves relative positions.

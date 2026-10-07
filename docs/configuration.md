@@ -1,13 +1,13 @@
-# Dashboard configuration
+# Harness configuration
 
 Copy `config.example.toml` to `config.toml`. Edit the existing tables rather
 than adding a second `[ai]` or `[speech]` table: TOML rejects duplicate tables.
-Keep credentials in the private primary `config.toml`; the Dashboard Settings panel masks them in the browser.
+Keep credentials in the private primary `config.toml`; the Harness Settings panel masks them in the browser.
 
 | Section | Purpose |
 | --- | --- |
-| Root `host`, `port` | Dashboard listener; root fields must precede tables |
-| `[paths.dashboard]` | Runs, logs and shared runtime state |
+| Root `host`, `port` | Harness listener; root fields must precede tables |
+| `[paths.harness]` | Runs, logs and shared runtime state |
 | `[paths.droplogic]` | Captures, library logs and hardware state |
 | `[ai]` | Common limits, cache policy and startup `active_profile` ID |
 | `[ai.api_keys]` | Credential names referenced by profiles |
@@ -17,7 +17,7 @@ Keep credentials in the private primary `config.toml`; the Dashboard Settings pa
 | `[protocol_webhook]` | Optional signed protocol progress and handoff notifications |
 | `[researcher]`, `[[researcher.sources]]` | Docker analysis runtime, writable sessions, extra read-only results mounts and allowed permissions; see [Results Analysis](results-analysis.md) |
 
-## Settings in the Dashboard
+## Settings in the Harness
 
 Open **Tools → Settings** to edit the primary configuration visually. Model
 profiles can be added or removed; API keys, tokens and webhook secrets are
@@ -81,22 +81,22 @@ supported as legacy defaults, but new files should use profiles exclusively.
 The old migrator also duplicated active-model fields there; the updated
 migrator resolves them into profiles and omits the duplicate fields.
 
-`max_context_tokens` is the common Dashboard input ceiling. A profile may set
+`max_context_tokens` is the common Harness input ceiling. A profile may set
 a tighter limit, but cannot increase that ceiling. Cache settings apply to the
 supported API format. Other advanced settings can be omitted to use defaults.
 
 ## Protocol progress webhook
 
 Set `[protocol_webhook].enabled = true`, the HTTPS `url`, and optionally
-`secret = "..."` in the private Dashboard configuration alongside the model
+`secret = "..."` in the private Harness configuration alongside the model
 API keys. For shared installations, `secret_env` (default
-`PROTOCOL_WEBHOOK_SECRET`) can provide the secret instead; the value in this file takes precedence. The webhook is silent by default: the agent or operator must explicitly call `dashboard_send_protocol_update`, or use the Settings test button. System startup and ordinary MCP tools therefore do not send messages unexpectedly.
+`PROTOCOL_WEBHOOK_SECRET`) can provide the secret instead; the value in this file takes precedence. The webhook is silent by default: the agent or operator must explicitly call `harness_send_protocol_update`, or use the Settings test button. System startup and ordinary MCP tools therefore do not send messages unexpectedly.
 
 Automatic forwarding can be enabled separately with
 `automatic_events_enabled = true`. The category switches
 `notify_start`, `notify_major_steps`, `notify_errors`, `notify_completion`,
 and `notify_handoffs` select which recorded events are forwarded. These
-switches do not restrict explicit notifications. The Dashboard sends the raw
+switches do not restrict explicit notifications. The Harness sends the raw
 JSON body with an HMAC-SHA256 `X-Webhook-Signature` and a unique
 `X-Request-ID`; it never reports every low-level hardware action.
 
@@ -104,7 +104,7 @@ The optional `handoff_reminder_seconds` sends one reminder if an operator has
 not answered a user handoff. It never times out or bypasses a protocol-required
 manual action such as reagent injection. A snapshot is sent only when a local
 capture path is explicitly supplied to the notification tool; the image is
-read and encoded in the Dashboard webhook worker and never enters model
+read and encoded in the Harness webhook worker and never enters model
 context. Use `visualizer_frame(..., include_base64=false, output_path=...)` to
 create a Matrix or Streamer image before sending it.
 
@@ -124,6 +124,6 @@ python scripts/migrate_config_to_toml.py --source config.toml --output config.mi
 
 The script never overwrites the destination or prints credentials. Review the
 new file locally, retain a private backup of the old one, then use the new file
-as `config.toml`. Restart Dashboard to load it. Do not replace an existing lab
+as `config.toml`. Restart Harness to load it. Do not replace an existing lab
 config with the example: its placeholder endpoints and new output roots are
 for initial setup. Legacy filesystem server entries are discarded on migration.
