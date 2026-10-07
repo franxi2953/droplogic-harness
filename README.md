@@ -94,7 +94,7 @@ DROPLOGIC_MCP_CONTEXT_DIR=<this repo>\context\boxmini
 
 The `COCKPIT_*` names are kept for compatibility with the current DropLogic MCP integration. In practice this is Harness mode: OpenCV windows stay headless, and the browser renders frames through `visualizer_frame`.
 
-Harness contributes only the extra `cockpit-mode.md`/harness-mode context. Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
+Harness contributes only the extra `harness-mode.md` context (with `cockpit-mode.md` retained as a compatibility alias). Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
 
 ```text
 DropLogic/droplogic/mcp/context/boxmini/
