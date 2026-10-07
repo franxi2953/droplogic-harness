@@ -3895,7 +3895,7 @@ function renderSettings() {
     </nav>
     <div class="settings-tab-content">
       <section class="settings-tab-panel ${state.settings.activeTab === "folders" ? "active" : ""}" data-settings-panel="folders">
-        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New dashboard and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
+        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New Harness and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
           ${settingInput(["paths","root"], "Root folder", {wide:true})}
           <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
         </section>
@@ -3904,7 +3904,7 @@ function renderSettings() {
           ${settingsFolderCard("Captures and visual results", "Camera frames, verification images, and visual artifacts.", ["paths","droplogic","captures"], "important")}
           ${settingsFolderCard("Persistent recovery state", "Keep this folder. DropLogic uses it to recover the active matrix, plan, and runtime state if the runtime is reset during a run.", ["paths","droplogic","runtime"], "recovery")}
         </div></section>
-        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and dashboard runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
+        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and Harness runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
           ${settingsPathField(["paths","harness","runs"], "Harness experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Experiment results: camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent recovery state. Required for recovery if the DropLogic runtime is reset during a run.", {readOnly:!manual})}
@@ -3932,7 +3932,7 @@ function renderSettings() {
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "runtime" ? "active" : ""}" data-settings-panel="runtime">
         ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details class="settings-collapsible"><summary>${{speech:"Voice input",mcp:"Hardware MCP launch",researcher:"Results analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
+        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced Harness settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
       </section>
     </div>`;
   syncDerivedSettingsPaths();
