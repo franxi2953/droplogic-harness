@@ -344,7 +344,7 @@ button:disabled {
   grid-template-rows: 28px 8px minmax(0, 1fr);
 }
 
-.settings-overlay { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 24px; background: rgba(0,0,0,.72); backdrop-filter: blur(9px); }
+.settings-overlay { position: fixed; inset: 0; z-index: 400; display: grid; place-items: center; padding: 24px; background: rgba(0,0,0,.72); backdrop-filter: blur(9px); }
 .settings-overlay[hidden] { display: none; }
 .settings-panel { width: min(1050px, 96vw); max-height: min(900px, 94vh); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; border: 1px solid rgba(100,210,255,.32); border-radius: 14px; background: #17181d; box-shadow: 0 24px 80px rgba(0,0,0,.55); }
 .settings-header, .settings-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); }
