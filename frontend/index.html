@@ -373,6 +373,8 @@
               </div>
               <div class="conversation-actions">
                 <button id="copyOutput" type="button">Copy Output</button>
+                <button id="returnActiveRun" type="button" hidden>Active run</button>
+                <button id="activateViewedRun" type="button" hidden>Make active</button>
                 <button id="cancelAgent" class="danger-button" type="button">Cancel</button>
                 <code id="mcpState">-</code>
               </div>
@@ -380,6 +382,7 @@
             <div class="now-strip">
               <span id="now">Connecting...</span>
               <code id="runId">-</code>
+              <span id="runViewMode" class="run-view-mode" hidden>Historical · read-only</span>
             </div>
             <div id="conversationHistoryStatus" class="conversation-history-status" role="status"></div>
             <div class="conversation-viewport">

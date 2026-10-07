@@ -366,9 +366,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         runs_dir = Path(config.runs_dir)
         if not runs_dir.is_absolute():
             runs_dir = COCKPIT_ROOT / runs_dir
-        # ``self.recorder`` is the run selected in the dashboard UI unless the
-        # current async task is an agent turn. Agent turns pin their recorder
-        # here so UI navigation cannot move an in-flight turn to another run.
+        # The selected recorder owns the single active hardware run. Browser
+        # history navigation is separate. Agent turns also pin their recorder
+        # so background work is always written to its originating run.
         self._run_recorder_context: contextvars.ContextVar[RunRecorder | None] = (
             contextvars.ContextVar("droplogic_agent_run_recorder", default=None)
         )
@@ -413,6 +413,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 str(run_log_dir(runs_dir, self.recorder.run_id)),
             )
         self.clients: set[Any] = set()
+        # A browser can inspect a historical run while the selected recorder
+        # remains the single active run that owns MCP and hardware.
+        self._dashboard_view_recorders: dict[Any, RunRecorder] = {}
+        self._dashboard_history_ids: dict[Any, str] = {}
         self.live_clients: set[Any] = set()
         self.stage_clients: set[Any] = set()
         self._client_send_locks: dict[Any, asyncio.Lock] = {}
@@ -458,8 +462,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
     @recorder.setter
     def recorder(self, recorder: RunRecorder) -> None:
-        # Assignments always change the run displayed by the dashboard. A
-        # scoped agent keeps seeing its immutable recorder through the getter.
+        # Assignments change the active hardware run, not other browsers' views.
+        # A scoped agent keeps its immutable recorder through the getter.
         self._selected_recorder = recorder
 
     @staticmethod
@@ -560,6 +564,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             lifecycle_status = None
         return {
             "run_id": recorder.run_id,
+            "active_run_id": self._selected_recorder.run_id,
+            "active_run_busy": self.run_switch_blocker() is not None,
+            "read_only": recorder.run_id != self._selected_recorder.run_id,
             **({"runs": recorder.list_runs(),
                 "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder)} if include_history else {}),
             "now": self.now,
@@ -1157,8 +1164,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     async def notify_recorded_event(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
         # Do not inject an event from an in-flight agent/background run into a
         # different run currently displayed in the UI.
-        if recorder.run_id == self._selected_recorder.run_id:
-            await self.broadcast_event(event)
+        clients = {
+            client for client in getattr(self, "clients", set())
+            if getattr(self, "_dashboard_view_recorders", {}).get(client, self._selected_recorder).run_id == recorder.run_id
+        }
+        if clients:
+            await self.broadcast_to_clients(clients, {"type": "event", "event": event}, timeout_seconds=5.0)
         await self._dispatch_event_wakeups(event)
         if event.get("type") in {"agent_prompt", "agent_steer"}:
             reminder = self._webhook_handoff_tasks.pop(recorder.run_id, None)
@@ -1294,9 +1305,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         )
         fields.setdefault("run_id", target_run_id)
         event = target_recorder.append(event_type, **fields)
-        if target_run_id == self._selected_recorder.run_id:
-            await self.broadcast_event(event)
-        await self._dispatch_event_wakeups(event)
+        await self.notify_recorded_event(target_recorder, event)
         return event
 
     def _restore_event_wakeups(self) -> None:
@@ -2652,6 +2661,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
     async def handle_ws(self, websocket: Any) -> None:
         self.clients.add(websocket)
+        if not hasattr(self, "_dashboard_view_recorders"):
+            self._dashboard_view_recorders = {}
+        self._dashboard_view_recorders[websocket] = self._selected_recorder
+        if not hasattr(self, "_dashboard_history_ids"):
+            self._dashboard_history_ids = {}
         message_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -2672,11 +2686,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         return
                     event = await self.record("ui_error", level="error", message=str(exc))
                     await self.safe_send(websocket, {"type": "event", "event": event})
-                    if message.get("type") in {"new_run", "select_run"}:
+                    if message.get("type") in {"new_run", "select_run", "start_ai_eval", "activate_run"}:
                         await self.safe_send(websocket, {
                             "type": "status_error",
                             "source": "run_history",
                             "error": str(exc),
+                            "run_id": message.get("run_id"),
                         })
 
         message_task = asyncio.create_task(process_messages())
@@ -2684,7 +2699,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await websocket.send(json.dumps({
                 "type": "status",
                 "status": {
-                    "run_id": self.recorder.run_id,
+                    "run_id": self._selected_recorder.run_id,
+                    "active_run_id": self._selected_recorder.run_id,
                     "now": getattr(self, "now", ""),
                     "mcp": {"running": bool(getattr(getattr(self, "mcp", None), "running", False))},
                     "live": {
@@ -2706,7 +2722,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     elif message.get("type") == "get_run_loaded":
                         # History is intentionally lazy; it can contain tens of
                         # thousands of events and temperature samples.
-                        spawn_background(self.send_initial_dashboard_payload(websocket))
+                        spawn_background(self.send_initial_dashboard_payload(websocket, str(message.get("run_id") or "")))
                     elif (
                         message.get("type") == "mcp_tool"
                         and str(message.get("tool") or "").strip() == "move_stage"
@@ -2732,23 +2748,33 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if background_tasks:
                 await asyncio.gather(*background_tasks, return_exceptions=True)
             self.clients.discard(websocket)
+            self._dashboard_view_recorders.pop(websocket, None)
+            self._dashboard_history_ids.pop(websocket, None)
             getattr(self, "_streamer_snapshot_clients", set()).discard(websocket)
             self._client_send_locks.pop(websocket, None)
 
     async def send_dashboard_status(self, websocket: Any) -> None:
         try:
-            status = await asyncio.to_thread(self.status)
+            recorder = getattr(self, "_dashboard_view_recorders", {}).get(websocket, self._selected_recorder)
+            status = await asyncio.to_thread(self.status) if recorder is self._selected_recorder else await asyncio.to_thread(self.status, recorder)
             await self.safe_send(websocket, {"type": "status", "status": status})
         except Exception as exc:
             if not websocket_closed_ok(exc):
                 await self.safe_send(websocket, {"type": "status_error", "error": str(exc)})
 
-    async def send_initial_dashboard_payload(self, websocket: Any) -> None:
+    async def send_initial_dashboard_payload(self, websocket: Any, run_id: str = "") -> None:
         try:
-            recorder = self._selected_recorder
+            if not hasattr(self, "_dashboard_history_ids"):
+                self._dashboard_history_ids = {}
+            if run_id:
+                self._dashboard_view_recorders[websocket] = self._selected_recorder.open_run(run_id, remember_active=False)
+            recorder = getattr(self, "_dashboard_view_recorders", {}).get(websocket, self._selected_recorder)
             load_id = uuid.uuid4().hex
+            self._dashboard_history_ids[websocket] = load_id
             payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
             payload["history_load_id"] = load_id
+            if not self.history_view_is_current(websocket, recorder.run_id, load_id):
+                return
             await self.safe_send(websocket, payload)
             await self.send_dashboard_history_supplement(recorder, load_id, websocket)
         except Exception as exc:
@@ -2757,6 +2783,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "type": "status_error",
                     "source": "run_history",
                     "error": f"Dashboard history load failed: {exc}",
+                    "run_id": recorder.run_id if "recorder" in locals() else run_id,
                 })
 
     async def send_dashboard_history_supplement(self, recorder, load_id: str, websocket=None) -> None:
@@ -2766,7 +2793,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             payload["type"] = "run_history_supplement"
             payload["run_id"] = recorder.run_id
             payload["history_load_id"] = load_id
-            if self._selected_recorder.run_id != recorder.run_id:
+            if not self.history_view_is_current(websocket, recorder.run_id, load_id):
                 return
             if websocket is None:
                 await self.broadcast_json(payload)
@@ -2848,6 +2875,35 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 }
             )
 
+    def history_view_is_current(self, websocket: Any, run_id: str, load_id: str) -> bool:
+        viewed = getattr(self, "_dashboard_view_recorders", {}).get(websocket, self._selected_recorder)
+        history_ids = getattr(self, "_dashboard_history_ids", None)
+        return (viewed.run_id == run_id
+                and (history_ids is None or history_ids.get(websocket) == load_id))
+
+    def run_switch_blocker(self) -> str | None:
+        task = getattr(self, "_agent_task", None)
+        if task is not None and not task.done():
+            return "an agent is running"
+        if getattr(self, "_agent_queue", []):
+            return "agent work is queued"
+        if getattr(self, "_event_wakeups", {}):
+            return "an event continuation is armed"
+        live = getattr(self, "live", None) or {}
+        for key in ("scene", "runtime"):
+            snapshot = live.get(key) or {}
+            snapshot = snapshot.get("result", snapshot)
+            if (snapshot.get("executor") or {}).get("is_executing"):
+                return "hardware execution is running"
+            if (snapshot.get("planning_job") or {}).get("running"):
+                return "planning is running"
+        return None
+
+    def require_idle_run_switch(self) -> None:
+        blocker = self.run_switch_blocker()
+        if blocker:
+            raise RuntimeError(f"Cannot start or activate another run while {blocker}. Historical runs can still be inspected.")
+
     async def handle_message(
         self,
         websocket: Any,
@@ -2856,13 +2912,36 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         background: bool = False,
     ) -> None:
         msg_type = message.get("type")
+        views = getattr(self, "_dashboard_view_recorders", {})
+        viewed = views.get(websocket)
+        active = getattr(self, "_selected_recorder", None)
+        read_only_messages = {
+            "select_run", "activate_run", "get_status", "get_live", "list_runs", "load_older_events",
+            "new_run", "start_ai_eval", "rename_run", "auto_name_run", "delete_run", "delete_runs",
+            "reveal_artifact", "presets_get", "download_visualizer_frame", "load_audio_model",
+            "set_streamer_view", "set_streamer_snapshot_demand",
+            "settings_get", "settings_save", "settings_reveal", "settings_test",
+        }
+        # The stage socket is separate from the dashboard socket, so it has no
+        # browser view recorder. Require every hardware tool call to identify
+        # the active run and reject stale or unbound stage commands.
+        if active and msg_type == "mcp_tool":
+            requested_run_id = str(message.get("run_id") or "").strip()
+            if requested_run_id != active.run_id:
+                raise RuntimeError(
+                    "Hardware commands must target the active run. Historical runs are read-only."
+                )
+        if active and msg_type not in read_only_messages and (
+                (viewed and viewed.run_id != active.run_id)
+                or (message.get("run_id") and message["run_id"] != active.run_id)):
+            raise RuntimeError("This run is no longer selected for control. Historical runs are read-only; return to the active run.")
         if msg_type in {"matrix_plan_waypoint_paths", "matrix_plan_selection_move"} and not background:
             task = asyncio.create_task(self.run_background_dashboard_message(websocket, message))
             self._dashboard_tasks.add(task)
             task.add_done_callback(self._dashboard_tasks.discard)
             return
         if msg_type == "get_status":
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
         if msg_type == "get_live":
             # The dedicated live socket is preferred, but deployments behind a
@@ -2893,7 +2972,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             profile = self.ai.set_profile(profile_id)
             self.now = f"AI model: {profile.get('label') or profile_id}"
             await self.record("ai_profile_selected", profile=profile)
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "set_context_capture":
@@ -2907,9 +2986,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "new_run":
+            self.require_idle_run_switch()
             run_name = str(message.get("name") or "BoxMini experiment").strip()[:150]
             run_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else None
             self._switch_run(RunRecorder(Path(self.config.runs_dir), name=run_name, metadata=run_metadata))
+            self._dashboard_view_recorders[websocket] = self._selected_recorder
 
             self.context_capture_enabled = True
             self.now = "New run"
@@ -2919,6 +3000,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "start_ai_eval":
+            self.require_idle_run_switch()
             case_id = str(message.get("case_id") or "checkpoint_verification").strip()[:80]
             profile_id = str(message.get("profile_id") or "").strip()
             prompt = str(message.get("prompt") or "").strip()
@@ -2962,6 +3044,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 },
             }
             self._switch_run(RunRecorder(self.recorder.runs_dir, name=run_name, metadata=eval_meta))
+            self._dashboard_view_recorders[websocket] = self._selected_recorder
             await self.record("ai_eval_started", case_id=case_id, hardware=hardware, profile_id=eval_meta["ai_eval"]["profile_id"], prompt=prompt)
             if not hardware:
                 await self.record("ai_eval_mode", mode="simulation_requested", message="Evaluation was launched without hardware permission; hardware calls must be treated as unavailable.")
@@ -2973,18 +3056,28 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         if msg_type == "select_run":
             run_id = str(message.get("run_id", "")).strip()
-            self._switch_run(self.recorder.open_run(run_id))
-            self.now = f"Loaded run {run_id}"
+            self._dashboard_view_recorders[websocket] = self._selected_recorder.open_run(run_id, remember_active=False)
+            task = asyncio.create_task(self.send_initial_dashboard_payload(websocket))
+            self._dashboard_tasks.add(task)
+            task.add_done_callback(self._dashboard_tasks.discard)
+            return
+
+        if msg_type == "activate_run":
+            self.require_idle_run_switch()
+            run_id = str(message.get("run_id", "")).strip()
+            self._switch_run(self._selected_recorder.open_run(run_id))
+            self._dashboard_view_recorders[websocket] = self._selected_recorder
             await self.broadcast_run_loaded()
             return
 
         if msg_type == "load_older_events":
-            run_id = str(message.get("run_id") or self.recorder.run_id).strip()
-            if run_id != self.recorder.run_id:
-                raise ValueError("Can only page events for the active run.")
+            viewed = self._dashboard_view_recorders.get(websocket, self._selected_recorder)
+            run_id = str(message.get("run_id") or viewed.run_id).strip()
+            if run_id != viewed.run_id:
+                raise ValueError("Can only page events for the run currently shown in this dashboard.")
             before_t = parse_optional_float(message.get("before_t"))
             limit = int(message.get("limit") or RUN_EVENT_OLDER_LIMIT)
-            recorder = self.recorder
+            recorder = viewed
             window = await asyncio.to_thread(recorder.event_window_for_run,
                 run_id,
                 before_t=before_t,
@@ -3020,7 +3113,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.broadcast_run_loaded()
             else:
                 await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "delete_runs":
@@ -3033,10 +3126,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if current_run_id in run_ids and remaining:
                 self._switch_run(self.recorder.open_run(str(remaining[0]["run_id"])))
                 await self.broadcast_run_loaded()
-                await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+                await self.safe_send(websocket, {"type": "status", "status": self.status()})
                 return
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "rename_run":
@@ -3044,7 +3137,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             name = str(message.get("name", "")).strip()
             self.recorder.rename_run(run_id, name)
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "goal_set":
@@ -3085,7 +3178,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     run_id=requested_run_id,
                 )
                 return
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "goal_pause":
@@ -3095,7 +3188,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal paused"
             await self.record("goal_paused", objective=goal.get("objective"))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "goal_resume":
@@ -3105,7 +3198,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal active"
             await self.record("goal_resumed", objective=goal.get("objective"))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "goal_clear":
@@ -3113,7 +3206,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             goal = self.goal_status()
             self.now = "Goal cleared"
             await self.record("goal_cleared", objective=goal.get("objective"))
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "auto_name_run":
@@ -3156,7 +3249,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self.ensure_live_polling()
             self.now = "MCP server running"
             event = await self.record("mcp_started", command=self.mcp.command_line())
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "stop_mcp":
@@ -3164,7 +3257,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await self.mcp.stop()
             self.now = "MCP server stopped"
             await self.record("mcp_stopped")
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "presets_get":
@@ -3221,7 +3314,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running and result.get("ok") is not False:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "reveal_artifact":
@@ -3419,7 +3512,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if stage_command:
                 self._stage_command_inflight = False
             else:
-                await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+                await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "transcribe_audio":
@@ -3520,7 +3613,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "calibration_set_speed":
@@ -3795,7 +3888,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     ensure_ascii=True,
                 )
             )
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "calibration_save":
@@ -3822,7 +3915,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "paint_matrix_rect":
@@ -4114,7 +4207,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "max_width": max_width,
                     "max_height": max_height,
                 }
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         if msg_type == "set_streamer_snapshot_demand":
@@ -4174,9 +4267,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if msg_type == "ask_agent":
             requested_run_id = str(message.get("run_id", "")).strip()
             if requested_run_id and requested_run_id != self.recorder.run_id:
-                self._switch_run(self.recorder.open_run(requested_run_id))
-                self.now = f"Loaded run {requested_run_id}"
-                await self.broadcast_run_loaded()
+                raise RuntimeError("Historical runs are read-only. Activate this run explicitly before sending a prompt.")
             prompt = str(message.get("prompt", "")).strip()
             correction = await self.cancel_superseded_thermal_work(prompt)
             if correction and self._agent_task is not None and not self._agent_task.done():
@@ -4187,9 +4278,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if msg_type == "steer_agent":
             requested_run_id = str(message.get("run_id", "")).strip()
             if requested_run_id and requested_run_id != self.recorder.run_id:
-                self._switch_run(self.recorder.open_run(requested_run_id))
-                self.now = f"Loaded run {requested_run_id}"
-                await self.broadcast_run_loaded()
+                raise RuntimeError("Historical runs are read-only. Activate this run explicitly before sending a prompt.")
             prompt = str(message.get("prompt", "")).strip()
             await self.cancel_superseded_thermal_work(prompt)
             if self._agent_task is not None and not self._agent_task.done():
@@ -4205,7 +4294,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         if msg_type in {"stop_agent", "cancel_agent"}:
             await self.cancel_agent("Cancelled by user")
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await self.safe_send(websocket, {"type": "status", "status": self.status()})
             return
 
         await self.record("unknown_message", level="warning", message=message)
@@ -4308,7 +4397,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             live = await self.collect_live_snapshot(include_state=True)
             self.live = live
             await self.broadcast_live_json({"type": "live", "live": live})
-        await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+        await self.safe_send(websocket, {"type": "status", "status": self.status()})
 
     async def read_stage_motion_params(self) -> dict[str, float] | None:
         payload = compact_tool_payload(await self.safe_tool("stage_motion_params", {}))
@@ -7019,6 +7108,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return artifact, image_bytes
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        if payload.get("type") == "status":
+            await asyncio.gather(*(self.send_dashboard_status(client) for client in list(self.clients)))
+            return
         await self.broadcast_to_clients(self.clients, payload, timeout_seconds=5.0)
 
     async def broadcast_live_json(self, payload: dict[str, Any], timeout_seconds: float = 1.0) -> None:
@@ -7078,6 +7170,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if websocket is None:
             return
         try:
+            if payload.get("type") == "status":
+                viewed = getattr(self, "_dashboard_view_recorders", {}).get(websocket)
+                if viewed is not None and payload.get("status", {}).get("run_id") != viewed.run_id:
+                    payload = {**payload, "status": await asyncio.to_thread(self.status, viewed)}
             await self.send_text(
                 websocket,
                 json.dumps(payload, ensure_ascii=True),
@@ -7088,6 +7184,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise
 
     async def send_text(self, websocket: Any, message: str, timeout_seconds: float | None = None) -> None:
+        if not hasattr(self, "_client_send_locks"):
+            self._client_send_locks = {}
         lock = self._client_send_locks.get(websocket)
         if lock is None:
             lock = asyncio.Lock()
@@ -7102,14 +7200,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await asyncio.wait_for(send_locked(), timeout=max(0.001, float(timeout_seconds)))
 
     async def broadcast_run_loaded(self) -> None:
-        recorder = self._selected_recorder
-        load_id = uuid.uuid4().hex
-        payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
-        payload["history_load_id"] = load_id
-        await self.broadcast_json(payload)
-        task = asyncio.create_task(self.send_dashboard_history_supplement(recorder, load_id))
-        self._dashboard_tasks.add(task)
-        task.add_done_callback(self._dashboard_tasks.discard)
+        # Only the initiating client changes view. Other browsers keep their
+        # conversation and scroll, including browsers viewing the former active run.
+        for client in list(self.clients):
+            viewed = self._dashboard_view_recorders.get(client, self._selected_recorder)
+            if viewed.run_id == self._selected_recorder.run_id:
+                task = asyncio.create_task(self.send_initial_dashboard_payload(client))
+                self._dashboard_tasks.add(task)
+                task.add_done_callback(self._dashboard_tasks.discard)
+            else:
+                await self.send_dashboard_status(client)
+                await self.safe_send(client, {"type": "runs", "runs": self._selected_recorder.list_runs()})
 
     def run_loaded_payload(self, *, recorder=None, recent_only: bool = False) -> dict[str, Any]:
         recorder = recorder or self._selected_recorder

@@ -87,6 +87,8 @@ const state = {
   runsOpen: false,
   controlsOpen: false,
   selectedRunId: "",
+  activeRunId: "",
+  viewingHistorical: false,
   settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "" },
   forceConversationRender: false,
   liveRenderQueued: false,
@@ -683,6 +685,12 @@ function mergeLiveWithMatrixCache(live, options = {}) {
   const scene = nextLive?.scene?.result || nextLive?.scene;
   const cachedPreview = state.matrixSceneCache?.scene?.result || state.matrixSceneCache?.scene;
   const currentRun = state.selectedRunId || state.status?.run_id || "";
+  // A historical run may be inspected while the active MCP keeps streaming
+  // the physical matrix. Keep that live state for status panels, but never
+  // let its scene replace the immutable scene belonging to the selected run.
+  if (state.viewingHistorical && state.matrixSceneCache?.run_id === currentRun && cachedPreview?.available) {
+    return { ...nextLive, scene: cachedPreview };
+  }
   const experiment = experimentStateFromLive(nextLive);
   const authoritativeState = experiment.available && experiment.restore_required === false;
   if (scene?.recovery_preview) return nextLive;
@@ -1546,24 +1554,41 @@ function render() {
   setText("liveStateAdvanced", state.live?.updated_at || state.status?.live?.updated_at || "-");
   setText("now", state.status?.now || "Idle");
   state.runs = state.status?.runs || state.runs;
+  const historical = state.viewingHistorical === true || state.runHistoryLoading;
+  const viewMode = $("runViewMode");
+  if (viewMode) viewMode.hidden = !historical;
+  const returnButton = $("returnActiveRun");
+  if (returnButton) {
+    returnButton.hidden = !historical;
+    returnButton.textContent = state.activeRunId ? "Active run" : "Return";
+  }
+  const activateButton = $("activateViewedRun");
+  if (activateButton) {
+    activateButton.hidden = !state.viewingHistorical;
+    activateButton.disabled = state.runHistoryLoading || Boolean(state.status?.active_run_busy);
+    activateButton.title = activateButton.disabled ? "Another run still has active work" : "Make this the active run without resetting hardware";
+  }
+  for (const id of ["newRun", "startAiEval"]) {
+    if ($(id)) $(id).disabled = Boolean(state.status?.active_run_busy) || state.runHistoryLoading;
+  }
   const askButton = $("askAgent");
   if (askButton) {
-    askButton.disabled = false;
+    askButton.disabled = historical;
     askButton.textContent = state.agentBusy ? "Steer" : "Send";
   }
   const queueButton = $("queueAgent");
   if (queueButton) {
     const queueLength = Math.max(0, Number(state.status?.agent_queue_length || 0));
-    queueButton.disabled = false;
+    queueButton.disabled = historical;
     queueButton.textContent = queueLength ? `Queue ${queueLength}` : "Queue";
     queueButton.title = queueLength
       ? `${queueLength} prompt${queueLength === 1 ? "" : "s"} waiting`
       : "Queue this prompt after the current agent turn";
   }
   const stopButton = $("stopAgent");
-  if (stopButton) stopButton.disabled = !state.agentBusy;
+  if (stopButton) stopButton.disabled = historical || !state.agentBusy;
   const cancelButton = $("cancelAgent");
-  if (cancelButton) cancelButton.disabled = !state.agentBusy;
+  if (cancelButton) cancelButton.disabled = historical || !state.agentBusy;
   applyDashboardLayout({ repaint: false });
   updateAudioUi();
   renderLive();
@@ -2300,15 +2325,23 @@ function renderGoalStrip() {
   const setButton = $("setGoal");
   const toggleButton = $("toggleGoal");
   const clearButton = $("clearGoal");
+  const historical = state.viewingHistorical === true || state.runHistoryLoading;
+  const promptInput = $("agentPrompt");
+  if (promptInput) {
+    promptInput.disabled = historical;
+    promptInput.placeholder = historical ? "Historical run · read-only. Return to the active run to send a message." : "Tell the agent what to do...";
+  }
+  if (setButton) setButton.disabled = historical;
   if (setButton) setButton.textContent = hasGoal ? "Update" : "Set";
   if (toggleButton) {
     toggleButton.textContent = paused ? "Resume" : "Pause";
-    toggleButton.disabled = !hasGoal || complete;
+    toggleButton.disabled = historical || !hasGoal || complete;
   }
-  if (clearButton) clearButton.disabled = !hasGoal;
+  if (clearButton) clearButton.disabled = historical || !hasGoal;
 }
 
 function setGoalFromPrompt() {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
   const input = $("agentPrompt");
   const trimmed = (input?.value || "").trim();
   if (!trimmed) {
@@ -3701,7 +3734,20 @@ function conversationGroup(event) {
   return "system";
 }
 
+function dashboardMessageIsReadOnly(message) {
+  return new Set([
+    "select_run", "activate_run", "get_status", "get_live", "get_run_loaded", "list_runs", "load_older_events",
+    "new_run", "start_ai_eval", "rename_run", "auto_name_run", "delete_run", "delete_runs",
+    "reveal_artifact", "presets_get", "download_visualizer_frame", "load_audio_model",
+    "set_streamer_view", "set_streamer_snapshot_demand",
+  ]).has(message.type);
+}
+
 function send(message) {
+  if (state.viewingHistorical && !dashboardMessageIsReadOnly(message)) {
+    throw new Error("Historical runs are read-only. Return to the active run to send commands.");
+  }
+  if (message.type === "mcp_tool") message = { ...message, run_id: state.selectedRunId || state.status?.run_id || "" };
   if (message.type === "mcp_tool" && ["start_plan", "resume_plan", "execute_segment_to_breakpoint", "start_execute_until_breakpoint"].includes(message.tool)
       && !hardwareReadyForPlan()) {
     throw new Error("Initialize BoxMini and restore the saved plan before execution.");
@@ -3713,6 +3759,8 @@ function send(message) {
 }
 
 function sendStageMotionTool(message) {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
+  message = { ...message, run_id: state.selectedRunId || state.status?.run_id || "" };
   const stageSocket = state.stageWs;
   if (stageSocket?.readyState === WebSocket.OPEN && state.stageWsCanMove) {
     stageSocket.send(JSON.stringify(message));
@@ -4605,7 +4653,7 @@ function connect() {
     state.wsLastHeartbeatAt = 0;
     appendEvent({ ts: new Date().toISOString(), type: "ui_connected" });
     beginRunHistoryLoad();
-    send({ type: "get_run_loaded" });
+    send({ type: "get_run_loaded", run_id: state.selectedRunId || "" });
     state.streamerLevels.snapshotDemand = null;
     syncStreamerSnapshotDemand(true);
     state.streamerView.lastRequestKey = "";
@@ -4643,7 +4691,15 @@ function connect() {
       }
     } else if (data.type === "status") {
       if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
-      state.status = data.status;
+      state.activeRunId = data.status?.active_run_id || data.status?.run_id || state.activeRunId;
+      if (state.selectedRunId && data.status?.run_id && data.status.run_id !== state.selectedRunId) {
+        state.status = { ...state.status, active_run_id: state.activeRunId, active_run_busy: data.status.active_run_busy };
+        state.viewingHistorical = Boolean(state.activeRunId && state.selectedRunId !== state.activeRunId);
+        render();
+        return;
+      }
+      state.status = { ...state.status, ...data.status };
+      state.viewingHistorical = Boolean(state.activeRunId && state.selectedRunId && state.selectedRunId !== state.activeRunId);
       syncSpeechConfig(data.status?.speech);
       if (data.status?.run_id) state.selectedRunId = data.status.run_id;
       state.agentBusy = Boolean(data.status?.agent_busy);
@@ -4834,9 +4890,11 @@ function connect() {
       render();
     } else if (data.type === "status_error") {
       if (data.source === "run_history") {
+        if (data.run_id && state.pendingRunId && state.pendingRunId !== "__new__" && data.run_id !== state.pendingRunId) return;
         state.runHistoryLoading = false;
         state.pendingRunId = "";
         state.selectedRunId = state.status?.run_id || state.previousRunId || "";
+        state.viewingHistorical = Boolean(state.activeRunId && state.selectedRunId !== state.activeRunId);
       }
       appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "error", message: data.error || "Could not load run history" });
     } else if (data.type === "run_history_supplement") {
@@ -4855,7 +4913,7 @@ function connect() {
       resetTimelinePhotoEvents(data.timeline_photo_events || []);
       applyTemperatureHistory(data.temperature_history);
       state.runs = data.runs || state.runs;
-      if (state.status?.mcp?.running === false && data.historical_scene?.available) {
+      if (data.historical_scene?.available) {
         state.matrixSceneCache = { run_id: data.run_id, scene: data.historical_scene };
         state.live = mergeLiveWithMatrixCache(state.live || {});
       }
@@ -4863,6 +4921,7 @@ function connect() {
       state.lastRenderedConversationKey = "";
       render();
     } else if (data.type === "run_loaded") {
+      if (!state.runHistoryLoading && state.selectedRunId && data.status?.run_id !== state.selectedRunId) return;
       if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
       if (state.pendingRunId === "__new__" && data.status?.run_id === state.previousRunId) return;
       state.runHistoryLoading = false;
@@ -4871,9 +4930,11 @@ function connect() {
       state.pendingRunId = "";
       const sameRun = state.status?.run_id === data.status?.run_id;
       state.status = { ...state.status, ...data.status, goal: data.status?.goal ?? (sameRun ? state.status?.goal : null) };
+      state.activeRunId = data.status?.active_run_id || data.status?.run_id || state.activeRunId;
       syncSpeechConfig(data.status?.speech);
       state.runs = data.runs || state.runs;
       state.selectedRunId = data.status?.run_id || "";
+      state.viewingHistorical = Boolean(state.activeRunId && state.selectedRunId && state.activeRunId !== state.selectedRunId);
       // Selecting a conversation must not replace the current physical machine
       // with a past run's scene or stage position.
       resetTimelineLiveBootstrap();
@@ -4882,7 +4943,7 @@ function connect() {
       state.loadingRunEvents = [];
       resetRunEvents([...(data.events || []), ...buffered].sort((a, b) => Number(a.t || 0) - Number(b.t || 0)), data.event_window || {});
       if (!data.history_pending) resetTimelinePhotoEvents(data.timeline_photo_events || []);
-      if (data.status?.mcp?.running === false && data.historical_scene?.available) {
+      if (data.historical_scene?.available) {
         state.matrixSceneCache = { run_id: state.selectedRunId, scene: data.historical_scene };
         state.live = mergeLiveWithMatrixCache(state.live || {});
       }
@@ -5636,6 +5697,19 @@ window.addEventListener("DOMContentLoaded", () => {
     renderRuns();
   };
   $("newRun").onclick = () => createAndJoinNewRun();
+  $("returnActiveRun").onclick = () => {
+    const runId = state.activeRunId || state.status?.active_run_id || "";
+    if (!runId) return;
+    beginRunHistoryLoad(runId);
+    state.selectedRunId = runId;
+    state.viewingHistorical = false;
+    send({ type: "select_run", run_id: runId });
+  };
+  $("activateViewedRun").onclick = () => {
+    if (!state.viewingHistorical || state.status?.active_run_busy) return;
+    beginRunHistoryLoad(state.selectedRunId);
+    send({ type: "activate_run", run_id: state.selectedRunId });
+  };
   $("startAiEval").onclick = () => startAiReasoningEval();
   $("selectAllRuns").onclick = () => toggleSelectAllRuns();
   $("deleteSelectedRuns").onclick = () => deleteSelectedRuns();
@@ -5747,6 +5821,7 @@ function setActiveTab(name) {
 }
 
 function sendAgentPrompt() {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
   const input = $("agentPrompt");
   const prompt = input.value.trim();
   if (!prompt) return;
@@ -5758,6 +5833,7 @@ function sendAgentPrompt() {
 }
 
 function queueAgentPrompt() {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
   const input = $("agentPrompt");
   const prompt = input.value.trim();
   if (!prompt) return;
@@ -6860,7 +6936,7 @@ function renderRuns() {
   for (const run of runs) {
     const item = document.createElement("li");
     item.className = "run-item";
-    if (run.run_id === state.status?.run_id || run.active) item.classList.add("active");
+    if (run.run_id === (state.activeRunId || state.status?.run_id)) item.classList.add("active");
     if (run.run_id === state.selectedRunId) item.classList.add("current");
     if (state.selectedRuns.has(run.run_id)) item.classList.add("selected");
 
@@ -6868,7 +6944,7 @@ function renderRuns() {
     checkbox.type = "checkbox";
     checkbox.className = "run-check";
     checkbox.checked = state.selectedRuns.has(run.run_id);
-    checkbox.disabled = run.run_id === state.status?.run_id || run.active;
+    checkbox.disabled = Boolean(state.status?.active_run_busy) && run.run_id === (state.activeRunId || state.status?.run_id);
     checkbox.onchange = () => {
       if (checkbox.checked) state.selectedRuns.add(run.run_id);
       else state.selectedRuns.delete(run.run_id);
@@ -6880,6 +6956,7 @@ function renderRuns() {
     main.onclick = () => {
       beginRunHistoryLoad(run.run_id);
       state.selectedRunId = run.run_id;
+      state.viewingHistorical = Boolean(state.activeRunId && run.run_id !== state.activeRunId);
       state.conversationAtLatest = true;
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
