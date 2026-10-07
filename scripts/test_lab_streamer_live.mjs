@@ -4,6 +4,54 @@ import { chromium } from "playwright";
 const url = process.env.DASHBOARD_URL || "http://127.0.0.1:8787/";
 const browser = await chromium.launch({ headless: true });
 
+async function startDisplayMonitor(page) {
+  await page.evaluate(() => {
+    window.__streamerDisplaySamples = [];
+    window.__streamerDisplayTimer = window.setInterval(() => {
+      const img = document.getElementById("streamerFrame");
+      const canvas = document.getElementById("streamerCanvas");
+      const viewer = img.closest(".viewer.streamer");
+      const expectedProcessed = state.streamerLevels.panelOpen
+        || state.streamerLevels.autoLive
+        || streamerLevelsHasAdjustment();
+      const ready = viewer.classList.contains("levels-ready");
+      const status = document.getElementById("streamerProcessingStatus");
+      const sample = {
+        expectedProcessed, ready,
+        rawVisible: getComputedStyle(img).visibility !== "hidden",
+        canvasVisible: getComputedStyle(canvas).display !== "none",
+        waitingVisible: !status.hidden,
+        disconnected: viewer.classList.contains("stream-disconnected"),
+      };
+      if (ready && canvas.width && canvas.height) {
+        const preview = document.createElement("canvas");
+        preview.width = 8;
+        preview.height = 8;
+        const ctx = preview.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(canvas, 0, 0, 8, 8);
+        const pixels = ctx.getImageData(0, 0, 8, 8).data;
+        sample.hasSignal = pixels.some((value, index) => index % 4 !== 3 && value > 8);
+      }
+      window.__streamerDisplaySamples.push(sample);
+    }, 40);
+  });
+}
+
+async function assertDisplayMonitor(page) {
+  const samples = await page.evaluate(() => {
+    window.clearInterval(window.__streamerDisplayTimer);
+    return window.__streamerDisplaySamples;
+  });
+  const active = samples.filter((item) => item.expectedProcessed);
+  assert.ok(active.length >= 100, `too few processed-display observations: ${active.length}`);
+  assert.ok(active.every((item) => !item.rawVisible), "raw MJPEG blinked through active histogram");
+  assert.ok(active.every((item) => item.ready ? item.canvasVisible : item.waitingVisible || item.disconnected),
+    "processed display became blank without a processing or disconnection state");
+  assert.ok(active.every((item) => !item.ready || item.hasSignal), "processed canvas became black");
+  assert.ok(active.some((item) => item.ready && item.canvasVisible), "processed canvas was never visible");
+  console.log(`display continuity: ${active.length} active observations, no raw-frame blink`);
+}
+
 async function sample(page) {
   return page.evaluate(async () => {
     const img = document.getElementById("streamerFrame");
@@ -83,6 +131,7 @@ try {
   });
 
   await phase(page, "direct");
+  await startDisplayMonitor(page);
   await page.locator("#streamerLevelsToggle").click();
   await page.waitForFunction(() => state.streamerLevels.processedReady, { timeout: 15000 });
   await page.locator("#streamerBlackLevel").fill("25");
@@ -97,6 +146,7 @@ try {
   await page.waitForFunction((id) => state.streamerView.directStreamId !== id && state.streamerView.directLoaded,
     oldId, { timeout: 15000 });
   await phase(page, "reconnected histogram", { processed: true, count: 7 });
+  await assertDisplayMonitor(page);
   console.log("Lab camera MJPEG and histogram test passed");
 } finally {
   await browser.close();

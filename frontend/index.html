@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=20261007-mjpeg-recovery" />
+    <link rel="stylesheet" href="/styles.css?v=20261007-compact-composer" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
   </head>
@@ -419,16 +419,19 @@
                   <button id="queueAgent" type="button" title="Queue for the agent">Queue</button>
                   <button id="stopAgent" class="danger-button" type="button" title="Stop agent">Stop</button>
                 </div>
-                <fieldset class="audio-control-group">
-                  <legend>Audio</legend>
-                  <button id="loadAudio" class="audio-load-button" type="button" title="Load local audio model">Load</button>
-                  <button id="wakeInput" class="wake-button" type="button" title="Listen for wake word" aria-label="Listen for wake word">
-                    Wake mode
-                  </button>
-                  <button id="audioInput" class="audio-button" type="button" title="Record local speech-to-text audio" aria-label="Record audio">
-                    <span class="mic-icon" aria-hidden="true"></span>
-                  </button>
-                </fieldset>
+                <details id="audioDisclosure" class="audio-disclosure">
+                  <summary><span class="audio-disclosure-chevron" aria-hidden="true"></span><span>Audio</span></summary>
+                  <fieldset class="audio-control-group">
+                    <legend>Audio controls</legend>
+                    <button id="loadAudio" class="audio-load-button" type="button" title="Load local audio model">Load</button>
+                    <button id="wakeInput" class="wake-button" type="button" title="Listen for wake word" aria-label="Listen for wake word">
+                      Wake mode
+                    </button>
+                    <button id="audioInput" class="audio-button" type="button" title="Record local speech-to-text audio" aria-label="Record audio">
+                      <span class="mic-icon" aria-hidden="true"></span>
+                    </button>
+                  </fieldset>
+                </details>
               </div>
               <div id="audioStatus" class="audio-status" aria-live="polite"></div>
             </div>
@@ -448,7 +451,7 @@
                   <span class="filter-chevron" aria-hidden="true"></span>
                   Conversation Filters
                 </button>
-                <label class="ai-profile-picker">
+                <label class="ai-profile-picker composer-model-picker">
                   <span>Model</span>
                   <select id="aiProfileSelect" aria-label="AI model"></select>
                 </label>
@@ -822,6 +825,6 @@
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/app.js?v=20261007-mjpeg-recovery"></script>
+    <script src="/app.js?v=20261007-compact-composer"></script>
   </body>
 </html>
