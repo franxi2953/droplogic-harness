@@ -36,7 +36,7 @@ root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
 # Individual overrides, optional:
 # runs = 'D:\Experiments\runs'
 # logs = 'D:\Experiments\harness-logs'
-# runtime = 'D:\Experiments\dashboard-runtime'
+# runtime = 'D:\Experiments\harness-runtime'
 
 [paths.droplogic]
 # captures = 'D:\Experiments\captures'
