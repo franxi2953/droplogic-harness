@@ -47,7 +47,7 @@ function Stop-ProcessTree {
 function Stop-ExistingDashboardProcesses {
     $processIds = [System.Collections.Generic.HashSet[int]]::new()
 
-    # The dashboard and proxy own these ports. Killing their trees also stops
+    # The Harness and proxy own these ports. Killing their trees also stops
     # any DropLogic MCP child started by the proxy.
     $owners = Get-NetTCPConnection -LocalPort 8787,8788,8789 -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty OwningProcess -Unique |
@@ -57,7 +57,7 @@ function Stop-ExistingDashboardProcesses {
     }
 
     # A stdio MCP process may not own a TCP port. Include only recognizable
-    # dashboard/MCP entry points, never every Python process on the machine.
+    # Harness/MCP entry points, never every Python process on the machine.
     $knownProcesses = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.ProcessId -ne $PID -and
@@ -69,10 +69,10 @@ function Stop-ExistingDashboardProcesses {
 
     foreach ($processId in $processIds) {
         try {
-            Write-LauncherLog "stopping dashboard process tree process_id=$processId restart=$Restart"
+            Write-LauncherLog "stopping Harness process tree process_id=$processId restart=$Restart"
             Stop-ProcessTree -ProcessId $processId
         } catch {
-            Write-Warning "Could not stop dashboard/MCP process $processId. Run PowerShell as Administrator if it is still running."
+            Write-Warning "Could not stop Harness/MCP process $processId. Run PowerShell as Administrator if it is still running."
         }
     }
     $remainingOwners = Get-NetTCPConnection -LocalPort 8787,8788,8789 -ErrorAction SilentlyContinue |
@@ -92,16 +92,16 @@ $dashboardHealthy = Test-DashboardHealthy
 
 if ($existingProcessIds.Count -gt 0 -and -not $Restart) {
     if (-not $dashboardHealthy) {
-        Write-LauncherLog "refusing implicit restart; dashboard ports occupied owners=$($existingProcessIds -join ',')"
+        Write-LauncherLog "refusing implicit restart; Harness ports occupied owners=$($existingProcessIds -join ',')"
         throw "Dashboard ports are occupied but its health check failed. Inspect the process, then use ./start.ps1 -Restart only when no hardware run is active."
     }
-    Write-LauncherLog "preserving healthy dashboard and MCP owners=$($existingProcessIds -join ',')"
+    Write-LauncherLog "preserving healthy Harness and MCP owners=$($existingProcessIds -join ',')"
     py -3.13 scripts\start_researcher.py
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Results Analysis could not start. Existing Dashboard and MCP were preserved; see the error above."
-        Write-LauncherLog "researcher start failed exit_code=$LASTEXITCODE; dashboard preserved"
+        Write-Warning "Results Analysis could not start. Existing Harness and MCP were preserved; see the error above."
+        Write-LauncherLog "researcher start failed exit_code=$LASTEXITCODE; Harness preserved"
     } else {
-        Write-LauncherLog "researcher ready; dashboard preserved"
+        Write-LauncherLog "researcher ready; Harness preserved"
     }
     if ($Open) {
         Start-Process $url
@@ -111,7 +111,7 @@ if ($existingProcessIds.Count -gt 0 -and -not $Restart) {
 }
 
 if ($Restart) {
-    Write-Warning "-Restart explicitly stops the Dashboard and its MCP process. Do not use it during an active hardware run."
+    Write-Warning "-Restart explicitly stops the Harness and its MCP process. Do not use it during an active hardware run."
     Stop-ExistingDashboardProcesses
 } else {
     $orphanedMcp = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
@@ -137,11 +137,11 @@ if ($Open) {
 }
 
 if ($Proxy) {
-    Write-LauncherLog "starting dashboard MCP proxy"
+    Write-LauncherLog "starting Harness MCP proxy"
     py -3.13 backend\mcp_proxy.py
-    Write-LauncherLog "dashboard MCP proxy exited exit_code=$LASTEXITCODE"
+    Write-LauncherLog "Harness MCP proxy exited exit_code=$LASTEXITCODE"
 } else {
-    Write-LauncherLog "starting dashboard server"
+    Write-LauncherLog "starting Harness server"
     py -3.13 backend\server.py
-    Write-LauncherLog "dashboard server exited exit_code=$LASTEXITCODE"
+    Write-LauncherLog "Harness server exited exit_code=$LASTEXITCODE"
 }
