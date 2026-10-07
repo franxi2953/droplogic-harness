@@ -7558,6 +7558,9 @@ def reveal_path_in_file_manager(path: Path) -> None:
 
 
 def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str | None = None, researcher=None, mjpeg_port: int = 8791) -> http.server.ThreadingHTTPServer:
+    stream_activity: dict[str, dict[str, Any]] = {}
+    stream_activity_lock = threading.Lock()
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -7572,6 +7575,18 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             if parsed.path == "/stream/streamer.mjpg":
                 self.serve_streamer(parsed.query)
                 return
+            if parsed.path == "/stream/streamer-status":
+                stream_id = (parse_qs(parsed.query).get("id") or [""])[0]
+                with stream_activity_lock:
+                    activity = dict(stream_activity.get(stream_id, {}))
+                body = json.dumps(activity or {"active": False, "last_byte_at": 0}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if parsed.path == "/run-artifact":
                 self.serve_run_artifact(parsed.query)
                 return
@@ -7579,6 +7594,13 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
 
         def serve_streamer(self, query: str) -> None:
             params = parse_qs(query)
+            stream_id = str((params.get("stream_id") or [""])[0])[:80]
+            if stream_id:
+                with stream_activity_lock:
+                    stream_activity[stream_id] = {"active": True, "last_byte_at": 0}
+                    if len(stream_activity) > 128:
+                        for old_id in list(stream_activity)[:-64]:
+                            stream_activity.pop(old_id, None)
             requested_source = str((params.get("source") or ["processed"])[0] or "processed").strip().lower()
             if requested_source not in {"latest", "processed", "snapshot", "raw", "camera_raw"}:
                 requested_source = "processed"
@@ -7610,11 +7632,19 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
                 headers_sent = True
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
+                    if stream_id:
+                        with stream_activity_lock:
+                            if stream_id in stream_activity:
+                                stream_activity[stream_id]["last_byte_at"] = time.time()
             except (OSError, http.client.HTTPException):
                 if not headers_sent:
                     self.send_error(502, "Camera stream unavailable")
             finally:
                 upstream.close()
+                if stream_id:
+                    with stream_activity_lock:
+                        if stream_id in stream_activity:
+                            stream_activity[stream_id]["active"] = False
 
         def do_POST(self) -> None:
             if researcher is not None and researcher.handle_http(self, "POST"):

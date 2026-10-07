@@ -14,6 +14,8 @@
     "test": "node --check scripts/bench_dashboard_ui.mjs && node --check scripts/bench_matrix_motion_live.mjs && node --check scripts/bench_agent_matrix_motion.mjs && node scripts/test_live_ui_updates.mjs",
     "test:goal-run": "node scripts/test_goal_run_isolation.mjs",
     "test:context-viewer": "node scripts/test_context_viewer.mjs",
+    "test:streamer": "node scripts/test_streamer_recovery.mjs",
+    "test:lab-streamer": "node scripts/test_lab_streamer_live.mjs",
     "test:layout": "node scripts/test_dashboard_layout.mjs",
     "test:lineage": "node scripts/test_droplet_lineage.mjs",
     "test:navigation": "node scripts/test_dashboard_navigation.mjs"

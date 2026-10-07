@@ -1855,12 +1855,43 @@ button:disabled {
   pointer-events: none;
 }
 
-.viewer.streamer.levels-active #streamerCanvas {
+.viewer.streamer.levels-ready #streamerCanvas {
   display: block;
 }
 
 .viewer.streamer.levels-active img {
   visibility: hidden;
+}
+
+.streamer-processing-status,
+.streamer-connection-status {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 214, 10, 0.3);
+  border-radius: 8px;
+  background: rgba(8, 9, 10, 0.84);
+  color: #fff3c4;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.streamer-connection-status {
+  border-color: rgba(255, 69, 58, 0.45);
+  color: #ffd7d3;
+}
+
+.viewer.streamer.stream-disconnected::after {
+  content: "";
+  position: absolute;
+  z-index: 4;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.68);
+  pointer-events: none;
 }
 
 .viewer.streamer.streamer-zoomed {
@@ -1956,6 +1987,14 @@ button:disabled {
 
 .streamer-levels-panel[hidden] {
   display: none;
+}
+
+@media (max-width: 600px) {
+  .streamer-levels-panel {
+    left: 10px;
+    right: auto;
+    width: min(316px, calc(100vw - 20px));
+  }
 }
 
 .streamer-levels-panel header {

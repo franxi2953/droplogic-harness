@@ -35,6 +35,7 @@ const STREAMER_LEVELS_PREVIEW_EDGE = 1024;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
+const STREAMER_STALE_MS = 6000;
 const eventPayloadCache = new WeakMap();
 const timelineRangeEventCache = new WeakMap();
 const matrixPathRevisionCache = new WeakMap();
@@ -163,6 +164,12 @@ const state = {
     directActive: false,
     directLoaded: false,
     directFailedAt: 0,
+    directStreamId: "",
+    directStartedAt: 0,
+    directHealthTimer: null,
+    directRetryTimer: null,
+    directRetryCount: 0,
+    directChecking: false,
   },
   streamerLevels: {
     panelOpen: false,
@@ -5250,11 +5257,15 @@ window.addEventListener("DOMContentLoaded", () => {
   streamerFrame?.addEventListener("load", () => {
     if (state.streamerView.firstFrameTimer) window.clearTimeout(state.streamerView.firstFrameTimer);
     state.streamerView.firstFrameTimer = null;
-    if (state.streamerView.directActive) state.streamerView.directLoaded = true;
+    if (state.streamerView.directActive) {
+      state.streamerView.directLoaded = true;
+      state.streamerView.directRetryCount = 0;
+      setStreamerConnectionState("connected");
+    }
     syncStreamerSnapshotDemand();
     applyStreamerView();
     requestStreamerResolutionUpdate();
-    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
     if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
     updateCalibrationOverlayGeometry();
@@ -7353,34 +7364,88 @@ function configureDirectStreamer(live) {
   const url = directStreamerUrlFromLive(live);
   const view = state.streamerView;
   if (!url) {
+    stopDirectStreamerMonitoring();
     if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
     view.firstFrameTimer = null;
     view.directUrl = "";
     view.directSrc = "";
     view.directActive = false;
     view.directLoaded = false;
+    setStreamerConnectionState("idle");
     syncStreamerSnapshotDemand();
     return false;
   }
-  if (Date.now() - Number(view.directFailedAt || 0) < 4000) return false;
   view.directUrl = url;
   view.directActive = true;
-  refreshDirectStreamerSrc();
+  if (!view.directRetryTimer) refreshDirectStreamerSrc();
   syncStreamerSnapshotDemand();
   return true;
 }
 
 function failDirectStreamer() {
   const view = state.streamerView;
+  if (!view.directActive || view.directRetryTimer) return;
   if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
   view.firstFrameTimer = null;
   view.directFailedAt = Date.now();
-  view.directActive = false;
   view.directLoaded = false;
   view.directSrc = "";
+  stopDirectStreamerMonitoring();
+  $("streamerFrame")?.removeAttribute("src");
+  setStreamerConnectionState("disconnected");
   syncStreamerSnapshotDemand();
-  ensureStreamerLevelsLiveLoop();
-  renderFrame("streamer", state.streamerLevels.snapshotFrame || state.live?.frames?.streamer);
+  const delay = Math.min(5000, 500 * (2 ** Math.min(view.directRetryCount++, 4)));
+  view.directRetryTimer = window.setTimeout(() => {
+    view.directRetryTimer = null;
+    if (view.directActive && view.directUrl) refreshDirectStreamerSrc(true);
+  }, delay);
+}
+
+function setStreamerConnectionState(value) {
+  const viewer = $("streamerFrame")?.closest(".viewer.streamer");
+  const status = $("streamerConnectionStatus");
+  if (!viewer || !status) return;
+  viewer.classList.toggle("stream-disconnected", value === "disconnected");
+  status.hidden = value !== "disconnected";
+  if (value === "disconnected") {
+    const processingStatus = $("streamerProcessingStatus");
+    if (processingStatus) processingStatus.hidden = true;
+  } else if (value === "connected") {
+    updateStreamerLevelsDisplayMode();
+  }
+}
+
+function stopDirectStreamerMonitoring() {
+  const view = state.streamerView;
+  if (view.directHealthTimer) window.clearInterval(view.directHealthTimer);
+  view.directHealthTimer = null;
+  if (view.directRetryTimer) window.clearTimeout(view.directRetryTimer);
+  view.directRetryTimer = null;
+  view.directChecking = false;
+}
+
+async function checkDirectStreamerHealth() {
+  const view = state.streamerView;
+  const id = view.directStreamId;
+  if (!id || !view.directActive || view.directChecking) return;
+  view.directChecking = true;
+  try {
+    const response = await fetch(`/stream/streamer-status?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error("stream status unavailable");
+    const activity = await response.json();
+    if (id !== view.directStreamId) return;
+    const lastByteAt = Number(activity.last_byte_at || 0) * 1000;
+    if (Date.now() - view.directStartedAt > STREAMER_STALE_MS
+        && (!activity.active || !lastByteAt || Date.now() - lastByteAt > STREAMER_STALE_MS)) {
+      failDirectStreamer();
+    }
+  } catch {
+    if (id === view.directStreamId && Date.now() - view.directStartedAt > STREAMER_STALE_MS) {
+      failDirectStreamer();
+    }
+  } finally {
+    view.directChecking = false;
+  }
 }
 
 function directStreamerUrlFromLive(live) {
@@ -7399,16 +7464,22 @@ function directStreamerUrlFromLive(live) {
   return "";
 }
 
-function refreshDirectStreamerSrc() {
+function refreshDirectStreamerSrc(force = false) {
   const view = state.streamerView;
   const img = $("streamerFrame");
   if (!view.directActive || !view.directUrl || !img) return false;
   const resolution = streamerResolutionForZoom();
   const url = directStreamerUrlWithOptions(view.directUrl, resolution);
-  if (url !== view.directSrc) {
+  if (force || url !== view.directSrc) {
+    stopDirectStreamerMonitoring();
+    view.directStreamId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    view.directStartedAt = Date.now();
+    const streamUrl = new URL(url, window.location.href);
+    streamUrl.searchParams.set("stream_id", view.directStreamId);
     view.directSrc = url;
     view.directLoaded = false;
-    img.src = url;
+    img.src = streamUrl.toString();
+    view.directHealthTimer = window.setInterval(checkDirectStreamerHealth, 2000);
     if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
     view.firstFrameTimer = window.setTimeout(() => {
       if (view.directActive && !view.directLoaded) failDirectStreamer();
@@ -13232,6 +13303,11 @@ function streamerLevelsHasAdjustment() {
   return Number(levels.black) > 0 || Number(levels.white) < 255;
 }
 
+function streamerLevelsProcessingEnabled() {
+  const levels = state.streamerLevels;
+  return Boolean(levels.panelOpen || levels.autoLive || streamerLevelsHasAdjustment());
+}
+
 function updateStreamerLevelsUi() {
   const black = $("streamerBlackLevel");
   const white = $("streamerWhiteLevel");
@@ -13273,6 +13349,7 @@ function setStreamerLevelsPanelOpen(open) {
   saveStreamerLevels();
   if (state.streamerLevels.panelOpen) {
     queueStreamerHistogramRefresh(true);
+    queueStreamerProcessedFrame();
   }
   updateStreamerLevelsDisplayMode();
   ensureStreamerLevelsLiveLoop();
@@ -13289,10 +13366,8 @@ function resetStreamerLevels() {
 }
 
 function streamerSnapshotDemanded() {
-  return Boolean(
-    state.streamerView.directUrl
-    && (!state.streamerView.directLoaded || state.streamerLevels.panelOpen || state.streamerLevels.autoLive || streamerLevelsHasAdjustment())
-  );
+  // The displayed MJPEG element is the sole source for histogram and levels.
+  return false;
 }
 
 function timelineMergedStopIntervals(markers) {
@@ -13356,31 +13431,22 @@ function cacheStreamerSnapshotFrame(frame) {
     if (state.streamerLevels.snapshotLoadingKey !== key) return;
     state.streamerLevels.snapshotLoadingKey = "";
     state.streamerLevels.snapshotSourceKey = key;
-    // The previous canvas belongs to the previous snapshot. Expose the raw
-    // MJPEG image until a processed canvas for this exact snapshot is ready.
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
+    // Keep the last processed frame visible while the new snapshot is being
+    // decoded and transformed. Showing the raw MJPEG image here causes the
+    // visible stream to alternate between processed and unprocessed frames.
     if (state.streamerLevels.panelOpen || state.streamerLevels.autoLive) {
       queueStreamerHistogramRefresh();
     }
-    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
   };
   img.onerror = () => {
     if (state.streamerLevels.snapshotLoadingKey === key) state.streamerLevels.snapshotLoadingKey = "";
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
   };
   img.src = `data:${mimeType};base64,${base64}`;
   return true;
 }
 
 function streamerLevelsSourceImage() {
-  if (state.streamerView.directActive) {
-    const snapshot = state.streamerLevels.snapshotImage;
-    return snapshot?.complete && snapshot.naturalWidth && snapshot.naturalHeight ? snapshot : null;
-  }
   return $("streamerFrame");
 }
 
@@ -13390,16 +13456,12 @@ function streamerLevelsSourceKey(img = streamerLevelsSourceImage()) {
   const source = rawSource.startsWith("data:")
     ? `${rawSource.length}:${rawSource.slice(-32)}`
     : rawSource;
-  return [
-    state.streamerView.directActive ? state.streamerLevels.snapshotSourceKey : source,
-    img.naturalWidth || 0,
-    img.naturalHeight || 0,
-  ].join("|");
+  return [source, img.naturalWidth || 0, img.naturalHeight || 0].join("|");
 }
 
 function ensureStreamerOffscreenCanvas(kind = "source") {
-  const key = kind === "histogram" ? "_histogramCanvas" : "_sourceCanvas";
-  const ctxKey = kind === "histogram" ? "_histogramCtx" : "_sourceCtx";
+  const key = `_${kind}Canvas`;
+  const ctxKey = `_${kind}Ctx`;
   if (!state.streamerLevels[key]) {
     state.streamerLevels[key] = document.createElement("canvas");
     state.streamerLevels[ctxKey] = state.streamerLevels[key].getContext("2d", {
@@ -13415,7 +13477,7 @@ function ensureStreamerOffscreenCanvas(kind = "source") {
 
 function drawStreamerSourceFrame(maxEdge = 2048) {
   const img = streamerLevelsSourceImage();
-  if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  if (!img || !img.naturalWidth || !img.naturalHeight) return null;
   const { canvas, ctx } = ensureStreamerOffscreenCanvas("source");
   if (!ctx) return null;
   const longestEdge = Math.max(img.naturalWidth, img.naturalHeight, 1);
@@ -13527,16 +13589,15 @@ function streamerAutoRangeFromHistogram(histogram = state.streamerLevels.histogr
       break;
     }
   }
-  if (white <= black) white = Math.min(255, black + 1);
+  // A nearly black transitional capture should not turn auto levels into a
+  // handful of values and make the next frame appear blank.
+  if (white - black < 16) return null;
   return { black, white };
 }
 
 function fitStreamerLevelsToHistogram(forceRefresh = false) {
   if (forceRefresh) refreshStreamerHistogram(true);
   if (!state.streamerLevels.histogram?.bins?.length || !state.streamerLevels.histogram.total) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
-    updateStreamerLevelsDisplayMode();
     return false;
   }
   const range = streamerAutoRangeFromHistogram();
@@ -13551,11 +13612,11 @@ function fitStreamerLevelsToHistogram(forceRefresh = false) {
   return true;
 }
 
-function refreshStreamerHistogram(force = false) {
+function refreshStreamerHistogram(force = false, sourceFrame = null) {
   if (!state.streamerLevels.panelOpen && !state.streamerLevels.autoLive) return;
   const now = performance.now();
   if (!force && now - Number(state.streamerLevels.histogramAt || 0) < STREAMER_HISTOGRAM_THROTTLE_MS) return;
-  const frame = drawStreamerSourceFrame(STREAMER_HISTOGRAM_SAMPLE_EDGE);
+  const frame = sourceFrame || drawStreamerSourceFrame(STREAMER_HISTOGRAM_SAMPLE_EDGE);
   if (!frame) {
     state.streamerLevels.histogram = null;
     renderStreamerHistogram(null);
@@ -13604,7 +13665,7 @@ function refreshStreamerHistogram(force = false) {
       updateStreamerLevelsUi();
       saveStreamerLevels();
       updateStreamerLevelsDisplayMode();
-      queueStreamerProcessedFrame();
+      if (!sourceFrame) queueStreamerProcessedFrame();
     }
   }
 }
@@ -13622,7 +13683,7 @@ function queueStreamerProcessedFrame() {
   if (state.streamerLevels.renderQueued) return;
   state.streamerLevels.renderQueued = true;
   const elapsed = performance.now() - Number(state.streamerLevels.processedAt || 0);
-  const delay = Math.max(0, 100 - elapsed);
+  const delay = Math.max(0, 65 - elapsed);
   state.streamerLevels.processedTimer = window.setTimeout(() => {
     state.streamerLevels.processedTimer = null;
     requestAnimationFrame(() => {
@@ -13636,15 +13697,14 @@ function queueStreamerProcessedFrame() {
 function updateStreamerLevelsDisplayMode() {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   if (!viewer) return;
-  const active = streamerLevelsHasAdjustment();
-  const currentKey = streamerLevelsSourceKey();
-  const processedCurrent = Boolean(
-    state.streamerLevels.processedReady
-    && state.streamerLevels.processedSourceKey
-    && state.streamerLevels.processedSourceKey === currentKey
-  );
-  viewer.classList.toggle("levels-active", active && processedCurrent);
+  const active = streamerLevelsProcessingEnabled();
+  viewer.classList.toggle("levels-active", active);
+  viewer.classList.toggle("levels-ready", active && state.streamerLevels.processedReady);
+  const processingStatus = $("streamerProcessingStatus");
+  if (processingStatus) processingStatus.hidden = !active || state.streamerLevels.processedReady || viewer.classList.contains("stream-disconnected");
   if (!active) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
     const canvas = $("streamerCanvas");
     if (canvas) {
       const ctx = canvas.getContext("2d");
@@ -13654,35 +13714,36 @@ function updateStreamerLevelsDisplayMode() {
   ensureStreamerLevelsLiveLoop();
 }
 
-function renderStreamerProcessedFrame() {
-  if (!streamerLevelsHasAdjustment()) {
+function renderStreamerProcessedFrame(sourceFrame = null) {
+  const ready = renderStreamerProcessedFrameOnce(sourceFrame);
+  const viewer = $("streamerFrame")?.closest(".viewer.streamer");
+  const status = $("streamerProcessingStatus");
+  if (status) {
+    status.hidden = !streamerLevelsProcessingEnabled()
+      || state.streamerLevels.processedReady
+      || viewer?.classList.contains("stream-disconnected");
+  }
+  return ready;
+}
+
+function renderStreamerProcessedFrameOnce(sourceFrame = null) {
+  if (!streamerLevelsProcessingEnabled()) {
     state.streamerLevels.processedReady = false;
     state.streamerLevels.processedSourceKey = "";
     return false;
   }
-  const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
+  const frame = sourceFrame || drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
   const canvas = $("streamerCanvas");
   if (!frame || !canvas) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source frame unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
-  // Set the backing dimensions before obtaining the context. Changing a
-  // canvas dimension clears its bitmap and can invalidate a context on some
-  // Chromium/GPU combinations.
-  if (canvas.width !== frame.width) canvas.width = frame.width;
-  if (canvas.height !== frame.height) canvas.height = frame.height;
-  const ctx = canvas.getContext("2d", {
-    alpha: false,
-    willReadFrequently: true,
-  });
+  const staged = ensureStreamerOffscreenCanvas("processed");
+  if (staged.canvas.width !== frame.width) staged.canvas.width = frame.width;
+  if (staged.canvas.height !== frame.height) staged.canvas.height = frame.height;
+  const ctx = staged.ctx;
   if (!ctx || ctx.isContextLost?.()) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "canvas context unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   clampStreamerLevels();
@@ -13690,17 +13751,11 @@ function renderStreamerProcessedFrame() {
   try {
     image = frame.ctx.getImageData(0, 0, frame.width, frame.height);
   } catch {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source pixels unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const data = image.data;
-  // A direct MJPEG stream can remain healthy while the optional snapshot
-  // used by the histogram/levels path is temporarily empty or black.  Do not
-  // hide the live <img> in that case: levels-active puts the canvas above it
-  // and would otherwise turn a healthy stream into a black panel.
+  // Keep the last displayed frame when the current capture has no signal.
   let signal = 0;
   const sampleStep = Math.max(1, Math.floor(Math.max(frame.width, frame.height) / 32));
   for (let y = 0; y < frame.height; y += sampleStep) {
@@ -13710,10 +13765,7 @@ function renderStreamerProcessedFrame() {
     }
   }
   if (signal === 0) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "source frame has no signal";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const black = Number(state.streamerLevels.black) || 0;
@@ -13736,24 +13788,16 @@ function renderStreamerProcessedFrame() {
     }
   }
   if (processedSignal === 0) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = "processed frame has no signal";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   try {
     ctx.putImageData(image, 0, 0);
   } catch (error) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = error?.message || "could not draw processed frame";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
-  // Verify the visible canvas itself. A successful putImageData call can still
-  // produce a blank surface after a GPU/context loss; keep the live stream
-  // visible instead of hiding it behind that blank canvas.
+  // Validate the staged bitmap before replacing the visible canvas.
   try {
     if (ctx.isContextLost?.()) throw new Error("canvas context lost");
     const visible = ctx.getImageData(0, 0, frame.width, frame.height).data;
@@ -13766,25 +13810,41 @@ function renderStreamerProcessedFrame() {
     }
     if (visibleSignal === 0) throw new Error("visible canvas is blank");
   } catch (error) {
-    state.streamerLevels.processedReady = false;
-    state.streamerLevels.processedSourceKey = "";
     state.streamerLevels.processedError = error?.message || "visible canvas unavailable";
-    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
+  if (canvas.width !== frame.width) canvas.width = frame.width;
+  if (canvas.height !== frame.height) canvas.height = frame.height;
+  const visibleCtx = canvas.getContext("2d", { alpha: false });
+  if (!visibleCtx || visibleCtx.isContextLost?.()) return false;
+  visibleCtx.drawImage(staged.canvas, 0, 0);
   state.streamerLevels.processedReady = true;
   state.streamerLevels.processedSourceKey = frame.key;
   state.streamerLevels.processedError = "";
   $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-active");
+  $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-ready");
+  const processingStatus = $("streamerProcessingStatus");
+  if (processingStatus) processingStatus.hidden = true;
   return true;
 }
 
 function ensureStreamerLevelsLiveLoop() {
-  if (state.streamerLevels.liveRaf) {
-    cancelAnimationFrame(state.streamerLevels.liveRaf);
-    state.streamerLevels.liveRaf = null;
-  }
   syncStreamerSnapshotDemand();
+  if (!streamerLevelsProcessingEnabled() || !state.streamerView.directLoaded) {
+    if (state.streamerLevels.liveRaf) window.clearTimeout(state.streamerLevels.liveRaf);
+    state.streamerLevels.liveRaf = null;
+    return;
+  }
+  if (state.streamerLevels.liveRaf) return;
+  const tick = () => {
+    state.streamerLevels.liveRaf = window.setTimeout(tick, 65);
+    if (!streamerLevelsProcessingEnabled() || !state.streamerView.directLoaded) return;
+    const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
+    if (!frame) return;
+    refreshStreamerHistogram(false, frame);
+    renderStreamerProcessedFrame(frame);
+  };
+  state.streamerLevels.liveRaf = window.setTimeout(tick, 0);
 }
 
 function streamerMetaText(baseText) {
@@ -13865,7 +13925,7 @@ function renderFrame(name, frame) {
     if (name === "streamer") {
       applyStreamerView();
       requestStreamerResolutionUpdate();
-      if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+      if (streamerLevelsProcessingEnabled()) queueStreamerProcessedFrame();
       if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     }
   } else {

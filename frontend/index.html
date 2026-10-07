@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=20261005-lineage" />
+    <link rel="stylesheet" href="/styles.css?v=20261007-mjpeg-recovery" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
   </head>
@@ -101,6 +101,8 @@
                   <div class="viewer streamer">
                     <img id="streamerFrame" alt="Streamer visualizer frame" />
                     <canvas id="streamerCanvas" aria-label="Streamer adjusted frame"></canvas>
+                    <div id="streamerConnectionStatus" class="streamer-connection-status" hidden>Stream disconnected. Retrying...</div>
+                    <div id="streamerProcessingStatus" class="streamer-processing-status" hidden>Processing latest frame...</div>
                     <div id="streamerEmpty" class="empty">No streamer frame yet</div>
                     <section id="streamerLevelsPanel" class="streamer-levels-panel" hidden>
                       <header>
@@ -820,6 +822,6 @@
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/app.js?v=20261005-lineage"></script>
+    <script src="/app.js?v=20261007-mjpeg-recovery"></script>
   </body>
 </html>
