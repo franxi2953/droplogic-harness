@@ -74,6 +74,7 @@ def utc_now() -> str:
 class RunRecorder:
     def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True, *, name: str | None = None, metadata: dict[str, Any] | None = None):
         self.runs_dir = runs_dir
+        self.catalog_roots = (runs_dir,)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or self.new_run_id(name)
         self.run_dir = self.runs_dir / self.run_id
@@ -210,7 +211,7 @@ class RunRecorder:
         max_samples: int | None = None,
     ) -> dict[str, Any]:
         if run_id and run_id != self.run_id:
-            run_dir = self.runs_dir / run_id
+            run_dir = self.locate_run_dir(run_id)
             self._assert_safe_run_path(run_dir)
             path = run_dir / TEMPERATURE_HISTORY_FILENAME
             history = read_temperature_history_file(path, run_id)
@@ -294,7 +295,7 @@ class RunRecorder:
         return events
 
     def events_for_run(self, run_id: str, limit: int | None = None) -> list[dict[str, Any]]:
-        run_dir = self.runs_dir / run_id
+        run_dir = self.locate_run_dir(run_id)
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -311,7 +312,7 @@ class RunRecorder:
         return events
 
     def timeline_photo_events_for_run(self, run_id: str) -> list[dict[str, Any]]:
-        run_dir = self.runs_dir / run_id
+        run_dir = self.locate_run_dir(run_id)
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -346,8 +347,9 @@ class RunRecorder:
         limit: int = 350,
         omit_types: set[str] | None = None,
         fast_tail: bool = False,
+        include_initial_prompt: bool = False,
     ) -> dict[str, Any]:
-        run_dir = self.runs_dir / run_id
+        run_dir = self.locate_run_dir(run_id)
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -415,6 +417,22 @@ class RunRecorder:
 
         safe_limit = max(1, min(2000, int(limit or 350)))
         window = eligible[-safe_limit:]
+        if include_initial_prompt and window:
+            initial = next(
+                (
+                    item
+                    for item in parsed
+                    if item[1].get("type") in {"agent_prompt", "agent_steer"}
+                ),
+                None,
+            )
+            if initial is None:
+                initial = next(
+                    (item for item in parsed if item[1].get("type") == "goal_set"),
+                    None,
+                )
+            if initial is not None and initial[0] < window[0][0]:
+                window = [initial, *window]
         events = [event for _, event in window]
         oldest_index = window[0][0] if window else None
         return {
@@ -431,7 +449,7 @@ class RunRecorder:
         }
 
     def context_checkpoint_path(self, run_id: str | None = None) -> Path:
-        run_dir = self.runs_dir / (run_id or self.run_id)
+        run_dir = self.locate_run_dir(run_id or self.run_id)
         self._assert_safe_run_path(run_dir)
         return run_dir / "context_checkpoint.json"
 
@@ -451,7 +469,9 @@ class RunRecorder:
 
     def list_runs(self) -> list[dict[str, Any]]:
         runs = []
-        for run_dir in sorted(self.runs_dir.iterdir(), reverse=True):
+        directories = {path.name: path for root in reversed(self.catalog_roots)
+                       if root.is_dir() for path in root.iterdir() if self._looks_like_run_dir(path)}
+        for run_dir in sorted(directories.values(), key=lambda p: p.name, reverse=True):
             if not self._looks_like_run_dir(run_dir):
                 continue
             try:
@@ -516,7 +536,7 @@ class RunRecorder:
         return summary
 
     def delete_run(self, run_id: str, *, allow_active: bool = False) -> None:
-        run_dir = self.runs_dir / run_id
+        run_dir = self.locate_run_dir(run_id)
         self._assert_safe_run_path(run_dir)
         if run_id == self.run_id and not allow_active:
             raise ValueError("Cannot delete the active run.")
@@ -528,7 +548,7 @@ class RunRecorder:
             self.delete_run(run_id, allow_active=allow_active)
 
     def rename_run(self, run_id: str, name: str) -> None:
-        run_dir = self.runs_dir / run_id
+        run_dir = self.locate_run_dir(run_id)
         self._assert_safe_run_path(run_dir)
         if not run_dir.exists():
             raise FileNotFoundError(f"Run does not exist: {run_id}")
@@ -540,12 +560,25 @@ class RunRecorder:
         self.write_metadata(metadata, run_dir)
 
     def open_run(self, run_id: str, remember_active: bool = True) -> "RunRecorder":
-        return RunRecorder(self.runs_dir, run_id=run_id, remember_active=remember_active)
+        recorder = RunRecorder(self.locate_run_dir(run_id).parent, run_id=run_id, remember_active=remember_active)
+        recorder.catalog_roots = self.catalog_roots
+        return recorder
+
+    def locate_run_dir(self, run_id: str) -> Path:
+        if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
+            raise ValueError("Invalid run path.")
+        for root in self.catalog_roots:
+            path = root / run_id
+            self._assert_safe_run_path(path)
+            if self._looks_like_run_dir(path):
+                return path
+        path = self.runs_dir / run_id
+        self._assert_safe_run_path(path)
+        return path
 
     def _assert_safe_run_path(self, path: Path) -> None:
-        root = self.runs_dir.resolve()
         resolved = path.resolve()
-        if root != resolved and root not in resolved.parents:
+        if not any(resolved == root.resolve() or root.resolve() in resolved.parents for root in self.catalog_roots):
             raise ValueError("Invalid run path.")
 
 
@@ -569,10 +602,19 @@ def read_temperature_history_file(path: Path, run_id: str) -> dict[str, Any]:
             "max_bytes": TEMPERATURE_HISTORY_MAX_BYTES,
             "samples": [],
         }
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        payload = {}
+    payload: Any = {}
+    # A legacy writer edited this file in place, so a reader could briefly see
+    # the JSON between its closing bracket and the appended sample. Retry the
+    # short transient instead of treating the history as empty.
+    delays = (0.02, 0.05, 0.1, 0.2)
+    for attempt in range(len(delays) + 1):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except (OSError, json.JSONDecodeError):
+            if attempt == len(delays):
+                break
+            time.sleep(delays[attempt])
     if not isinstance(payload, dict):
         payload = {}
     samples = compact_temperature_history_samples(payload.get("samples") or [])
@@ -589,18 +631,28 @@ def read_temperature_history_file(path: Path, run_id: str) -> dict[str, Any]:
 
 
 def append_temperature_sample_to_file(path: Path, sample: dict[str, Any]) -> None:
-    sample_bytes = json.dumps(sample, ensure_ascii=True, separators=(",", ":"), default=str).encode("utf-8")
-    closing_index = find_last_byte(path, b"]")
-    if closing_index is None:
-        raise ValueError("Temperature history JSON has no samples array close.")
-    previous_index = previous_non_whitespace_byte(path, closing_index)
-    empty_array = previous_index is not None and read_one_byte(path, previous_index) == b"["
-    with path.open("r+b") as handle:
-        handle.seek(closing_index)
-        tail = handle.read()
-        handle.seek(closing_index)
-        handle.write((b"" if empty_array else b",") + sample_bytes + tail)
-        handle.truncate()
+    # Write a complete replacement so readers always observe either the old
+    # valid document or the new valid document, never a partially appended one.
+    delays = (0.02, 0.05, 0.1, 0.2)
+    for attempt in range(len(delays) + 1):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Temperature history JSON must be an object.")
+            samples = payload.get("samples")
+            if not isinstance(samples, list):
+                raise ValueError("Temperature history JSON has no samples array.")
+            samples.append(sample)
+            payload["updated_at"] = utc_now()
+            encoded = json.dumps(payload, ensure_ascii=True, indent=2, default=str).encode("utf-8")
+            tmp_path = path.with_suffix(".tmp")
+            tmp_path.write_bytes(encoded)
+            tmp_path.replace(path)
+            return
+        except (OSError, json.JSONDecodeError):
+            if attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def find_last_byte(path: Path, target: bytes) -> int | None:

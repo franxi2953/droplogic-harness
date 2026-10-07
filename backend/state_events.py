@@ -134,6 +134,12 @@ def terminal_outcome(source: str, state: dict) -> dict | None:
 
 
 class StateEventsMixin:
+    @staticmethod
+    def latest_goal_revision_event(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Return the latest event that establishes or changes goal authority."""
+        revision_types = {"goal_set", "goal_updated", "goal_instruction", "user_instruction"}
+        return next((event for event in reversed(events) if event.get("type") in revision_types), None)
+
     def wakeup_goal_is_current(self, run_id: str, goal_event_id: Any) -> bool:
         """Return whether a wait still belongs to the requested run operation.
 

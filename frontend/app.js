@@ -87,6 +87,7 @@ const state = {
   runsOpen: false,
   controlsOpen: false,
   selectedRunId: "",
+  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "" },
   forceConversationRender: false,
   liveRenderQueued: false,
   liveRenderNeedsMatrix: false,
@@ -2521,7 +2522,60 @@ function cleanAgentResponseText(text) {
     // NEXT_GUIDES is machine-readable continuation metadata. Keep it in the
     // append-only event/model context, but do not expose it as user-facing
     // prose or include it when the visible message is copied.
-    return value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "").trim();
+    const legacyCleaned = value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "");
+    // Keep the original single-line contract as a fast path and compatibility
+    // marker for older dashboard bundles.
+    const legacyVisible = value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "").trim();
+    let cleaned = legacyVisible || legacyCleaned;
+    const marker = /\bNEXT_GUIDES\s*:/gi;
+    const spans = [];
+    let match;
+    while ((match = marker.exec(cleaned))) {
+      let cursor = match.index + match[0].length;
+      while (/\s/.test(cleaned[cursor] || "")) cursor += 1;
+      if (cleaned[cursor] !== "[") continue;
+      let depth = 0;
+      let quoted = false;
+      let escaped = false;
+      let end = -1;
+      for (let index = cursor; index < cleaned.length; index += 1) {
+        const char = cleaned[index];
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (char === "\\") escaped = true;
+          else if (char === '"') quoted = false;
+          continue;
+        }
+        if (char === '"') quoted = true;
+        else if (char === "[") depth += 1;
+        else if (char === "]" && --depth === 0) {
+          end = index + 1;
+          break;
+        }
+      }
+      if (end < 0) continue;
+      try {
+        if (!Array.isArray(JSON.parse(cleaned.slice(cursor, end)))) continue;
+      } catch {
+        continue;
+      }
+      let start = cleaned.lastIndexOf("\n", match.index - 1) + 1;
+      if (cleaned.slice(start, match.index).trim() !== "") start = match.index;
+      let removalEnd = end;
+      const suffix = cleaned.slice(removalEnd).match(/^[ \t]*(?:\r?\n[ \t]*)?```[ \t]*(?:\r?\n|$)/);
+      if (suffix) removalEnd += suffix[0].length;
+      const prefix = cleaned.slice(0, start);
+      if (/(?:^|\n)[ \t]*```(?:json)?[ \t]*\r?\n$/i.test(prefix)) {
+        start = prefix.lastIndexOf("\n", prefix.length - 2) + 1;
+      }
+      spans.push([start, removalEnd]);
+      marker.lastIndex = removalEnd;
+    }
+    for (let index = spans.length - 1; index >= 0; index -= 1) {
+      const [start, end] = spans[index];
+      cleaned = cleaned.slice(0, start) + cleaned.slice(end);
+    }
+    return cleaned.trim();
   }
   return "Provider returned only tool calls; raw response hidden.";
 }
@@ -3667,6 +3721,156 @@ function sendStageMotionTool(message) {
   send(message);
 }
 
+function settingValue(path) {
+  let value = state.settings.config;
+  for (const part of path) value = value?.[part];
+  return value;
+}
+function settingInput(path, label, options = {}) {
+  const value = settingValue(path);
+  const attr = escapeHtml(JSON.stringify(path));
+  const field = String(path.at(-1));
+  const secret = state.settings.secretPaths.some(p => JSON.stringify(p) === JSON.stringify(path)) || options.secret
+    || path[1] === "api_keys" || /(^|_)(secret|token|password|api_key|credential)(_|$)/i.test(field) && !/(_env|_id|_file|_tokens|_enabled)$/.test(field);
+  const configured = state.settings.configuredSecretPaths.some(p => JSON.stringify(p) === JSON.stringify(path));
+  const kind = secret ? "secret" : options.json ? "json" : ["max_tool_rounds", "max_context_tokens"].includes(field) ? "optional_number" : Array.isArray(value) ? "json" : typeof value;
+  const encoded = value == null ? "" : escapeHtml(kind === "json" ? JSON.stringify(value) : value);
+  let control;
+  if (kind === "boolean") {
+    control = `<select data-setting-path="${attr}" data-setting-kind="boolean"><option value="true" ${value ? "selected" : ""}>Enabled</option><option value="false" ${!value ? "selected" : ""}>Disabled</option></select>`;
+  } else {
+    const type = secret ? "password" : ["number","optional_number"].includes(kind) ? "number" : "text";
+    const input = `<input data-setting-path="${attr}" data-setting-kind="${kind}" type="${type}" ${type === "number" ? 'step="any"' : ''} value="${encoded}" placeholder="${secret && configured ? 'Configured • unchanged unless edited' : ''}" autocomplete="${secret ? 'new-password' : 'off'}" spellcheck="false">`;
+    control = secret ? `<div class="settings-secret">${input}<button type="button" data-reveal-setting="${attr}" title="Show or hide secret" aria-label="Show or hide ${escapeHtml(label)}">👁</button><button type="button" data-clear-setting="${attr}" title="Clear stored secret" aria-label="Clear ${escapeHtml(label)}">×</button></div>` : input;
+  }
+  return `<label class="settings-field ${options.wide ? "wide" : ""}"><span>${escapeHtml(label)}</span>${control}</label>`;
+}
+function settingsFields(value, path, excluded = []) {
+  return Object.entries(value || {}).filter(([key]) => !excluded.includes(key)).map(([key, item]) => {
+    const next = [...path, key];
+    if (key === "chat_template_kwargs") return settingInput(next, "Chat template kwargs (JSON)", {json:true, wide:true});
+    return item && typeof item === "object" && !Array.isArray(item)
+      ? `<fieldset class="settings-nested"><legend>${escapeHtml(key.replaceAll("_", " "))}</legend><div class="settings-grid">${settingsFields(item, next)}</div></fieldset>`
+      : settingInput(next, key.replaceAll("_", " "));
+  }).join("");
+}
+function renderSettings() {
+  const form = $("settingsForm");
+  if (!form || !state.settings.config) return;
+  const c = state.settings.config;
+  const profiles = c.ai?.profiles || [];
+  form.innerHTML = `
+    <section class="settings-section"><h3>Folders and dashboard</h3><div class="settings-grid">
+      ${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}
+      ${settingsFields(c.paths, ["paths"])}
+    </div><p class="settings-note">New runs use the saved folder. Existing runs and their files stay in their original folders. Network ports apply on the next explicit service start.</p></section>
+    <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid">
+      <label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>
+      ${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}
+    </div>
+    <fieldset class="settings-nested"><legend>Shared API keys</legend><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></fieldset>
+    ${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}
+    <div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div>
+    <details><summary>Context and other AI settings</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
+    <p class="settings-note">API formats: responses, anthropic_messages, chat_completions. Keys may be shared with api key id or set directly on a profile. A test sends one small request to the selected model.</p></section>
+    <section class="settings-section"><h3>Protocol notifications</h3><div class="settings-grid">${settingsFields(c.protocol_webhook, ["protocol_webhook"])}</div><div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">The signed webhook sends progress to Telegram. Images and credentials never enter the model context.</p></section>
+    ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details><summary>${{speech:"Voice input",mcp:"Hardware MCP launch settings",researcher:"Results Analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
+    <section class="settings-section"><details><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>`;
+  $("settingsRevision").textContent = state.settings.configPath || "";
+  updateSettingsBusy();
+}
+function settingsError(message = "") {
+  $("settingsError").hidden = !message;
+  $("settingsError").textContent = message;
+}
+function updateSettingsBusy() {
+  $("settingsSave").disabled = state.settings.saving || state.settings.loading || !state.settings.config;
+  $("settingsSave").textContent = state.settings.saving ? "Saving…" : "Save & apply";
+  $("settingsReload").disabled = state.settings.saving || state.settings.loading;
+}
+function openSettings() {
+  state.settings.open = true;
+  state.settings.previousFocus = document.activeElement;
+  $("settingsOverlay").hidden = false;
+  document.querySelectorAll(".menu-category[open]").forEach(menu=>menu.open=false);
+  $("settingsClose").focus();
+  requestSettings();
+}
+function closeSettings() {
+  state.settings.open = false;
+  $("settingsOverlay").hidden = true;
+  state.settings.config = null; // Do not retain revealed credentials in the browser after closing.
+  $("settingsForm").replaceChildren();
+  state.settings.previousFocus?.focus();
+}
+function requestSettings() {
+  try {
+    settingsError(); state.settings.loading = true; updateSettingsBusy();
+    send({type:"settings_get"});
+  } catch (error) { state.settings.loading = false; updateSettingsBusy(); settingsError(error.message); }
+}
+function collectSettings() {
+  const config = structuredClone(state.settings.config || {});
+  for (const input of document.querySelectorAll("#settingsForm [data-setting-path]")) {
+    const parts = JSON.parse(input.dataset.settingPath); let parent = config;
+    for (const key of parts.slice(0,-1)) parent = parent[key];
+    const last = parts.at(-1);
+    const kind = input.dataset.settingKind;
+    if (kind === "secret" && !input.dataset.edited) continue;
+    if (kind === "boolean") parent[last] = input.value === "true";
+    else if (kind === "json") { try { parent[last] = JSON.parse(input.value); } catch { throw new Error(`${parts.join(".")} must contain valid JSON.`); } }
+    else if (kind === "number" || kind === "optional_number") { if (input.value === "" && kind === "optional_number") parent[last] = null; else { if (input.value === "" || !Number.isFinite(Number(input.value))) throw new Error(`${parts.join(".")} must be a finite number.`); parent[last] = Number(input.value); } }
+    else parent[last] = input.value === "" && kind !== "secret" ? null : input.value;
+  }
+  return config;
+}
+function saveSettings() {
+  if (state.settings.saving) return;
+  try {
+    const config = collectSettings(); settingsError();
+    send({type:"settings_save", revision:state.settings.revision, config});
+    state.settings.saving = true; updateSettingsBusy();
+  } catch (error) { settingsError(error.message); }
+}
+function revealSettingSecret(path) {
+  const input = [...document.querySelectorAll("#settingsForm [data-setting-path]")].find(node=>node.dataset.settingPath===path);
+  if (input.type === "text") { input.type = "password"; return; }
+  if (input.dataset.edited || input.dataset.revealed) { input.type = "text"; return; }
+  send({type:"settings_reveal", revision:state.settings.revision, path:JSON.parse(path)});
+}
+function testSetting(target, profileId="") {
+  try {
+    settingsError(); send({type:"settings_test", revision:state.settings.revision, config:collectSettings(), target, profile_id:profileId});
+    const node = document.querySelector(`[data-test-result="${CSS.escape(profileId||target)}"]`);
+    if (node) { node.textContent="Testing…"; node.style.color="var(--muted)"; }
+  } catch (error) { settingsError(error.message); }
+}
+function handleSettingsMessage(data) {
+  if (!data.type?.startsWith("settings_")) return false;
+  if (data.type === "settings_state" || data.type === "settings_save_result") {
+    state.settings.saving = false; state.settings.loading = false;
+    if (data.ok === false) { settingsError(data.error||"Settings operation failed."); updateSettingsBusy(); }
+    else if (state.settings.open) {
+      settingsError(); state.settings.config=data.config; state.settings.revision=data.revision;
+      state.settings.secretPaths=data.secret_paths||[]; state.settings.configuredSecretPaths=data.configured_secret_paths||[];
+      state.settings.profileTemplate=data.profile_template; state.settings.configPath=data.config_path;
+      $("settingsMessage").textContent = [data.message, ...(data.deferred||[])].filter(Boolean).join(" ");
+      renderSettings();
+    }
+  } else if (data.type === "settings_secret") {
+    if (!state.settings.open) return true;
+    if (data.ok === false) settingsError(data.error);
+    else {
+      const input = [...document.querySelectorAll("#settingsForm [data-setting-path]")].find(node=>node.dataset.settingPath===JSON.stringify(data.path));
+      if (input && !input.dataset.edited) { input.type="text"; input.value=data.value||""; input.dataset.revealed="true"; }
+    }
+  } else if (data.type === "settings_test_result") {
+    const node = document.querySelector(`[data-test-result="${CSS.escape(data.profile_id||data.target||"")}"]`);
+    if (node) { node.textContent=data.ok?"✓ Connected":`✕ ${data.error||data.message||"Failed"}`; node.style.color=data.ok?"var(--accent-2)":"var(--bad)"; }
+  }
+  return true; // Settings responses never become conversation events.
+}
+
 function handleRealtimeMessage(data) {
   if (data.type === "live") {
     const previousSession = runtimeSessionIdFromLive();
@@ -4167,19 +4371,17 @@ function renderContextInspector(value) {
   if (!root) return;
   root.replaceChildren();
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const keys = Object.keys(value);
-    const guideText = extractContextGuideText(value);
-    if (guideText) keys.unshift("turn_scoped_guides");
+    const displayKeys = contextDisplayKeys(value);
     const tabs = document.createElement("div");
     tabs.className = "context-section-tabs";
     const panels = document.createElement("div");
     panels.className = "context-section-panels";
-    keys.forEach((key, index) => {
+    displayKeys.forEach((key, index) => {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
-      const sectionValue = key === "turn_scoped_guides" ? guideText : value[key];
-      appendContextLabelWithSize(tab, contextLabel(key), sectionValue);
+      const sectionValue = value[key];
+      appendContextLabelWithSize(tab, contextDisplayLabel(key), sectionValue);
       tab.dataset.section = key;
       tab.title = `${key} · ${contextValueType(value[key])}`;
       tab.addEventListener("click", () => {
@@ -4192,7 +4394,6 @@ function renderContextInspector(value) {
       panel.dataset.section = key;
       panel.hidden = index !== 0;
       if (key === "instructions") renderInstructionSections(value[key], panel);
-      else if (key === "turn_scoped_guides") renderGuideInspector(guideText, panel);
       else renderContextValue(sectionValue, panel, 0, key);
       panels.append(panel);
     });
@@ -4200,6 +4401,44 @@ function renderContextInspector(value) {
     return;
   }
   renderContextValue(value, root, 0, "context");
+}
+
+function contextSequenceItemName(item, section) {
+  if (!item || typeof item !== "object") return "Value";
+  if (["function_call", "tool_call", "tool_use"].includes(item.type)) return `Tool call${item.name ? ` · ${item.name}` : ""}`;
+  if (["function_call_output", "tool_result"].includes(item.type)) return "Tool result";
+  const content = item.content;
+  const texts = typeof content === "string" ? [content]
+    : Array.isArray(content) ? content.filter((part) => part?.type === "text" || part?.type === "input_text")
+      .map((part) => String(part.text || "")) : typeof item.text === "string" ? [item.text] : [];
+  const prefixes = [
+    ["CURRENT_OPERATING_GUIDES", "Operating guides"],
+    ["ACTIVE_GOAL", "Active goal"],
+    ["CURRENT_USER_REQUEST", "User request"],
+    ["CONVERSATION_UPDATE", "Conversation update"],
+    ["HISTORICAL_TIMELINE", "Historical timeline"],
+    ["CURRENT_STATE", "Current state"],
+  ];
+  if (section === "messages" && texts.some((text) => text.startsWith("CURRENT_STATE"))) {
+    return texts.length > 1 ? "Transcript + current state" : "Current state";
+  }
+  for (const [prefix, name] of prefixes) {
+    if (texts.some((text) => text.startsWith(prefix))) return name;
+  }
+  if (Array.isArray(content) && content.some((part) => part?.type === "tool_result")) return "Tool results";
+  if (Array.isArray(content) && content.some((part) => ["image", "input_image", "image_url"].includes(part?.type))) return "Image attachment";
+  if (["image", "input_image", "image_url"].includes(item.type)) return "Image";
+  if (["text", "input_text"].includes(item.type)) return "Text block";
+  if (section === "system") return "Stable instructions";
+  if (item.role === "assistant") return "Assistant response";
+  if (item.role === "developer" || item.role === "system") return "Instructions";
+  if (item.role === "user") return "User message";
+  return "Item";
+}
+
+function contextSequenceItemLabel(item, index, section) {
+  const number = String(index + 1).padStart(2, "0");
+  return `${number} · ${contextSequenceItemName(item, section)}`;
 }
 
 function renderContextValue(value, parent, depth, label) {
@@ -4210,7 +4449,7 @@ function renderContextValue(value, parent, depth, label) {
     details.open = depth < 1;
     const summary = document.createElement("summary");
     summary.innerHTML = `<span class="context-node-label"></span><span class="context-node-type"></span>`;
-    summary.querySelector(".context-node-label").textContent = contextLabel(label);
+    summary.querySelector(".context-node-label").textContent = label.includes(" · ") ? label : contextLabel(label);
     summary.querySelector(".context-node-type").textContent = `${contextValueType(value)} · ${formatByteCount(contextValueBytes(value))}`;
     details.append(summary);
     const body = document.createElement("div");
@@ -4226,15 +4465,18 @@ function renderContextValue(value, parent, depth, label) {
         row.className = "context-field";
         const fieldLabel = document.createElement("div");
         fieldLabel.className = "context-field-label";
+        const childLabel = Array.isArray(value) && ["input", "messages", "system", "content"].includes(label)
+          ? contextSequenceItemLabel(child, Number(key), label)
+          : Array.isArray(value) ? `[${key}]` : contextLabel(key);
         appendContextLabelWithSize(
           fieldLabel,
-          Array.isArray(value) ? `[${key}]` : contextLabel(key),
+          childLabel,
           child,
         );
-        fieldLabel.title = String(key);
+        fieldLabel.title = childLabel;
         const fieldValue = document.createElement("div");
         fieldValue.className = "context-field-value";
-        renderContextValue(child, fieldValue, depth + 1, key);
+        renderContextValue(child, fieldValue, depth + 1, Array.isArray(value) ? childLabel : key);
         row.append(fieldLabel, fieldValue);
         body.append(row);
       }
@@ -4376,6 +4618,7 @@ function connect() {
     state.wsLastMessageAt = 0;
     state.wsLastHeartbeatAt = 0;
     state.audio.transcribing = false;
+    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the dashboard reconnects."); }
     updateAudioUi();
     appendEvent({ ts: new Date().toISOString(), type: "ui_disconnected", level: "warning" });
     setTimeout(connect, 1000);
@@ -4383,6 +4626,7 @@ function connect() {
   state.ws.onmessage = (message) => {
     state.wsLastMessageAt = Date.now();
     const data = JSON.parse(message.data);
+    if (handleSettingsMessage(data)) return;
     if (data.type === "researcher_notification") {
       window.ResultsAnalysis?.notification(data);
       return;
@@ -4709,6 +4953,55 @@ function connect() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
+  $("settingsBtn")?.addEventListener("click", openSettings);
+  $("settingsClose")?.addEventListener("click", closeSettings);
+  $("settingsReload")?.addEventListener("click", requestSettings);
+  $("settingsSave")?.addEventListener("click", saveSettings);
+  $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
+  $("settingsForm")?.addEventListener("click", (event) => {
+    const reveal = event.target.closest("[data-reveal-setting]");
+    if (reveal) revealSettingSecret(reveal.dataset.revealSetting);
+    const test = event.target.closest("[data-test-settings]");
+    if (test) testSetting(test.dataset.testSettings, test.dataset.profileId || "");
+    const clear = event.target.closest("[data-clear-setting]");
+    if (clear) { const input = clear.parentElement.querySelector("input"); input.value=""; input.dataset.edited="true"; input.type="password"; }
+    try {
+      if (event.target.closest("[data-add-profile]")) {
+        state.settings.config = collectSettings();
+        const profile = structuredClone(state.settings.profileTemplate);
+        let index = 1; while (state.settings.config.ai.profiles.some(p=>p.id===`new-model-${index}`)) index++;
+        profile.id = `new-model-${index}`; state.settings.config.ai.profiles.push(profile); renderSettings();
+      }
+      const remove = event.target.closest("[data-remove-profile]");
+      if (remove) {
+        state.settings.config = collectSettings(); const profiles = state.settings.config.ai.profiles;
+        const removed = profiles.splice(Number(remove.dataset.removeProfile),1)[0];
+        if (state.settings.config.ai.active_profile===removed.id) state.settings.config.ai.active_profile=profiles[0]?.id||"";
+        state.settings.secretPaths = state.settings.secretPaths.filter(p=>p[1]!=="profiles");
+        state.settings.configuredSecretPaths = state.settings.configuredSecretPaths.filter(p=>p[1]!=="profiles");
+        renderSettings();
+      }
+      if (event.target.closest("[data-add-api-key]")) {
+        const name = window.prompt("Name for the shared API key (for example rkapi)"); if (!name) return;
+        if (!["__proto__", "constructor", "prototype"].includes(name)) {
+          state.settings.config = collectSettings(); state.settings.config.ai.api_keys ||= {};
+          if (!(name in state.settings.config.ai.api_keys)) state.settings.config.ai.api_keys[name]="";
+          renderSettings();
+        }
+      }
+    } catch (error) { settingsError(error.message); }
+  });
+  $("settingsForm")?.addEventListener("input", (event) => { if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true"; });
+  document.addEventListener("keydown", (event) => {
+    if (!state.settings.open) return;
+    if (event.key === "Escape") { event.preventDefault(); closeSettings(); }
+    if (event.key === "Tab") {
+      const controls = [...$("settingsOverlay").querySelectorAll("button,input,select,summary")].filter(node=>!node.disabled && node.getClientRects().length);
+      const first=controls[0], last=controls.at(-1);
+      if (event.shiftKey && document.activeElement===first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement===last) { event.preventDefault(); first?.focus(); }
+    }
+  }, true);
   bindContextViewerControls();
   state.runsOpen = location.hash === "#runs";
   for (const tab of document.querySelectorAll(".tab")) {
@@ -6398,6 +6691,7 @@ function renderLiveOnly(options = {}) {
   renderLive(options);
 }
 
+
 function startAiReasoningEval() {
   const prompt = window.prompt(
     "Optional evaluation prompt",
@@ -6438,14 +6732,17 @@ function extractContextGuideText(value) {
   if (blocks.length) return blocks[blocks.length - 1];
   const claudeGuides = texts.filter((text) => text.startsWith("# Turn-Scoped Detailed Guide Expansions"));
   return claudeGuides[claudeGuides.length - 1] || "";
+
 }
 
-function renderGuideInspector(text, parent) {
-  const heading = document.createElement("div");
-  heading.className = "context-inspector-callout";
-  heading.textContent = "These are turn-scoped guides sent in the conversation input; they can be replaced on the next turn.";
-  parent.append(heading);
-  renderInstructionSections(text, parent);
+function contextDisplayLabel(key) {
+  return {
+    tools: "Tools / MCP schemas",
+    instructions: "Instructions",
+    system: "System blocks",
+    input: "Input sequence",
+    messages: "Messages sequence",
+  }[key] || contextLabel(key);
 }
 
 function renderInstructionSections(text, parent) {
