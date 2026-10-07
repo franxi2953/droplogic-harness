@@ -185,6 +185,14 @@ class SpeechConfig:
 @dataclass
 class ProtocolWebhookConfig:
     enabled: bool = False
+    # Automatic event forwarding is deliberately opt-in. Explicit calls to
+    # dashboard_send_protocol_update and the Settings test are unaffected.
+    automatic_events_enabled: bool = False
+    notify_start: bool = True
+    notify_major_steps: bool = True
+    notify_errors: bool = True
+    notify_completion: bool = True
+    notify_handoffs: bool = True
     url: str = ""
     secret: str = ""
     secret_env: str = "PROTOCOL_WEBHOOK_SECRET"
@@ -307,6 +315,12 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
         ),
         protocol_webhook=ProtocolWebhookConfig(
             enabled=bool(webhook_raw.get("enabled", False)),
+            automatic_events_enabled=bool(webhook_raw.get("automatic_events_enabled", False)),
+            notify_start=bool(webhook_raw.get("notify_start", True)),
+            notify_major_steps=bool(webhook_raw.get("notify_major_steps", True)),
+            notify_errors=bool(webhook_raw.get("notify_errors", True)),
+            notify_completion=bool(webhook_raw.get("notify_completion", True)),
+            notify_handoffs=bool(webhook_raw.get("notify_handoffs", True)),
             url=str(webhook_raw.get("url", "")),
             secret=str(webhook_raw.get("secret", "")),
             secret_env=str(webhook_raw.get("secret_env", "PROTOCOL_WEBHOOK_SECRET")),
@@ -469,6 +483,10 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     )
     cfg.protocol_webhook.enabled = parse_bool(
         os.environ.get("PROTOCOL_WEBHOOK_ENABLED"), cfg.protocol_webhook.enabled
+    )
+    cfg.protocol_webhook.automatic_events_enabled = parse_bool(
+        os.environ.get("PROTOCOL_WEBHOOK_AUTOMATIC_EVENTS_ENABLED"),
+        cfg.protocol_webhook.automatic_events_enabled,
     )
     cfg.protocol_webhook.timeout_seconds = float(
         os.environ.get("PROTOCOL_WEBHOOK_TIMEOUT_SECONDS", cfg.protocol_webhook.timeout_seconds)

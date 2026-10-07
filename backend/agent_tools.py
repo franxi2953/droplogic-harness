@@ -56,7 +56,8 @@ def protocol_notify_tool() -> dict[str, Any]:
         "description": (
             "Send one concise protocol-progress notification through the configured signed Dashboard "
             "webhook. Use only at protocol start, after a major step, on an error/blocker, or at final "
-            "completion; never for each low-level hardware action. The image stays outside model context: "
+            "completion; never for each low-level hardware action. Automatic event forwarding is off by "
+            "default, so this explicit tool is the normal way to notify an operator. The image stays outside model context: "
             "pass a saved local snapshot_path only, never base64. Capture with visualizer_frame using "
             "include_base64=false first when a Matrix or Streamer image is genuinely useful."
         ),
