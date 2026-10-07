@@ -3,7 +3,7 @@
 Use two layers:
 
 - Library tests live in the repo that owns the Python code. `DropLogic/tests/` is the right place for deterministic `AdvancedDrop`, SIPP, merge, extraction, and executor unit/regression tests.
-- Harness/system benchmarks live here because they orchestrate browser UI, dashboard backend, MCP, and sometimes hardware. Long-running result sets should go under `benchmarks/results/`, and local smoke outputs may use `runtime/`; both paths are intentionally ignored by git.
+- Harness/system benchmarks live here because they orchestrate browser UI, harness backend, MCP, and sometimes hardware. Long-running result sets should go under `benchmarks/results/`, and local smoke outputs may use `runtime/`; both paths are intentionally ignored by git.
 
 ## 1. UI stress benchmark
 
@@ -107,7 +107,7 @@ The output JSON includes:
 
 Real hardware should be added behind an explicit flag only. Do not make `npm test` or `pytest` move electrodes by default.
 
-## 6. Real dashboard-to-hardware move benchmark
+## 6. Real harness-to-hardware move benchmark
 
 This opens the harness with Playwright, creates a new run, optionally restarts BoxMini with a clean matrix/plan, sends MCP tool calls through the harness WebSocket as `dashboard_user`, records a browser video, executes the matrix plan at `frame_delay=1`, and then reads compact per-frame executor timing from MCP.
 
@@ -128,4 +128,4 @@ npm run bench:move:real -- --i-understand-this-moves-hardware --no-reset-system 
 
 `reservoir_extract_15` creates a 15x30 reservoir droplet, linearly extracts fifteen 2x2 droplets with 4-electrode row/column spacing and staggered offset, clears the reservoir, then moves the extracted droplets across the cartridge in small SIPP batches. It is intentionally much heavier than the default five-droplet movement test.
 
-The result folder contains `summary.json`, `final-dashboard.png`, and a Playwright `.webm` video. The summary reports planned frames, executed frames, actual executor seconds, nominal error against `frames * frame_delay`, period error against frame start cadence, per-frame duration summaries, matrix command latency summaries, slowest frames, dashboard/MCP tool timings, and the `run_id` to reopen in the harness.
+The result folder contains `summary.json`, `final-dashboard.png`, and a Playwright `.webm` video. The summary reports planned frames, executed frames, actual executor seconds, nominal error against `frames * frame_delay`, period error against frame start cadence, per-frame duration summaries, matrix command latency summaries, slowest frames, harness/MCP tool timings, and the `run_id` to reopen in the harness.

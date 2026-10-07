@@ -86,7 +86,7 @@ transcripts once; original run logs and context captures are never edited.
 
 The identity includes run/session key, profile, model, endpoint and cache mode.
 Another run or incompatible identity cannot reuse the transcript. Restarting the
-dashboard reloads complete sessions; missing, corrupt or interrupted-tool records
+harness reloads complete sessions; missing, corrupt or interrupted-tool records
 fall back to the normal run/checkpoint context. Before hardware calls, the session
 is marked incomplete; only completed call/result batches become reusable. Calls
 are never replayed to reconstruct a session. Extra calls following successful goal
@@ -144,7 +144,7 @@ For Anthropic, total input is the sum of three disjoint fields:
 total_input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens
 ```
 
-The dashboard preserves those fields, `raw_usage`, total input,
+The harness preserves those fields, `raw_usage`, total input,
 `cache_read_fraction`, and the provider's 5-minute/1-hour creation breakdown when
 exposed. The TTL breakdown subdivides cache creation; it is not added again.
 Missing fields remain unknown. Output tokens are not discounted by prompt caching.
@@ -222,7 +222,7 @@ fixing prompt ordering alone cannot guarantee equal costs between models.
   — preserving returned thinking blocks during tool continuations.
 
 The primary caching guidance was retrieved on 2026-09-16 and rechecked 2026-09-17.
-The early-compaction cost guard was dashboard policy, not an Anthropic requirement,
+The early-compaction cost guard was harness policy, not an Anthropic requirement,
 and is removed in v3. `scripts/benchmark_context_cache.py` performs hardware-free
 live replays of saved real-run prompts with raw usage and full request/response
 artifacts. Each experiment uses its own static namespace to distinguish cold

@@ -1,12 +1,12 @@
 # Provider conversation contract
 
-The dashboard owns conversation state. Provider adapters must preserve the same
+The harness owns conversation state. Provider adapters must preserve the same
 causal transcript even though OpenAI Responses and Anthropic Messages expose
 different caching mechanisms.
 
 ## Shared semantics
 
-- A dashboard invocation is one numbered `conversation_turn`.
+- A harness invocation is one numbered `conversation_turn`.
 - MCP calls within that invocation are numbered `mcp_round` in execution order.
 - Assistant tool calls and their results are appended once and remain paired.
 - Tool calls are evidence, not instructions to replay after a restart.
@@ -19,9 +19,9 @@ different caching mechanisms.
 
 ## OpenAI Responses
 
-The dashboard manually replays its retained stateless transcript. Requests append
+The harness manually replays its retained stateless transcript. Requests append
 model output and paired function results, then replace the guide and current-state
-suffix. Across dashboard turns, new external evidence and the new request are
+suffix. Across harness turns, new external evidence and the new request are
 appended without reinserting the complete timeline ahead of the saved transcript.
 Accounting events and tool evidence already represented in that transcript are
 not appended again. A legacy checkpoint can bootstrap an empty session; changing
@@ -39,10 +39,10 @@ It removes only cache options, preserving the conversation evidence.
 A stable, hashed `prompt_cache_key` is sent for one run/profile/model identity. It
 is a cache-routing and accounting identity, not conversation storage. The RK
 endpoint currently rejects `previous_response_id` ownership lookup, so the
-dashboard does not depend on it.
+harness does not depend on it.
 
 `reasoning.context = "all_turns"` preserves compatible reasoning items but does
-not replace visible conversation history. The dashboard therefore retains prior
+not replace visible conversation history. The harness therefore retains prior
 user requests as well as every replayable response output item.
 
 OpenAI references:
@@ -53,7 +53,7 @@ OpenAI references:
 
 ## Anthropic Messages
 
-The dashboard persists the signed assistant blocks and paired tool results exactly
+The harness persists the signed assistant blocks and paired tool results exactly
 as returned. It appends one non-persisted suffix containing current state and
 turn-scoped guides. Explicit cache markers may bound reusable transcript prefixes;
 the provider's reported cache usage remains the authority for whether reuse

@@ -1,7 +1,7 @@
 # Model context budget
 
-The dashboard owns context compaction. Gateways and model providers receive an
-already bounded request and do not decide which dashboard history to retain.
+The harness owns context compaction. Gateways and model providers receive an
+already bounded request and do not decide which harness history to retain.
 
 ## Common ceiling
 
@@ -23,7 +23,7 @@ removes or enlarges the harness-wide ceiling.
 Immediately before every model round, the harness measures the complete JSON
 payload, including:
 
-- dashboard and provider instructions;
+- harness and provider instructions;
 - pinned context, the small `LONG_TERM_MEMORY` block, and selected guides;
 - the authoritative current state and current user request;
 - complete MCP tool schemas;

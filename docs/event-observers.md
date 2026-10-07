@@ -101,7 +101,7 @@ MCP-only clients do not need Harness or these orchestration tools. They use
 recommendations for planning and temperature. A stale completed wait is reported
 as `previous_wait` when a newer executor is active; `running`/`completed` describe
 the selected `wait_scope`. A bounded timer actually waits even when there is no
-background wait thread. The dashboard guide gives event subscriptions priority
+background wait thread. The harness guide gives event subscriptions priority
 over the MCP-only polling instructions.
 
 ## Verification

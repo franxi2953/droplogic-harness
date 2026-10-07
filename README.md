@@ -94,7 +94,7 @@ DROPLOGIC_MCP_CONTEXT_DIR=<this repo>\context\boxmini
 
 The `COCKPIT_*` names are kept for compatibility with the current DropLogic MCP integration. In practice this is Harness mode: OpenCV windows stay headless, and the browser renders frames through `visualizer_frame`.
 
-Harness contributes only the extra `cockpit-mode.md`/dashboard-mode context. Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
+Harness contributes only the extra `cockpit-mode.md`/harness-mode context. Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
 
 ```text
 DropLogic/droplogic/mcp/context/boxmini/
@@ -113,7 +113,7 @@ Live polling is split by cadence so state refreshes, matrix scene snapshots, and
 
 Large live matrix scenes are compacted before broadcast. When a plan timeline is heavy, Harness sends sampled compact frames around the first frames, final frames, and current execution focus; the full run record remains on disk.
 
-Live frame and scene payloads carry dashboard sequence metadata. The browser keeps the newest payload per channel, resets freshness on live WebSocket reconnect, and ignores older matrix scenes from stale sessions. Backend scene-file fallback also rejects stale `dashboard_scene.json` snapshots after the greater of 10 seconds or six live poll intervals.
+Live frame and scene payloads carry harness sequence metadata. The browser keeps the newest payload per channel, resets freshness on live WebSocket reconnect, and ignores older matrix scenes from stale sessions. Backend scene-file fallback also rejects stale `dashboard_scene.json` snapshots after the greater of 10 seconds or six live poll intervals.
 
 The Streamer state card switches between microscope and camera sources. The streamer panel can toggle the electrode overlay and apply persistent, browser-local black/white display levels manually, once from the current histogram, or continuously with **Auto live**. Level adjustments affect only the browser display; **Download** still saves the raw camera frame. When a direct stream is available, Harness requests snapshot frames only while histogram or level processing needs them.
 
@@ -279,7 +279,7 @@ runs/<run_id>/
 
 `events.jsonl` is the source of truth for the UI. Agent prose is treated as narration; hardware state should be refreshed through MCP tools before acting.
 
-Recorded runs are loaded into a responsive conversation view. While the user is reading history, newly streamed agent text preserves the exact scroll offset; conversation-only events do not rerender unrelated dashboard panels, and **Jump to latest** resumes live following.
+Recorded runs are loaded into a responsive conversation view. While the user is reading history, newly streamed agent text preserves the exact scroll offset; conversation-only events do not rerender unrelated harness panels, and **Jump to latest** resumes live following.
 
 Timeline plan/execution overlays focus on the active plan window. A successful `clear_droplet_state(reset_executor=true)` that leaves an empty plan is treated as a boundary for later plan and execution markers.
 
@@ -334,7 +334,7 @@ $env:DROPLOGIC_REPO="C:\path\to\DropLogic"
 
 Harness can control real hardware through DropLogic MCP. Treat every hardware action as live unless the MCP session is explicitly in simulation/debug mode. The UI records tool results, but it does not replace physical inspection or protocol-specific validation.
 
-Before running hardware-sensitive MCP tools from the agent, dashboard UI, or proxy, Harness checks MCP runtime health and refuses the tool call if the runtime reports unhealthy queue workers. Guarded calls include stage, camera, light, matrix, execution, temperature, and melting-capture tools; `calibration_stage_jog(stop_all=true)` remains available as a stop path.
+Before running hardware-sensitive MCP tools from the agent, harness UI, or proxy, Harness checks MCP runtime health and refuses the tool call if the runtime reports unhealthy queue workers. Guarded calls include stage, camera, light, matrix, execution, temperature, and melting-capture tools; `calibration_stage_jog(stop_all=true)` remains available as a stop path.
 
 ## License
 

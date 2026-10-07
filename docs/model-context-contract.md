@@ -1,6 +1,6 @@
 # Model Context Contract
 
-The dashboard owns context assembly and the same state-authority rules for all
+The harness owns context assembly and the same state-authority rules for all
 providers. Claude Messages uses a cached conversation prefix plus a replaceable
 state suffix; Responses and Chat Completions use the same replaceable current
 state suffix after each tool round. See
@@ -30,13 +30,13 @@ positions and statuses supersede older snapshots.
      `droplet_info`.
 2. `COMPLETED_STEPS`
    - A bounded chronological ledger of successful, meaningful tool calls in the
-     current dashboard run.
+     current harness run.
    - Each entry contains its timestamp, tool name, compact arguments, compact
      outcome. Arguments and outcomes have small bounded projections, not nested
      runtime snapshots or copies of the model's reasoning.
    - Tool results are evidence; a successful planning call is not proof of execution.
 3. `PENDING_OBJECTIVE`
-   - The active dashboard goal, or the current user request when no goal exists.
+   - The active harness goal, or the current user request when no goal exists.
    - The goal remains the completion criterion until the harness records it as
      complete or clears it.
    - The full active text is sent once in the leading `ACTIVE_GOAL` section (or
@@ -70,12 +70,12 @@ reasoning and obsolete machine descriptions into the authoritative state block.
 
 There is no separate unbounded gateway memory in the harness. The full event
 log remains in `events.jsonl`, while the ledger is rebuilt from that run's
-events and therefore resets when a new dashboard run starts.
+events and therefore resets when a new harness run starts.
 
 ## Compaction rules
 
 When the complete provider request approaches the configured context limit, the
-dashboard removes information in this order:
+harness removes information in this order:
 
 1. Old verbose tool outputs and duplicate MCP envelopes.
 2. Superseded read-only snapshots.
@@ -157,6 +157,6 @@ active. Model requests, captures, usage and retry attempts remain recorded.
 }
 ```
 
-`PENDING_OBJECTIVE.status` is `active` only for an explicit dashboard goal. A one-off chat prompt uses `request` and does not require `dashboard_complete_goal` or a goal handoff to finish the turn.
+`PENDING_OBJECTIVE.status` is `active` only for an explicit harness goal. A one-off chat prompt uses `request` and does not require `dashboard_complete_goal` or a goal handoff to finish the turn.
 For a one-off prompt matching the current request, `objective_reference` is
 `CURRENT_USER_REQUEST` instead.
