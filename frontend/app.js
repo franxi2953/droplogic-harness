@@ -542,6 +542,8 @@ function restoreMatrixView() {
   }
 }
 
+
+
 function saveMatrixView() {
   try {
     window.localStorage?.setItem(
@@ -6489,6 +6491,7 @@ function updateAudioUi() {
   const loadButton = $("loadAudio");
   const button = $("audioInput");
   const wakeButton = $("wakeInput");
+  const disclosure = $("audioDisclosure");
   if (!loadButton && !button && !wakeButton) return;
   const composer = (button || wakeButton || loadButton)?.closest(".composer");
   const speechEnabled = state.status?.speech?.enabled !== false;
@@ -6498,6 +6501,9 @@ function updateAudioUi() {
   composer?.classList.toggle("wake-listening", state.audio.wakeListening);
   composer?.classList.toggle("audio-model-loading", state.audio.modelLoading);
   composer?.classList.toggle("audio-model-ready", ready);
+  if (disclosure && (state.audio.recording || state.audio.transcribing || state.audio.wakeListening || state.audio.modelLoading)) {
+    disclosure.open = true;
+  }
   if (loadButton) {
     loadButton.hidden = !state.audio.modelLoadSupported;
     loadButton.disabled = !speechEnabled || state.audio.modelLoading || state.audio.recording || state.audio.transcribing || ready;
@@ -18593,4 +18599,3 @@ function contextDisplayKeys(value) {
   const providerOrder = ["tools", "instructions", "system", "input", "messages"];
   return [...providerOrder.filter((key) => keys.includes(key)), ...keys.filter((key) => !providerOrder.includes(key))];
 }
-

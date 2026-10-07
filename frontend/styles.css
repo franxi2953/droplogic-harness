@@ -3487,8 +3487,8 @@ code {
 
 .filters-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(130px, 176px);
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
   align-items: center;
   min-width: 0;
 }
@@ -3637,17 +3637,13 @@ textarea {
   min-height: 72px;
 }
 
-.composer textarea {
-  min-height: 58px;
-  max-height: 110px;
-}
-
 .composer {
   display: grid;
   grid-template-columns: minmax(164px, 0.78fr) minmax(0, 1.22fr);
   grid-template-rows: auto auto;
-  gap: 5px 8px;
-  align-items: stretch;
+  gap: 6px 8px;
+  align-items: start;
+  padding-top: 7px;
 }
 
 .prompt-surface {
@@ -3660,8 +3656,8 @@ textarea {
 
 .prompt-surface textarea {
   height: 100%;
-  min-height: 118px;
-  max-height: none;
+  min-height: 76px;
+  max-height: 92px;
   margin-top: 0;
 }
 
@@ -3669,7 +3665,7 @@ textarea {
   display: none;
   width: 100%;
   height: 100%;
-  min-height: 118px;
+  min-height: 76px;
   border: 1px solid rgba(100, 210, 255, 0.22);
   border-radius: 6px;
   background: var(--panel-3);
@@ -3688,13 +3684,13 @@ textarea {
   grid-row: 1;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: 20px auto auto;
-  gap: 5px;
+  grid-template-rows: 19px auto auto;
+  gap: 4px;
   align-content: start;
   align-items: stretch;
   margin-top: 0;
   width: 100%;
-  min-height: 118px;
+  min-height: 0;
 }
 
 .agent-status-line {
@@ -3828,14 +3824,59 @@ textarea {
 }
 
 .composer-actions button {
-  min-height: 26px;
-  padding: 3px 5px;
+  min-height: 25px;
+  padding: 3px 4px;
   font-size: 9px;
   line-height: 1;
 }
 
 .agent-button-row button {
   width: 100%;
+}
+
+.audio-disclosure {
+  grid-column: 1;
+  min-width: 0;
+  border: 1px solid rgba(100, 210, 255, 0.18);
+  border-radius: 6px;
+  background: rgba(8, 13, 20, 0.3);
+  overflow: hidden;
+}
+
+.audio-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 25px;
+  padding: 4px 7px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 9px;
+  font-weight: 750;
+  list-style: none;
+  user-select: none;
+}
+
+.audio-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.audio-disclosure > summary:hover {
+  background: rgba(100, 210, 255, 0.07);
+  color: var(--text);
+}
+
+.audio-disclosure-chevron {
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+
+.audio-disclosure[open] .audio-disclosure-chevron {
+  transform: rotate(45deg);
 }
 
 .audio-control-group {
@@ -3847,10 +3888,11 @@ textarea {
   min-width: 0;
   min-inline-size: 0;
   margin: 0;
-  padding: 6px 5px 5px;
-  border: 1px solid rgba(100, 210, 255, 0.22);
-  border-radius: 6px;
-  background: rgba(8, 13, 20, 0.38);
+  padding: 3px 5px 5px;
+  border: 0;
+  border-top: 1px solid rgba(100, 210, 255, 0.14);
+  border-radius: 0;
+  background: transparent;
 }
 
 .audio-control-group legend {
@@ -3970,11 +4012,25 @@ textarea {
 
 .audio-status {
   grid-column: 1 / -1;
-  grid-row: 2;
-  min-height: 16px;
+  grid-row: 3;
+  min-height: 0;
   color: var(--muted);
   font-size: 11px;
   line-height: 1.25;
+}
+
+.audio-status:empty {
+  display: none;
+}
+
+.composer-model-picker {
+  grid-column: 2;
+  grid-row: 2;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 7px;
+  border-color: rgba(100, 210, 255, 0.18);
+  background: rgba(20, 22, 28, 0.72);
 }
 
 .audio-status.error {
