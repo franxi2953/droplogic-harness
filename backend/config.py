@@ -383,8 +383,11 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
     dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
     if shared_root is not None and not dash_root:
         cfg.runs_dir = str(shared / "Experiments")
-        cfg.logs_dir = str(shared / ".runtime" / "dashboard" / "logs")
-        cfg.runtime_dir = str(shared / ".runtime" / "dashboard")
+        # Keep the operator-facing layout compact and predictable.  Runtime
+        # details remain separated by owner, while every destination is still
+        # visibly rooted under the one folder shown in Settings.
+        cfg.logs_dir = str(shared / "Logs" / "Dashboard")
+        cfg.runtime_dir = str(shared / "Runtime" / "Dashboard")
     for key in ("runs", "logs", "runtime"):
         value = dashboard.get(key)
         if value is not None or dash_root:
@@ -394,12 +397,21 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
     env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
                  "logs": "DROPLOGIC_LOG_DIR", "runtime": "DROPLOGIC_RUNTIME_DIR"}
-    drop_root = absolute(droplogic["root"]) if droplogic.get("root") else (str(shared / ".runtime" / "droplogic") if shared_root is not None else None)
+    explicit_drop_root = bool(droplogic.get("root"))
+    drop_root = absolute(droplogic["root"]) if explicit_drop_root else (str(shared) if shared_root is not None else None)
     for key, env_name in env_names.items():
         if key in droplogic:
             cfg.mcp.env[env_name] = absolute(droplogic[key])
         elif drop_root and key != "root":
-            cfg.mcp.env[env_name] = str(Path(drop_root) / key)
+            if explicit_drop_root:
+                derived = Path(drop_root) / key
+            else:
+                derived = {
+                    "captures": Path(drop_root) / "Captures",
+                    "logs": Path(drop_root) / "Logs" / "DropLogic",
+                    "runtime": Path(drop_root) / "Runtime" / "DropLogic",
+                }[key]
+            cfg.mcp.env[env_name] = str(derived)
     # An explicit logs directory supersedes an inherited per-file override.
     if drop_root or "logs" in droplogic:
         cfg.mcp.env["DROPLOGIC_LOG_FILE"] = str(Path(cfg.mcp.env["DROPLOGIC_LOG_DIR"]) / "droplogic_debug.log")

@@ -89,7 +89,7 @@ const state = {
   selectedRunId: "",
   activeRunId: "",
   viewingHistorical: false,
-  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "" },
+  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "", activeTab: "folders", customPaths: false },
   forceConversationRender: false,
   liveRenderQueued: false,
   liveRenderNeedsMatrix: false,
@@ -3802,28 +3802,117 @@ function settingsFields(value, path, excluded = []) {
       : settingInput(next, key.replaceAll("_", " "));
   }).join("");
 }
+function settingsPathJoin(root, suffix) {
+  const base = String(root || "").trim().replace(/[\\/]+$/, "");
+  if (!base) return suffix;
+  const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  return `${base}${separator}${suffix.replaceAll("/", separator)}`;
+}
+function inferSettingsRoot(paths = {}) {
+  const explicit = String(paths.root || "").trim();
+  if (explicit) return explicit;
+  const captures = String(paths.droplogic?.captures || "").trim();
+  if (captures) return captures.replace(/[\\/]captures[\\/]?$/i, "");
+  const runs = String(paths.dashboard?.runs || "").trim();
+  return runs.replace(/[\\/]Experiments[\\/]?$/i, "") || "";
+}
+function settingsFolderMap(root) {
+  return {
+    dashboardRuns: settingsPathJoin(root, "Experiments"),
+    dashboardLogs: settingsPathJoin(root, "Logs/Dashboard"),
+    dashboardRuntime: settingsPathJoin(root, "Runtime/Dashboard"),
+    droplogicCaptures: settingsPathJoin(root, "Captures"),
+    droplogicLogs: settingsPathJoin(root, "Logs/DropLogic"),
+    droplogicRuntime: settingsPathJoin(root, "Runtime/DropLogic"),
+  };
+}
+function folderInfo(label, description) {
+  return `<button type="button" class="settings-info" title="${escapeHtml(description)}" aria-label="${escapeHtml(label)} information">i</button>`;
+}
+function settingsPathField(path, label, description, options = {}) {
+  return `<label class="settings-field settings-path-field ${options.wide ? "wide" : ""}"><span>${escapeHtml(label)} ${folderInfo(label, description)}</span><input data-setting-path='${escapeHtml(JSON.stringify(path))}' data-setting-kind="string" type="text" value="${escapeHtml(settingValue(path) || "")}" ${options.readOnly ? "readonly" : ""} ${options.disabled ? "disabled" : ""} spellcheck="false"></label>`;
+}
+function syncDerivedSettingsPaths() {
+  const form = $("settingsForm");
+  const rootInput = form?.querySelector('[data-setting-path="[\\"paths\\",\\"root\\"]"]');
+  if (!rootInput || state.settings.customPaths) return;
+  const root = rootInput.value.trim();
+  const map = settingsFolderMap(root);
+  const paths = state.settings.config.paths ||= {};
+  paths.root = root;
+  paths.dashboard ||= {};
+  paths.droplogic ||= {};
+  const values = {
+    '["paths","dashboard","runs"]': map.dashboardRuns,
+    '["paths","dashboard","logs"]': map.dashboardLogs,
+    '["paths","dashboard","runtime"]': map.dashboardRuntime,
+    '["paths","droplogic","captures"]': map.droplogicCaptures,
+    '["paths","droplogic","logs"]': map.droplogicLogs,
+    '["paths","droplogic","runtime"]': map.droplogicRuntime,
+  };
+  for (const [encoded, value] of Object.entries(values)) {
+    const input = form.querySelector(`[data-setting-path='${encoded}']`);
+    if (input) input.value = value;
+  }
+  paths.dashboard.runs = map.dashboardRuns;
+  paths.dashboard.logs = map.dashboardLogs;
+  paths.dashboard.runtime = map.dashboardRuntime;
+  paths.droplogic.captures = map.droplogicCaptures;
+  paths.droplogic.logs = map.droplogicLogs;
+  paths.droplogic.runtime = map.droplogicRuntime;
+}
+function settingsTabButton(id, label, icon) {
+  return `<button type="button" class="settings-tab ${state.settings.activeTab === id ? "active" : ""}" data-settings-tab="${id}" aria-selected="${state.settings.activeTab === id}"><span aria-hidden="true">${icon}</span>${label}</button>`;
+}
 function renderSettings() {
   const form = $("settingsForm");
   if (!form || !state.settings.config) return;
   const c = state.settings.config;
+  c.paths ||= {};
+  if (!c.paths.root) c.paths.root = inferSettingsRoot(c.paths);
   const profiles = c.ai?.profiles || [];
+  const map = settingsFolderMap(c.paths.root);
+  const manual = Boolean(state.settings.customPaths);
   form.innerHTML = `
-    <section class="settings-section"><h3>Folders and dashboard</h3><div class="settings-grid">
-      ${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}
-      ${settingsFields(c.paths, ["paths"])}
-    </div><p class="settings-note">New runs use the saved folder. Existing runs and their files stay in their original folders. Network ports apply on the next explicit service start.</p></section>
-    <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid">
-      <label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>
-      ${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}
-    </div>
-    <fieldset class="settings-nested"><legend>Shared API keys</legend><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></fieldset>
-    ${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}
-    <div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div>
-    <details><summary>Context and other AI settings</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
-    <p class="settings-note">API formats: responses, anthropic_messages, chat_completions. Keys may be shared with api key id or set directly on a profile. A test sends one small request to the selected model.</p></section>
-    <section class="settings-section"><h3>Protocol notifications</h3><div class="settings-grid">${settingsFields(c.protocol_webhook, ["protocol_webhook"])}</div><div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">The signed webhook sends progress to Telegram. Images and credentials never enter the model context.</p></section>
-    ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details><summary>${{speech:"Voice input",mcp:"Hardware MCP launch settings",researcher:"Results Analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-    <section class="settings-section"><details><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>`;
+    <nav class="settings-tabs" aria-label="Settings categories">
+      ${settingsTabButton("folders", "Folders", "▦")}
+      ${settingsTabButton("ai", "AI & APIs", "✦")}
+      ${settingsTabButton("notifications", "Notifications", "◉")}
+      ${settingsTabButton("runtime", "Runtime", "⚙")}
+    </nav>
+    <div class="settings-tab-content">
+      <section class="settings-tab-panel ${state.settings.activeTab === "folders" ? "active" : ""}" data-settings-panel="folders">
+        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New dashboard and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
+          ${settingInput(["paths","root"], "Root folder", {wide:true})}
+          <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
+        </section>
+        <section class="settings-section"><h3>Standard folder layout</h3><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location.</p><div class="settings-grid settings-folder-grid">
+          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Run event history, plans, and conversation records.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Dashboard service logs and MCP stderr output.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Hardware runtime logs emitted by DropLogic.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Live scene snapshots and dashboard-only runtime state.", {readOnly:!manual})}
+          ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent runtime state used by the hardware library.", {readOnly:!manual})}
+        </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></section>
+        <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
+        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
+          <details class="settings-collapsible" open><summary>Shared API keys</summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
+          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured</span></summary>${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}<div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
+          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
+          <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
+        </section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "notifications" ? "active" : ""}" data-settings-panel="notifications">
+        <section class="settings-section"><h3>Protocol notifications</h3><p class="settings-note">The dashboard signs progress messages and sends them to the configured HTTPS webhook. Images are sent only when explicitly requested and never enter model context.</p><div class="settings-grid">${settingsFields(c.protocol_webhook, ["protocol_webhook"])}</div><div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">A successful test means the saved URL accepted a signed request. The secret is never shown in logs or chat.</p></section>
+      </section>
+      <section class="settings-tab-panel ${state.settings.activeTab === "runtime" ? "active" : ""}" data-settings-panel="runtime">
+        ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details class="settings-collapsible"><summary>${{speech:"Voice input",mcp:"Hardware MCP launch",researcher:"Results analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
+        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
+      </section>
+    </div>`;
+  syncDerivedSettingsPaths();
   $("settingsRevision").textContent = state.settings.configPath || "";
   updateSettingsBusy();
 }
@@ -5020,6 +5109,13 @@ window.addEventListener("DOMContentLoaded", () => {
   $("settingsSave")?.addEventListener("click", saveSettings);
   $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
   $("settingsForm")?.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-settings-tab]");
+    if (tab) {
+      state.settings.config = collectSettings();
+      state.settings.activeTab = tab.dataset.settingsTab || "folders";
+      renderSettings();
+      return;
+    }
     const reveal = event.target.closest("[data-reveal-setting]");
     if (reveal) revealSettingSecret(reveal.dataset.revealSetting);
     const test = event.target.closest("[data-test-settings]");
@@ -5052,7 +5148,19 @@ window.addEventListener("DOMContentLoaded", () => {
       }
     } catch (error) { settingsError(error.message); }
   });
-  $("settingsForm")?.addEventListener("input", (event) => { if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true"; });
+  $("settingsForm")?.addEventListener("change", (event) => {
+    if (event.target.id === "settingsCustomPaths") {
+      state.settings.config = collectSettings();
+      state.settings.customPaths = Boolean(event.target.checked);
+      renderSettings();
+    }
+  });
+  $("settingsForm")?.addEventListener("input", (event) => {
+    if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true";
+    if (event.target.dataset.settingPath === '["paths","root"]' && !state.settings.customPaths) {
+      syncDerivedSettingsPaths();
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (!state.settings.open) return;
     if (event.key === "Escape") { event.preventDefault(); closeSettings(); }
@@ -18593,4 +18701,3 @@ function contextDisplayKeys(value) {
   const providerOrder = ["tools", "instructions", "system", "input", "messages"];
   return [...providerOrder.filter((key) => keys.includes(key)), ...keys.filter((key) => !providerOrder.includes(key))];
 }
-
