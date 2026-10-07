@@ -29,6 +29,9 @@ const STAGE_READBACK_MAX_AGE_MS = 1000;
 const STAGE_READBACK_DISPLAY_HOLD_MS = 15000;
 const STREAMER_HISTOGRAM_BINS = 256;
 const STREAMER_HISTOGRAM_SAMPLE_EDGE = 256;
+// Levels are a display aid. Keep their synchronous canvas work bounded to a
+// preview-sized bitmap so it cannot compete with the live MJPEG element.
+const STREAMER_LEVELS_PREVIEW_EDGE = 1024;
 const STREAMER_HISTOGRAM_AUTO_BLACK_PERCENTILE = 0.01;
 const STREAMER_HISTOGRAM_AUTO_WHITE_PERCENTILE = 0.995;
 const STREAMER_HISTOGRAM_THROTTLE_MS = 140;
@@ -57,6 +60,7 @@ const state = {
   lastLiveFallbackRequestAt: 0,
   events: [],
   runHistoryLoading: false,
+  loadingRunEvents: [],
   pendingRunId: "",
   previousRunId: "",
   conversationVisibleLimit: CONVERSATION_RENDER_BATCH,
@@ -83,13 +87,13 @@ const state = {
   runsOpen: false,
   controlsOpen: false,
   selectedRunId: "",
-  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "" },
   forceConversationRender: false,
   liveRenderQueued: false,
   liveRenderNeedsMatrix: false,
   liveRenderTimer: null,
   lastLiveRenderAt: 0,
   selectedRuns: new Set(),
+  runTypeFilter: "all",
   namingRuns: new Set(),
   temperatureSamples: [],
   temperatureTargetSamples: [],
@@ -175,6 +179,11 @@ const state = {
     snapshotImage: null,
     snapshotLoadingKey: "",
     snapshotSourceKey: "",
+    processedReady: false,
+    processedSourceKey: "",
+    processedError: "",
+    processedAt: 0,
+    processedTimer: null,
   },
   matrixPaths: {
     collapsed: true,
@@ -211,6 +220,8 @@ const state = {
     currentDisplay: null,
     ids: new Set(),
   },
+  matrixMoveGesture: null,
+  matrixMoveConfirmation: false,
   matrixMovePreview: {
     rotation: 0,
     hover: null,
@@ -254,7 +265,6 @@ const state = {
     height: 0,
     pixelWidth: 0,
     pixelHeight: 0,
-    fovBounds: null,
     meshCanvas: null,
     meshKey: "",
   },
@@ -1215,7 +1225,7 @@ function isConversationStreamEvent(event) {
 
 function renderConversationStreamUpdate() {
   state.lastRenderedConversationKey = "";
-  if (state.conversationAtLatest) renderConversation();
+  renderConversation();
   updateCopyOutputButton();
   updateThinkingOverlay();
   renderTokenAnalytics();
@@ -1435,6 +1445,9 @@ function beginRunHistoryLoad(runId = "") {
   state.previousRunId = state.selectedRunId || state.status?.run_id || "";
   state.pendingRunId = runId;
   state.runHistoryLoading = true;
+  state.loadingRunEvents = [];
+  state.historyLoadId = null;
+  $("conversationHistoryStatus").textContent = "";
   resetRunEvents();
   state.typewriter.clear();
   stopTypewriterAnimation();
@@ -1769,16 +1782,35 @@ function setText(id, text) {
   if (node) node.textContent = text;
 }
 
+function conversationReadingAnchor() {
+  const list = typeof document?.getElementById === "function" ? $("conversation") : null;
+  if (!list || state.conversationAtLatest) return null;
+  const top = list.getBoundingClientRect().top;
+  const node = [...list.children].find((item) => item.dataset.eventKey && item.getBoundingClientRect().bottom > top);
+  return node ? { key: node.dataset.eventKey, offset: node.getBoundingClientRect().top - top } : null;
+}
+
+function restoreConversationReadingAnchor(anchor) {
+  if (!anchor) return;
+  const list = typeof document?.getElementById === "function" ? $("conversation") : null;
+  if (!list) return;
+  const node = [...list.children].find((item) => item.dataset.eventKey === anchor.key);
+  if (node) list.scrollTop += node.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
+}
+
 function renderConversation() {
   const list = $("conversation");
   if (!list) return;
   if (state.runHistoryLoading) {
-    list.innerHTML = '<li class="conversation-load-more">Loading conversation…</li>';
+    list.innerHTML = '<li class="conversation-loading" role="status"><span>Loading conversation · recent messages…</span><div class="conversation-loading-bar"></div><small>Earlier messages will be available as you read back.</small></li>';
     return;
   }
   const allEvents = conversationRenderItems();
-  const hiddenCount = Math.max(0, allEvents.length - state.conversationVisibleLimit);
+  const firstKey = !state.conversationAtLatest && !state.conversationRevealOlder && list.querySelector("[data-event-key]")?.dataset.eventKey;
+  const firstIndex = firstKey ? allEvents.findIndex((event) => eventKey(event) === firstKey) : -1;
+  const hiddenCount = firstIndex >= 0 ? firstIndex : Math.max(0, allEvents.length - state.conversationVisibleLimit);
   const events = hiddenCount ? allEvents.slice(hiddenCount) : allEvents;
+  state.conversationRevealOlder = false;
   const renderKey = [
     state.selectedRunId || state.status?.run_id || "",
     state.events.length,
@@ -1795,19 +1827,19 @@ function renderConversation() {
   if (!state.forceConversationRender && hasTextSelectionInside(list)) return;
   const shouldFollowLatest = state.conversationAtLatest;
   const readingScrollTop = list.scrollTop;
+  const readingAnchor = conversationReadingAnchor();
+  const existing = new Map([...list.children].filter((n) => n.dataset.eventKey).map((n) => [n.dataset.eventKey, n]));
   state.forceConversationRender = false;
   state.lastRenderedConversationKey = renderKey;
   list.innerHTML = "";
   const fragment = document.createDocumentFragment();
   if (hiddenCount) {
     const loader = renderConversationHistoryLoader(() => {
-      state.conversationVisibleLimit += CONVERSATION_RENDER_BATCH;
+      state.conversationVisibleLimit = allEvents.length - hiddenCount + CONVERSATION_RENDER_BATCH;
+      state.conversationRevealOlder = true;
       state.lastRenderedConversationKey = "";
-      const previousHeight = list.scrollHeight;
-      const previousTop = list.scrollTop;
       state.conversationAtLatest = false;
       renderConversation();
-      list.scrollTop = list.scrollHeight - previousHeight + previousTop;
     });
     const button = loader.querySelector("button");
     button.disabled = false;
@@ -1818,7 +1850,13 @@ function renderConversation() {
     fragment.appendChild(renderConversationHistoryLoader());
   }
   for (const event of events) {
+    const key = eventKey(event);
+    const signature = JSON.stringify([event, state.typewriter.get(key)?.count]);
+    const cached = existing.get(key);
+    if (cached?.dataset.renderSignature === signature) { fragment.appendChild(cached); continue; }
     const li = document.createElement("li");
+    li.dataset.eventKey = key;
+    li.dataset.renderSignature = signature;
     if (event.level) li.classList.add(event.level);
     li.classList.add(...conversationClass(event).split(/\s+/).filter(Boolean));
     if (event.type === "mcp_tool_call" || event.type === "mcp_tool_result" || event.type === "dashboard_tool_call" || event.type === "dashboard_tool_result") {
@@ -1900,6 +1938,7 @@ function renderConversation() {
     // top offset instead of preserving distance from the end, which otherwise
     // pulls an upward-scrolling reader down as streamed text grows.
     list.scrollTop = Math.min(readingScrollTop, Math.max(0, list.scrollHeight - list.clientHeight));
+    restoreConversationReadingAnchor(readingAnchor);
   }
   state.conversationAtLatest = isConversationAtLatest();
   updateJumpToBottomButton();
@@ -2109,6 +2148,7 @@ function advanceTypewriter() {
     stopTypewriterAnimation();
     return;
   }
+  const readingAnchor = conversationReadingAnchor();
   let changed = false;
   for (const [key, item] of state.typewriter.entries()) {
     const target = String(item.target || "");
@@ -2131,6 +2171,7 @@ function advanceTypewriter() {
   state.typewriterVersion += 1;
   state.lastRenderedConversationKey = "";
   if (state.conversationAtLatest) scrollConversationToLatest(false);
+  else restoreConversationReadingAnchor(readingAnchor);
   if (!state.typewriter.size) stopTypewriterAnimation();
 }
 
@@ -2480,60 +2521,7 @@ function cleanAgentResponseText(text) {
     // NEXT_GUIDES is machine-readable continuation metadata. Keep it in the
     // append-only event/model context, but do not expose it as user-facing
     // prose or include it when the visible message is copied.
-    const legacyCleaned = value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "");
-    // Keep the original single-line contract as a fast path and compatibility
-    // marker for older dashboard bundles.
-    const legacyVisible = value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "").trim();
-    let cleaned = legacyVisible || legacyCleaned;
-    const marker = /\bNEXT_GUIDES\s*:/gi;
-    const spans = [];
-    let match;
-    while ((match = marker.exec(cleaned))) {
-      let cursor = match.index + match[0].length;
-      while (/\s/.test(cleaned[cursor] || "")) cursor += 1;
-      if (cleaned[cursor] !== "[") continue;
-      let depth = 0;
-      let quoted = false;
-      let escaped = false;
-      let end = -1;
-      for (let index = cursor; index < cleaned.length; index += 1) {
-        const char = cleaned[index];
-        if (quoted) {
-          if (escaped) escaped = false;
-          else if (char === "\\") escaped = true;
-          else if (char === '"') quoted = false;
-          continue;
-        }
-        if (char === '"') quoted = true;
-        else if (char === "[") depth += 1;
-        else if (char === "]" && --depth === 0) {
-          end = index + 1;
-          break;
-        }
-      }
-      if (end < 0) continue;
-      try {
-        if (!Array.isArray(JSON.parse(cleaned.slice(cursor, end)))) continue;
-      } catch {
-        continue;
-      }
-      let start = cleaned.lastIndexOf("\n", match.index - 1) + 1;
-      if (cleaned.slice(start, match.index).trim() !== "") start = match.index;
-      let removalEnd = end;
-      const suffix = cleaned.slice(removalEnd).match(/^[ \t]*(?:\r?\n[ \t]*)?```[ \t]*(?:\r?\n|$)/);
-      if (suffix) removalEnd += suffix[0].length;
-      const prefix = cleaned.slice(0, start);
-      if (/(?:^|\n)[ \t]*```(?:json)?[ \t]*\r?\n$/i.test(prefix)) {
-        start = prefix.lastIndexOf("\n", prefix.length - 2) + 1;
-      }
-      spans.push([start, removalEnd]);
-      marker.lastIndex = removalEnd;
-    }
-    for (let index = spans.length - 1; index >= 0; index -= 1) {
-      const [start, end] = spans[index];
-      cleaned = cleaned.slice(0, start) + cleaned.slice(end);
-    }
-    return cleaned.trim();
+    return value.replace(/^\s*NEXT_GUIDES\s*:\s*\[[^\r\n]*\]\s*$/gim, "").trim();
   }
   return "Provider returned only tool calls; raw response hidden.";
 }
@@ -3679,156 +3667,6 @@ function sendStageMotionTool(message) {
   send(message);
 }
 
-function settingValue(path) {
-  let value = state.settings.config;
-  for (const part of path) value = value?.[part];
-  return value;
-}
-function settingInput(path, label, options = {}) {
-  const value = settingValue(path);
-  const attr = escapeHtml(JSON.stringify(path));
-  const field = String(path.at(-1));
-  const secret = state.settings.secretPaths.some(p => JSON.stringify(p) === JSON.stringify(path)) || options.secret
-    || path[1] === "api_keys" || /(^|_)(secret|token|password|api_key|credential)(_|$)/i.test(field) && !/(_env|_id|_file|_tokens|_enabled)$/.test(field);
-  const configured = state.settings.configuredSecretPaths.some(p => JSON.stringify(p) === JSON.stringify(path));
-  const kind = secret ? "secret" : options.json ? "json" : ["max_tool_rounds", "max_context_tokens"].includes(field) ? "optional_number" : Array.isArray(value) ? "json" : typeof value;
-  const encoded = value == null ? "" : escapeHtml(kind === "json" ? JSON.stringify(value) : value);
-  let control;
-  if (kind === "boolean") {
-    control = `<select data-setting-path="${attr}" data-setting-kind="boolean"><option value="true" ${value ? "selected" : ""}>Enabled</option><option value="false" ${!value ? "selected" : ""}>Disabled</option></select>`;
-  } else {
-    const type = secret ? "password" : ["number","optional_number"].includes(kind) ? "number" : "text";
-    const input = `<input data-setting-path="${attr}" data-setting-kind="${kind}" type="${type}" ${type === "number" ? 'step="any"' : ''} value="${encoded}" placeholder="${secret && configured ? 'Configured • unchanged unless edited' : ''}" autocomplete="${secret ? 'new-password' : 'off'}" spellcheck="false">`;
-    control = secret ? `<div class="settings-secret">${input}<button type="button" data-reveal-setting="${attr}" title="Show or hide secret" aria-label="Show or hide ${escapeHtml(label)}">👁</button><button type="button" data-clear-setting="${attr}" title="Clear stored secret" aria-label="Clear ${escapeHtml(label)}">×</button></div>` : input;
-  }
-  return `<label class="settings-field ${options.wide ? "wide" : ""}"><span>${escapeHtml(label)}</span>${control}</label>`;
-}
-function settingsFields(value, path, excluded = []) {
-  return Object.entries(value || {}).filter(([key]) => !excluded.includes(key)).map(([key, item]) => {
-    const next = [...path, key];
-    if (key === "chat_template_kwargs") return settingInput(next, "Chat template kwargs (JSON)", {json:true, wide:true});
-    return item && typeof item === "object" && !Array.isArray(item)
-      ? `<fieldset class="settings-nested"><legend>${escapeHtml(key.replaceAll("_", " "))}</legend><div class="settings-grid">${settingsFields(item, next)}</div></fieldset>`
-      : settingInput(next, key.replaceAll("_", " "));
-  }).join("");
-}
-function renderSettings() {
-  const form = $("settingsForm");
-  if (!form || !state.settings.config) return;
-  const c = state.settings.config;
-  const profiles = c.ai?.profiles || [];
-  form.innerHTML = `
-    <section class="settings-section"><h3>Folders and dashboard</h3><div class="settings-grid">
-      ${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}
-      ${settingsFields(c.paths, ["paths"])}
-    </div><p class="settings-note">New runs use the saved folder. Existing runs and their files stay in their original folders. Network ports apply on the next explicit service start.</p></section>
-    <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid">
-      <label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>
-      ${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}
-    </div>
-    <fieldset class="settings-nested"><legend>Shared API keys</legend><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></fieldset>
-    ${profiles.map((p,i)=>`<div class="settings-profile"><div class="settings-profile-title"><strong>${escapeHtml(p.label||p.id)}</strong><button type="button" data-remove-profile="${i}">Remove</button></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div><div class="settings-actions"><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div></div>`).join("")}
-    <div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div>
-    <details><summary>Context and other AI settings</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
-    <p class="settings-note">API formats: responses, anthropic_messages, chat_completions. Keys may be shared with api key id or set directly on a profile. A test sends one small request to the selected model.</p></section>
-    <section class="settings-section"><h3>Protocol notifications</h3><div class="settings-grid">${settingsFields(c.protocol_webhook, ["protocol_webhook"])}</div><div class="settings-actions"><button type="button" data-test-settings="webhook">Send test notification</button><span class="settings-test-result" data-test-result="webhook"></span></div><p class="settings-note">The signed webhook sends progress to Telegram. Images and credentials never enter the model context.</p></section>
-    ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details><summary>${{speech:"Voice input",mcp:"Hardware MCP launch settings",researcher:"Results Analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-    <section class="settings-section"><details><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>`;
-  $("settingsRevision").textContent = state.settings.configPath || "";
-  updateSettingsBusy();
-}
-function settingsError(message = "") {
-  $("settingsError").hidden = !message;
-  $("settingsError").textContent = message;
-}
-function updateSettingsBusy() {
-  $("settingsSave").disabled = state.settings.saving || state.settings.loading || !state.settings.config;
-  $("settingsSave").textContent = state.settings.saving ? "Saving…" : "Save & apply";
-  $("settingsReload").disabled = state.settings.saving || state.settings.loading;
-}
-function openSettings() {
-  state.settings.open = true;
-  state.settings.previousFocus = document.activeElement;
-  $("settingsOverlay").hidden = false;
-  document.querySelectorAll(".menu-category[open]").forEach(menu=>menu.open=false);
-  $("settingsClose").focus();
-  requestSettings();
-}
-function closeSettings() {
-  state.settings.open = false;
-  $("settingsOverlay").hidden = true;
-  state.settings.config = null; // Do not retain revealed credentials in the browser after closing.
-  $("settingsForm").replaceChildren();
-  state.settings.previousFocus?.focus();
-}
-function requestSettings() {
-  try {
-    settingsError(); state.settings.loading = true; updateSettingsBusy();
-    send({type:"settings_get"});
-  } catch (error) { state.settings.loading = false; updateSettingsBusy(); settingsError(error.message); }
-}
-function collectSettings() {
-  const config = structuredClone(state.settings.config || {});
-  for (const input of document.querySelectorAll("#settingsForm [data-setting-path]")) {
-    const parts = JSON.parse(input.dataset.settingPath); let parent = config;
-    for (const key of parts.slice(0,-1)) parent = parent[key];
-    const last = parts.at(-1);
-    const kind = input.dataset.settingKind;
-    if (kind === "secret" && !input.dataset.edited) continue;
-    if (kind === "boolean") parent[last] = input.value === "true";
-    else if (kind === "json") { try { parent[last] = JSON.parse(input.value); } catch { throw new Error(`${parts.join(".")} must contain valid JSON.`); } }
-    else if (kind === "number" || kind === "optional_number") { if (input.value === "" && kind === "optional_number") parent[last] = null; else { if (input.value === "" || !Number.isFinite(Number(input.value))) throw new Error(`${parts.join(".")} must be a finite number.`); parent[last] = Number(input.value); } }
-    else parent[last] = input.value === "" && kind !== "secret" ? null : input.value;
-  }
-  return config;
-}
-function saveSettings() {
-  if (state.settings.saving) return;
-  try {
-    const config = collectSettings(); settingsError();
-    send({type:"settings_save", revision:state.settings.revision, config});
-    state.settings.saving = true; updateSettingsBusy();
-  } catch (error) { settingsError(error.message); }
-}
-function revealSettingSecret(path) {
-  const input = [...document.querySelectorAll("#settingsForm [data-setting-path]")].find(node=>node.dataset.settingPath===path);
-  if (input.type === "text") { input.type = "password"; return; }
-  if (input.dataset.edited || input.dataset.revealed) { input.type = "text"; return; }
-  send({type:"settings_reveal", revision:state.settings.revision, path:JSON.parse(path)});
-}
-function testSetting(target, profileId="") {
-  try {
-    settingsError(); send({type:"settings_test", revision:state.settings.revision, config:collectSettings(), target, profile_id:profileId});
-    const node = document.querySelector(`[data-test-result="${CSS.escape(profileId||target)}"]`);
-    if (node) { node.textContent="Testing…"; node.style.color="var(--muted)"; }
-  } catch (error) { settingsError(error.message); }
-}
-function handleSettingsMessage(data) {
-  if (!data.type?.startsWith("settings_")) return false;
-  if (data.type === "settings_state" || data.type === "settings_save_result") {
-    state.settings.saving = false; state.settings.loading = false;
-    if (data.ok === false) { settingsError(data.error||"Settings operation failed."); updateSettingsBusy(); }
-    else if (state.settings.open) {
-      settingsError(); state.settings.config=data.config; state.settings.revision=data.revision;
-      state.settings.secretPaths=data.secret_paths||[]; state.settings.configuredSecretPaths=data.configured_secret_paths||[];
-      state.settings.profileTemplate=data.profile_template; state.settings.configPath=data.config_path;
-      $("settingsMessage").textContent = [data.message, ...(data.deferred||[])].filter(Boolean).join(" ");
-      renderSettings();
-    }
-  } else if (data.type === "settings_secret") {
-    if (!state.settings.open) return true;
-    if (data.ok === false) settingsError(data.error);
-    else {
-      const input = [...document.querySelectorAll("#settingsForm [data-setting-path]")].find(node=>node.dataset.settingPath===JSON.stringify(data.path));
-      if (input && !input.dataset.edited) { input.type="text"; input.value=data.value||""; input.dataset.revealed="true"; }
-    }
-  } else if (data.type === "settings_test_result") {
-    const node = document.querySelector(`[data-test-result="${CSS.escape(data.profile_id||data.target||"")}"]`);
-    if (node) { node.textContent=data.ok?"✓ Connected":`✕ ${data.error||data.message||"Failed"}`; node.style.color=data.ok?"var(--accent-2)":"var(--bad)"; }
-  }
-  return true; // Settings responses never become conversation events.
-}
-
 function handleRealtimeMessage(data) {
   if (data.type === "live") {
     const previousSession = runtimeSessionIdFromLive();
@@ -4329,17 +4167,19 @@ function renderContextInspector(value) {
   if (!root) return;
   root.replaceChildren();
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const displayKeys = contextDisplayKeys(value);
+    const keys = Object.keys(value);
+    const guideText = extractContextGuideText(value);
+    if (guideText) keys.unshift("turn_scoped_guides");
     const tabs = document.createElement("div");
     tabs.className = "context-section-tabs";
     const panels = document.createElement("div");
     panels.className = "context-section-panels";
-    displayKeys.forEach((key, index) => {
+    keys.forEach((key, index) => {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = `context-section-tab${index === 0 ? " active" : ""}`;
-      const sectionValue = value[key];
-      appendContextLabelWithSize(tab, contextDisplayLabel(key), sectionValue);
+      const sectionValue = key === "turn_scoped_guides" ? guideText : value[key];
+      appendContextLabelWithSize(tab, contextLabel(key), sectionValue);
       tab.dataset.section = key;
       tab.title = `${key} · ${contextValueType(value[key])}`;
       tab.addEventListener("click", () => {
@@ -4352,6 +4192,7 @@ function renderContextInspector(value) {
       panel.dataset.section = key;
       panel.hidden = index !== 0;
       if (key === "instructions") renderInstructionSections(value[key], panel);
+      else if (key === "turn_scoped_guides") renderGuideInspector(guideText, panel);
       else renderContextValue(sectionValue, panel, 0, key);
       panels.append(panel);
     });
@@ -4359,44 +4200,6 @@ function renderContextInspector(value) {
     return;
   }
   renderContextValue(value, root, 0, "context");
-}
-
-function contextSequenceItemName(item, section) {
-  if (!item || typeof item !== "object") return "Value";
-  if (["function_call", "tool_call", "tool_use"].includes(item.type)) return `Tool call${item.name ? ` · ${item.name}` : ""}`;
-  if (["function_call_output", "tool_result"].includes(item.type)) return "Tool result";
-  const content = item.content;
-  const texts = typeof content === "string" ? [content]
-    : Array.isArray(content) ? content.filter((part) => part?.type === "text" || part?.type === "input_text")
-      .map((part) => String(part.text || "")) : typeof item.text === "string" ? [item.text] : [];
-  const prefixes = [
-    ["CURRENT_OPERATING_GUIDES", "Operating guides"],
-    ["ACTIVE_GOAL", "Active goal"],
-    ["CURRENT_USER_REQUEST", "User request"],
-    ["CONVERSATION_UPDATE", "Conversation update"],
-    ["HISTORICAL_TIMELINE", "Historical timeline"],
-    ["CURRENT_STATE", "Current state"],
-  ];
-  if (section === "messages" && texts.some((text) => text.startsWith("CURRENT_STATE"))) {
-    return texts.length > 1 ? "Transcript + current state" : "Current state";
-  }
-  for (const [prefix, name] of prefixes) {
-    if (texts.some((text) => text.startsWith(prefix))) return name;
-  }
-  if (Array.isArray(content) && content.some((part) => part?.type === "tool_result")) return "Tool results";
-  if (Array.isArray(content) && content.some((part) => ["image", "input_image", "image_url"].includes(part?.type))) return "Image attachment";
-  if (["image", "input_image", "image_url"].includes(item.type)) return "Image";
-  if (["text", "input_text"].includes(item.type)) return "Text block";
-  if (section === "system") return "Stable instructions";
-  if (item.role === "assistant") return "Assistant response";
-  if (item.role === "developer" || item.role === "system") return "Instructions";
-  if (item.role === "user") return "User message";
-  return "Item";
-}
-
-function contextSequenceItemLabel(item, index, section) {
-  const number = String(index + 1).padStart(2, "0");
-  return `${number} · ${contextSequenceItemName(item, section)}`;
 }
 
 function renderContextValue(value, parent, depth, label) {
@@ -4407,7 +4210,7 @@ function renderContextValue(value, parent, depth, label) {
     details.open = depth < 1;
     const summary = document.createElement("summary");
     summary.innerHTML = `<span class="context-node-label"></span><span class="context-node-type"></span>`;
-    summary.querySelector(".context-node-label").textContent = label.includes(" · ") ? label : contextLabel(label);
+    summary.querySelector(".context-node-label").textContent = contextLabel(label);
     summary.querySelector(".context-node-type").textContent = `${contextValueType(value)} · ${formatByteCount(contextValueBytes(value))}`;
     details.append(summary);
     const body = document.createElement("div");
@@ -4423,18 +4226,15 @@ function renderContextValue(value, parent, depth, label) {
         row.className = "context-field";
         const fieldLabel = document.createElement("div");
         fieldLabel.className = "context-field-label";
-        const childLabel = Array.isArray(value) && ["input", "messages", "system", "content"].includes(label)
-          ? contextSequenceItemLabel(child, Number(key), label)
-          : Array.isArray(value) ? `[${key}]` : contextLabel(key);
         appendContextLabelWithSize(
           fieldLabel,
-          childLabel,
+          Array.isArray(value) ? `[${key}]` : contextLabel(key),
           child,
         );
-        fieldLabel.title = childLabel;
+        fieldLabel.title = String(key);
         const fieldValue = document.createElement("div");
         fieldValue.className = "context-field-value";
-        renderContextValue(child, fieldValue, depth + 1, Array.isArray(value) ? childLabel : key);
+        renderContextValue(child, fieldValue, depth + 1, key);
         row.append(fieldLabel, fieldValue);
         body.append(row);
       }
@@ -4576,7 +4376,6 @@ function connect() {
     state.wsLastMessageAt = 0;
     state.wsLastHeartbeatAt = 0;
     state.audio.transcribing = false;
-    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the dashboard reconnects."); }
     updateAudioUi();
     appendEvent({ ts: new Date().toISOString(), type: "ui_disconnected", level: "warning" });
     setTimeout(connect, 1000);
@@ -4584,7 +4383,6 @@ function connect() {
   state.ws.onmessage = (message) => {
     state.wsLastMessageAt = Date.now();
     const data = JSON.parse(message.data);
-    if (handleSettingsMessage(data)) return;
     if (data.type === "researcher_notification") {
       window.ResultsAnalysis?.notification(data);
       return;
@@ -4614,7 +4412,7 @@ function connect() {
       }
       render();
     } else if (data.type === "event") {
-      if (state.runHistoryLoading) return;
+      if (state.runHistoryLoading) { state.loadingRunEvents.push(data.event); return; }
       if (data.event?.run_id && data.event.run_id !== (state.selectedRunId || state.status?.run_id)) return;
       if (data.event?.type === "agent_started") state.agentBusy = true;
       if (data.event?.type === "agent_finished") state.agentBusy = false;
@@ -4759,24 +4557,28 @@ function connect() {
       state.presets.lastAppliedKey = failed ? "" : `${result.category || ""}.${result.name || ""}`;
       renderPresetsPanel();
     } else if (data.type === "runs") {
-      state.runs = data.runs || [];
+      const previousSelected = state.selectedRunId;
+      state.runs = data.runs || state.runs;
+      if (previousSelected && !state.runs.some((run) => run.run_id === previousSelected)) {
+        const visible = filteredRuns();
+        const next = visible[0];
+        if (next) {
+          state.selectedRunId = next.run_id;
+          beginRunHistoryLoad(next.run_id);
+          send({ type: "select_run", run_id: next.run_id });
+        }
+      }
       renderRuns();
     } else if (data.type === "older_events") {
       if (data.run_id && data.run_id !== (state.selectedRunId || state.status?.run_id || "")) return;
       const list = $("conversation");
-      const previousHeight = list?.scrollHeight || 0;
-      const previousTop = list?.scrollTop || 0;
+      const visibleCount = list?.querySelectorAll("[data-event-key]").length || state.conversationVisibleLimit;
       prependOlderRunEvents(data.events || [], data.event_window || {});
+      state.conversationVisibleLimit = visibleCount + (data.events || []).length;
+      state.conversationRevealOlder = true;
       state.forceConversationRender = true;
       state.conversationAtLatest = false;
       render();
-      requestAnimationFrame(() => {
-        const conversation = $("conversation");
-        if (!conversation) return;
-        conversation.scrollTop = Math.max(0, conversation.scrollHeight - previousHeight + previousTop);
-        state.conversationAtLatest = isConversationAtLatest();
-        updateJumpToBottomButton();
-      });
     } else if (data.type === "run_naming") {
       if (data.busy) state.namingRuns.add(data.run_id);
       else state.namingRuns.delete(data.run_id);
@@ -4793,27 +4595,55 @@ function connect() {
         state.selectedRunId = state.status?.run_id || state.previousRunId || "";
       }
       appendEvent({ ts: new Date().toISOString(), type: "ui_error", level: "error", message: data.error || "Could not load run history" });
+    } else if (data.type === "run_history_supplement") {
+      if (state.runHistoryLoading || data.run_id !== (state.selectedRunId || state.status?.run_id)
+          || data.history_load_id !== state.historyLoadId) return;
+      if (data.error) {
+        $("conversationHistoryStatus").textContent = "Earlier history could not load. Use Load previous to retry.";
+        return;
+      }
+      for (const [key, value] of Object.entries(data.status || {})) {
+        if (state.status[key] == null) state.status[key] = value;
+      }
+      const enriched = new Map((data.events || []).map((event) => [eventKey(event), event]));
+      state.events = state.events.map((event) => enriched.has(eventKey(event)) ? { ...event, ...enriched.get(eventKey(event)) } : event);
+      // Earlier events remain lazy; enrich the already loaded tail, never replace live messages.
+      resetTimelinePhotoEvents(data.timeline_photo_events || []);
+      applyTemperatureHistory(data.temperature_history);
+      state.runs = data.runs || state.runs;
+      if (state.status?.mcp?.running === false && data.historical_scene?.available) {
+        state.matrixSceneCache = { run_id: data.run_id, scene: data.historical_scene };
+        state.live = mergeLiveWithMatrixCache(state.live || {});
+      }
+      $("conversationHistoryStatus").textContent = "";
+      state.lastRenderedConversationKey = "";
+      render();
     } else if (data.type === "run_loaded") {
       if (state.pendingRunId && state.pendingRunId !== "__new__" && data.status?.run_id !== state.pendingRunId) return;
       if (state.pendingRunId === "__new__" && data.status?.run_id === state.previousRunId) return;
       state.runHistoryLoading = false;
+      state.historyLoadId = data.history_load_id;
+      $("conversationHistoryStatus").textContent = data.history_pending ? "Loading charts and earlier history…" : "";
       state.pendingRunId = "";
-      state.status = data.status;
+      const sameRun = state.status?.run_id === data.status?.run_id;
+      state.status = { ...state.status, ...data.status, goal: data.status?.goal ?? (sameRun ? state.status?.goal : null) };
       syncSpeechConfig(data.status?.speech);
-      state.runs = data.runs || [];
+      state.runs = data.runs || state.runs;
       state.selectedRunId = data.status?.run_id || "";
       // Selecting a conversation must not replace the current physical machine
       // with a past run's scene or stage position.
       resetTimelineLiveBootstrap();
       resetTimelineLiveState();
-      resetRunEvents(data.events || [], data.event_window || {});
-      resetTimelinePhotoEvents(data.timeline_photo_events || []);
+      const buffered = state.loadingRunEvents.filter((event) => event?.run_id === state.selectedRunId);
+      state.loadingRunEvents = [];
+      resetRunEvents([...(data.events || []), ...buffered].sort((a, b) => Number(a.t || 0) - Number(b.t || 0)), data.event_window || {});
+      if (!data.history_pending) resetTimelinePhotoEvents(data.timeline_photo_events || []);
       if (data.status?.mcp?.running === false && data.historical_scene?.available) {
         state.matrixSceneCache = { run_id: state.selectedRunId, scene: data.historical_scene };
         state.live = mergeLiveWithMatrixCache(state.live || {});
       }
       state.audio.transcribing = audioTranscriptionPending(state.events);
-      applyTemperatureHistory(data.temperature_history);
+      if (!data.history_pending) applyTemperatureHistory(data.temperature_history);
       state.temperatureHover = null;
       state.typewriter.clear();
       stopTypewriterAnimation();
@@ -4879,55 +4709,6 @@ function connect() {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-  $("settingsBtn")?.addEventListener("click", openSettings);
-  $("settingsClose")?.addEventListener("click", closeSettings);
-  $("settingsReload")?.addEventListener("click", requestSettings);
-  $("settingsSave")?.addEventListener("click", saveSettings);
-  $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
-  $("settingsForm")?.addEventListener("click", (event) => {
-    const reveal = event.target.closest("[data-reveal-setting]");
-    if (reveal) revealSettingSecret(reveal.dataset.revealSetting);
-    const test = event.target.closest("[data-test-settings]");
-    if (test) testSetting(test.dataset.testSettings, test.dataset.profileId || "");
-    const clear = event.target.closest("[data-clear-setting]");
-    if (clear) { const input = clear.parentElement.querySelector("input"); input.value=""; input.dataset.edited="true"; input.type="password"; }
-    try {
-      if (event.target.closest("[data-add-profile]")) {
-        state.settings.config = collectSettings();
-        const profile = structuredClone(state.settings.profileTemplate);
-        let index = 1; while (state.settings.config.ai.profiles.some(p=>p.id===`new-model-${index}`)) index++;
-        profile.id = `new-model-${index}`; state.settings.config.ai.profiles.push(profile); renderSettings();
-      }
-      const remove = event.target.closest("[data-remove-profile]");
-      if (remove) {
-        state.settings.config = collectSettings(); const profiles = state.settings.config.ai.profiles;
-        const removed = profiles.splice(Number(remove.dataset.removeProfile),1)[0];
-        if (state.settings.config.ai.active_profile===removed.id) state.settings.config.ai.active_profile=profiles[0]?.id||"";
-        state.settings.secretPaths = state.settings.secretPaths.filter(p=>p[1]!=="profiles");
-        state.settings.configuredSecretPaths = state.settings.configuredSecretPaths.filter(p=>p[1]!=="profiles");
-        renderSettings();
-      }
-      if (event.target.closest("[data-add-api-key]")) {
-        const name = window.prompt("Name for the shared API key (for example rkapi)"); if (!name) return;
-        if (!["__proto__", "constructor", "prototype"].includes(name)) {
-          state.settings.config = collectSettings(); state.settings.config.ai.api_keys ||= {};
-          if (!(name in state.settings.config.ai.api_keys)) state.settings.config.ai.api_keys[name]="";
-          renderSettings();
-        }
-      }
-    } catch (error) { settingsError(error.message); }
-  });
-  $("settingsForm")?.addEventListener("input", (event) => { if (event.target.dataset.settingKind === "secret") event.target.dataset.edited="true"; });
-  document.addEventListener("keydown", (event) => {
-    if (!state.settings.open) return;
-    if (event.key === "Escape") { event.preventDefault(); closeSettings(); }
-    if (event.key === "Tab") {
-      const controls = [...$("settingsOverlay").querySelectorAll("button,input,select,summary")].filter(node=>!node.disabled && node.getClientRects().length);
-      const first=controls[0], last=controls.at(-1);
-      if (event.shiftKey && document.activeElement===first) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement===last) { event.preventDefault(); first?.focus(); }
-    }
-  }, true);
   bindContextViewerControls();
   state.runsOpen = location.hash === "#runs";
   for (const tab of document.querySelectorAll(".tab")) {
@@ -5002,8 +4783,8 @@ window.addEventListener("DOMContentLoaded", () => {
     syncStreamerSnapshotDemand();
     applyStreamerView();
     requestStreamerResolutionUpdate();
-    if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
-    if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+    if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+    if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
     updateCalibrationOverlayGeometry();
   });
@@ -5080,6 +4861,8 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   $("calibrationStreamerFrame")?.addEventListener("load", updateCalibrationOverlayGeometry);
   window.addEventListener("resize", updateCalibrationOverlayGeometry);
+  $("matrixMoveConfirmOk")?.addEventListener("click", confirmMatrixDropletMove);
+  $("matrixMoveConfirmCancel")?.addEventListener("click", cancelMatrixDropletMove);
   const matrixScene = $("matrixScene");
   if (matrixScene) {
     matrixScene.addEventListener("wheel", (event) => {
@@ -5095,10 +4878,6 @@ window.addEventListener("DOMContentLoaded", () => {
       if (event.button !== 0 && event.button !== 1) return;
       hideMatrixContextMenu();
       stopMatrixEdgePan();
-      if (event.button === 1 || event.ctrlKey) {
-        startMatrixManualPan(event);
-        return;
-      }
       if (activeMatrixPaintValue() !== null) {
         const pointer = matrixPointerInfoFromEvent(event, { clampToGrid: true });
         if (!pointer) return;
@@ -5113,7 +4892,15 @@ window.addEventListener("DOMContentLoaded", () => {
         renderMatrixPanel(state.live || {});
         return;
       }
-      startMatrixSelectionDrag(event);
+      if (state.matrixMoveGesture?.active) {
+        event.preventDefault();
+        matrixScene.setPointerCapture?.(event.pointerId);
+        updateMatrixMovePreviewFromPointer(event);
+        return;
+      }
+      // A drag always pans the matrix. A short release is interpreted as a
+      // droplet selection/menu click by handleMatrixSceneClick.
+      startMatrixManualPan(event);
     });
     matrixScene.addEventListener("pointermove", (event) => {
       const rect = matrixScene.getBoundingClientRect();
@@ -5134,14 +4921,7 @@ window.addEventListener("DOMContentLoaded", () => {
         updateMatrixPaintCursor(state.matrixHover);
         return;
       }
-      if (state.matrixSelection.dragging) {
-        updateMatrixSelectionDrag(pointer);
-        updateMatrixHover(state.matrixHover);
-        updateMatrixCursorHud(state.matrixHover);
-        updateMatrixPaintCursor(state.matrixHover);
-        return;
-      }
-      updateMatrixMovePreviewFromPointer(event);
+      if (state.matrixMoveGesture?.active) updateMatrixMovePreviewFromPointer(event);
       updateMatrixHover(state.matrixHover);
       updateMatrixCursorHud(state.matrixHover);
       updateMatrixPaintCursor(state.matrixHover);
@@ -5149,10 +4929,17 @@ window.addEventListener("DOMContentLoaded", () => {
     matrixScene.addEventListener("pointerup", (event) => {
       if (event.button !== 0 && event.button !== 1) return;
       if (event.button === 1) event.preventDefault();
+      if (state.matrixMoveGesture?.active) {
+        endMatrixDropletPlacement(event);
+        matrixScene.releasePointerCapture?.(event.pointerId);
+        return;
+      }
       matrixScene.releasePointerCapture?.(event.pointerId);
       if (state.matrixView.dragging) {
+        const wasMoved = state.matrixView.moved;
         endMatrixManualPan();
         matrixScene.classList.remove("dragging");
+        if (!wasMoved && event.button === 0) handleMatrixSceneClick(event);
         return;
       }
       if (state.matrixPaint.dragging) {
@@ -5162,24 +4949,13 @@ window.addEventListener("DOMContentLoaded", () => {
         matrixScene.classList.remove("dragging");
         return;
       }
-      if (state.matrixSelection.dragging) {
-        endMatrixSelectionDrag(event);
-        stopMatrixEdgePan();
-        matrixScene.classList.remove("dragging");
-        return;
-      }
       handleMatrixSceneClick(event);
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("pointercancel", () => {
+      if (state.matrixMoveGesture?.active) cancelMatrixDropletMove();
       if (state.matrixPaint.dragging) {
         cancelMatrixPaintDrag();
-        stopMatrixEdgePan();
-        matrixScene.classList.remove("dragging");
-        return;
-      }
-      if (state.matrixSelection.dragging) {
-        cancelMatrixSelectionDrag();
         stopMatrixEdgePan();
         matrixScene.classList.remove("dragging");
         return;
@@ -5194,7 +4970,7 @@ window.addEventListener("DOMContentLoaded", () => {
       matrixScene.classList.remove("dragging");
     });
     matrixScene.addEventListener("mouseleave", () => {
-      if (state.matrixPaint.dragging || state.matrixSelection.dragging) return;
+      if (state.matrixPaint.dragging || state.matrixMoveGesture || state.matrixMoveConfirmation) return;
       state.matrixHover = null;
       state.matrixMovePreview.hover = null;
       stopMatrixEdgePan();
@@ -5391,7 +5167,7 @@ window.addEventListener("DOMContentLoaded", () => {
     clampStreamerLevels();
     updateStreamerLevelsUi();
     saveStreamerLevels();
-    renderStreamerProcessedFrame();
+    queueStreamerProcessedFrame();
     queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
   };
@@ -5401,7 +5177,7 @@ window.addEventListener("DOMContentLoaded", () => {
     clampStreamerLevels();
     updateStreamerLevelsUi();
     saveStreamerLevels();
-    renderStreamerProcessedFrame();
+    queueStreamerProcessedFrame();
     queueStreamerHistogramRefresh();
     ensureStreamerLevelsLiveLoop();
   };
@@ -5439,16 +5215,32 @@ window.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", handleSelectedDropletKeydown);
   $("downloadStreamer").onclick = () => downloadVisualizerFrame("streamer");
   $("downloadMatrix").onclick = () => downloadVisualizerFrame("matrix");
-  $("matrixLineageToggle").onclick = () => {
-    const panel = $("matrixLineagePanel");
-    panel.hidden = !panel.hidden;
-    $("matrixLineageToggle").setAttribute("aria-expanded", String(!panel.hidden));
-    if (!panel.hidden) renderMatrixLineage(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
-  };
-  $("matrixLineageClose").onclick = () => {
-    $("matrixLineagePanel").hidden = true;
-    $("matrixLineageToggle").setAttribute("aria-expanded", "false");
-  };
+  window.DropletLineage?.init(
+    () => matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene),
+    {
+      onViewInMatrix: (dropletId) => {
+        const id = Number(dropletId);
+        if (!Number.isFinite(id)) return;
+        setMatrixSelectedDropletIds([id]);
+        renderMatrixPanel(state.live || {});
+        schedulePlanTimelineRender();
+        requestAnimationFrame(() => {
+          const hit = (state.matrixSceneHitboxes || []).find((box) => Number(box?.droplet?.id) === id);
+          if (!hit) return;
+          const canvas = $("matrixScene");
+          const viewer = canvas?.closest(".viewer");
+          if (!canvas || !viewer) return;
+          const rect = canvas.getBoundingClientRect();
+          const center = { x: hit.x + hit.w / 2, y: hit.y + hit.h / 2 };
+          state.matrixView.panX += viewer.clientWidth / 2 - center.x;
+          state.matrixView.panY += viewer.clientHeight / 2 - center.y;
+          clampMatrixPanForCurrentScene();
+          scheduleMatrixSceneRender();
+          openMatrixContextMenu({ clientX: rect.left + center.x, clientY: rect.top + center.y });
+        });
+      },
+    },
+  );
   $("matrixPathToggle").onclick = () => {
     state.matrixPaths.collapsed = !state.matrixPaths.collapsed;
     renderMatrixPathPanel(matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene));
@@ -5546,7 +5338,12 @@ window.addEventListener("DOMContentLoaded", () => {
     renderRuns();
   };
   $("refreshRuns").onclick = () => send({ type: "list_runs" });
+  $("runTypeFilter").onchange = (event) => {
+    state.runTypeFilter = event.target.value || "all";
+    renderRuns();
+  };
   $("newRun").onclick = () => createAndJoinNewRun();
+  $("startAiEval").onclick = () => startAiReasoningEval();
   $("selectAllRuns").onclick = () => toggleSelectAllRuns();
   $("deleteSelectedRuns").onclick = () => deleteSelectedRuns();
   $("copyOutput").onclick = () => copyLastOutput();
@@ -5682,7 +5479,7 @@ function queueAgentPrompt() {
 function createAndJoinNewRun() {
   try {
     beginRunHistoryLoad("__new__");
-    state.runsOpen = false;
+    state.runsOpen = true;
     const prompt = $("agentPrompt");
     if (prompt) prompt.value = "";
     resetTimelineLiveBootstrap();
@@ -6601,23 +6398,54 @@ function renderLiveOnly(options = {}) {
   renderLive(options);
 }
 
-function contextDisplayKeys(value) {
-  const keys = Object.keys(value);
-  const providerOrder = ["tools", "instructions", "system", "input", "messages"];
-  return [
-    ...providerOrder.filter((key) => keys.includes(key)),
-    ...keys.filter((key) => !providerOrder.includes(key)),
-  ];
+function startAiReasoningEval() {
+  const prompt = window.prompt(
+    "Optional evaluation prompt",
+    "Choose a reservoir droplet, extract one, plan a sufficiently long move to require checkpoints, and use verify_droplets with debug=true at checkpoints."
+  );
+  if (prompt === null) return;
+  const hardware = window.confirm("Run this AI reasoning test against BoxMini hardware? Cancel for a trace-only evaluation.");
+  state.runsOpen = true;
+  state.runTypeFilter = "ai_eval";
+  send({
+    type: "start_ai_eval",
+    case_id: "checkpoint_verification",
+    profile_id: state.status?.ai?.active_profile?.id || "",
+    prompt: prompt.trim(),
+    hardware,
+  });
+  renderRuns();
 }
 
-function contextDisplayLabel(key) {
-  return {
-    tools: "Tools / MCP schemas",
-    instructions: "Instructions",
-    system: "System blocks",
-    input: "Input sequence",
-    messages: "Messages sequence",
-  }[key] || contextLabel(key);
+function extractContextGuideText(value) {
+  const texts = [];
+  const collect = (item) => {
+    if (typeof item === "string") texts.push(item);
+    else if (Array.isArray(item)) item.forEach(collect);
+    else if (item && typeof item === "object") Object.values(item).forEach(collect);
+  };
+  collect(value.input || value.messages || []);
+  const blocks = texts.flatMap((text) => {
+    const marker = /CURRENT_OPERATING_GUIDES[^\n]*:\n/g;
+    const matches = [...text.matchAll(marker)];
+    return matches.map((match) => {
+      const start = match.index + match[0].length;
+      const tail = text.slice(start);
+      const boundary = tail.search(/\n\n(?:GUIDE_DECLARATION_FEEDBACK|CURRENT_STATE|CONVERSATION_UPDATE)\b/);
+      return tail.slice(0, boundary >= 0 ? boundary : undefined).trim();
+    });
+  });
+  if (blocks.length) return blocks[blocks.length - 1];
+  const claudeGuides = texts.filter((text) => text.startsWith("# Turn-Scoped Detailed Guide Expansions"));
+  return claudeGuides[claudeGuides.length - 1] || "";
+}
+
+function renderGuideInspector(text, parent) {
+  const heading = document.createElement("div");
+  heading.className = "context-inspector-callout";
+  heading.textContent = "These are turn-scoped guides sent in the conversation input; they can be replaced on the next turn.";
+  parent.append(heading);
+  renderInstructionSections(text, parent);
 }
 
 function renderInstructionSections(text, parent) {
@@ -6715,9 +6543,14 @@ function renderRuns() {
   if (!drawer || !list) return;
   drawer.classList.toggle("open", state.runsOpen);
   list.innerHTML = "";
-  const runs = state.runs || [];
+  const allRuns = state.runs || [];
+  const runs = state.runTypeFilter === "all"
+    ? allRuns
+    : allRuns.filter((run) => String(run.run_type || "experiment") === state.runTypeFilter);
+  const filter = $("runTypeFilter");
+  if (filter) filter.value = state.runTypeFilter;
   for (const runId of [...state.selectedRuns]) {
-    if (!runs.some((run) => run.run_id === runId)) state.selectedRuns.delete(runId);
+    if (!allRuns.some((run) => run.run_id === runId)) state.selectedRuns.delete(runId);
   }
   updateBatchRunControls();
   if (!runs.length) {
@@ -6731,6 +6564,7 @@ function renderRuns() {
     const item = document.createElement("li");
     item.className = "run-item";
     if (run.run_id === state.status?.run_id || run.active) item.classList.add("active");
+    if (run.run_id === state.selectedRunId) item.classList.add("current");
     if (state.selectedRuns.has(run.run_id)) item.classList.add("selected");
 
     const checkbox = document.createElement("input");
@@ -6758,11 +6592,47 @@ function renderRuns() {
     const title = document.createElement("strong");
     title.textContent = run.name || shortRunId(run.run_id);
     title.title = run.name ? run.run_id : "";
+    const heading = document.createElement("div");
+    heading.className = "run-heading";
+    const chipRow = document.createElement("div");
+    chipRow.className = "run-chip-row";
+    const typeChip = document.createElement("span");
+    typeChip.className = `run-chip ${run.run_type === "ai_eval" ? "run-chip-ai" : "run-chip-human"}`;
+    typeChip.textContent = run.run_type === "ai_eval" ? "AI test" : "Human";
+    chipRow.appendChild(typeChip);
+    const normalizedRunName = String(run.name || "")
+      .replace(/^AI\s+TEST\s*[·:-]?\s*/i, "")
+      .replaceAll("_", " ")
+      .trim()
+      .toLowerCase();
+    const tags = Array.isArray(run.tags) ? run.tags : [];
+    for (const rawTag of tags.slice(0, 4)) {
+      const tag = String(rawTag || "").trim();
+      if (!tag || tag.toLowerCase() === "ai-test") continue;
+      const normalizedTag = tag.replaceAll("_", " ").trim().toLowerCase();
+      if (normalizedRunName && normalizedTag === normalizedRunName) continue;
+      const chip = document.createElement("span");
+      chip.className = "run-chip run-chip-tag";
+      chip.textContent = tag.replaceAll("_", " ");
+      chipRow.appendChild(chip);
+    }
     const meta = document.createElement("span");
     meta.textContent = `${formatRunDate(run.last_event_at || run.created_at)} - ${run.event_count || 0} events`;
     const preview = document.createElement("small");
     preview.textContent = run.preview || "No conversation yet";
-    main.append(title, meta, preview);
+    if (run.run_type === "ai_eval") {
+      const tag = document.createElement("span");
+      tag.className = "run-type-tag";
+      tag.textContent = run.ai_eval?.status === "passed" ? "AI evaluation passed" : "AI evaluation";
+      if (run.ai_eval?.hardware === true) {
+        const hardwareChip = document.createElement("span");
+        hardwareChip.className = "run-chip run-chip-hardware";
+        hardwareChip.textContent = "Hardware";
+        chipRow.appendChild(hardwareChip);
+      }
+    }
+    heading.append(chipRow, title);
+    main.append(heading, meta, preview);
 
     const rename = document.createElement("button");
     rename.className = "run-rename";
@@ -6779,9 +6649,10 @@ function renderRuns() {
     const del = document.createElement("button");
     del.className = "run-delete";
     del.textContent = "Delete";
-    del.disabled = run.run_id === state.status?.run_id || run.active;
+    del.disabled = state.agentBusy && run.run_id === state.status?.run_id;
     del.onclick = () => {
       if (confirm(`Delete run ${run.run_id}?`)) {
+        state.selectedRuns.delete(run.run_id);
         send({ type: "delete_run", run_id: run.run_id });
       }
     };
@@ -6809,7 +6680,12 @@ function updateBatchRunControls() {
 }
 
 function selectableRuns() {
-  return (state.runs || []).filter((run) => run.run_id !== state.status?.run_id && !run.active);
+  return filteredRuns().filter((run) => run.run_id !== state.status?.run_id && !run.active);
+}
+
+function filteredRuns() {
+  const runs = state.runs || [];
+  return state.runTypeFilter === "all" ? runs : runs.filter((run) => String(run.run_type || "experiment") === state.runTypeFilter);
 }
 
 function toggleSelectAllRuns() {
@@ -7062,7 +6938,7 @@ function refreshDirectStreamerSrc() {
   }
   applyStreamerView();
   ensureStreamerLevelsLiveLoop();
-  if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+  if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
   return true;
 }
 
@@ -12989,13 +12865,21 @@ function cacheStreamerSnapshotFrame(frame) {
     if (state.streamerLevels.snapshotLoadingKey !== key) return;
     state.streamerLevels.snapshotLoadingKey = "";
     state.streamerLevels.snapshotSourceKey = key;
+    // The previous canvas belongs to the previous snapshot. Expose the raw
+    // MJPEG image until a processed canvas for this exact snapshot is ready.
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
     if (state.streamerLevels.panelOpen || state.streamerLevels.autoLive) {
-      queueStreamerHistogramRefresh(true);
+      queueStreamerHistogramRefresh();
     }
     if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
   };
   img.onerror = () => {
     if (state.streamerLevels.snapshotLoadingKey === key) state.streamerLevels.snapshotLoadingKey = "";
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
   };
   img.src = `data:${mimeType};base64,${base64}`;
   return true;
@@ -13030,7 +12914,6 @@ function ensureStreamerOffscreenCanvas(kind = "source") {
     state.streamerLevels[ctxKey] = state.streamerLevels[key].getContext("2d", {
       alpha: false,
       willReadFrequently: true,
-      desynchronized: true,
     });
   }
   return {
@@ -13159,6 +13042,12 @@ function streamerAutoRangeFromHistogram(histogram = state.streamerLevels.histogr
 
 function fitStreamerLevelsToHistogram(forceRefresh = false) {
   if (forceRefresh) refreshStreamerHistogram(true);
+  if (!state.streamerLevels.histogram?.bins?.length || !state.streamerLevels.histogram.total) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    updateStreamerLevelsDisplayMode();
+    return false;
+  }
   const range = streamerAutoRangeFromHistogram();
   if (!range) return false;
   state.streamerLevels.black = range.black;
@@ -13167,7 +13056,7 @@ function fitStreamerLevelsToHistogram(forceRefresh = false) {
   updateStreamerLevelsUi();
   saveStreamerLevels();
   updateStreamerLevelsDisplayMode();
-  if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
+  if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
   return true;
 }
 
@@ -13224,7 +13113,7 @@ function refreshStreamerHistogram(force = false) {
       updateStreamerLevelsUi();
       saveStreamerLevels();
       updateStreamerLevelsDisplayMode();
-      renderStreamerProcessedFrame();
+      queueStreamerProcessedFrame();
     }
   }
 }
@@ -13241,17 +13130,29 @@ function queueStreamerHistogramRefresh(force = false) {
 function queueStreamerProcessedFrame() {
   if (state.streamerLevels.renderQueued) return;
   state.streamerLevels.renderQueued = true;
-  requestAnimationFrame(() => {
-    state.streamerLevels.renderQueued = false;
-    renderStreamerProcessedFrame();
-  });
+  const elapsed = performance.now() - Number(state.streamerLevels.processedAt || 0);
+  const delay = Math.max(0, 100 - elapsed);
+  state.streamerLevels.processedTimer = window.setTimeout(() => {
+    state.streamerLevels.processedTimer = null;
+    requestAnimationFrame(() => {
+      state.streamerLevels.renderQueued = false;
+      state.streamerLevels.processedAt = performance.now();
+      renderStreamerProcessedFrame();
+    });
+  }, delay);
 }
 
 function updateStreamerLevelsDisplayMode() {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   if (!viewer) return;
   const active = streamerLevelsHasAdjustment();
-  viewer.classList.toggle("levels-active", active);
+  const currentKey = streamerLevelsSourceKey();
+  const processedCurrent = Boolean(
+    state.streamerLevels.processedReady
+    && state.streamerLevels.processedSourceKey
+    && state.streamerLevels.processedSourceKey === currentKey
+  );
+  viewer.classList.toggle("levels-active", active && processedCurrent);
   if (!active) {
     const canvas = $("streamerCanvas");
     if (canvas) {
@@ -13263,24 +13164,67 @@ function updateStreamerLevelsDisplayMode() {
 }
 
 function renderStreamerProcessedFrame() {
-  if (!streamerLevelsHasAdjustment()) return false;
-  const frame = drawStreamerSourceFrame(2048);
+  if (!streamerLevelsHasAdjustment()) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    return false;
+  }
+  const frame = drawStreamerSourceFrame(STREAMER_LEVELS_PREVIEW_EDGE);
   const canvas = $("streamerCanvas");
-  if (!frame || !canvas) return false;
+  if (!frame || !canvas) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source frame unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  // Set the backing dimensions before obtaining the context. Changing a
+  // canvas dimension clears its bitmap and can invalidate a context on some
+  // Chromium/GPU combinations.
+  if (canvas.width !== frame.width) canvas.width = frame.width;
+  if (canvas.height !== frame.height) canvas.height = frame.height;
   const ctx = canvas.getContext("2d", {
     alpha: false,
     willReadFrequently: true,
-    desynchronized: true,
   });
-  if (!ctx) return false;
+  if (!ctx || ctx.isContextLost?.()) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "canvas context unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   clampStreamerLevels();
   let image;
   try {
     image = frame.ctx.getImageData(0, 0, frame.width, frame.height);
   } catch {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source pixels unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
     return false;
   }
   const data = image.data;
+  // A direct MJPEG stream can remain healthy while the optional snapshot
+  // used by the histogram/levels path is temporarily empty or black.  Do not
+  // hide the live <img> in that case: levels-active puts the canvas above it
+  // and would otherwise turn a healthy stream into a black panel.
+  let signal = 0;
+  const sampleStep = Math.max(1, Math.floor(Math.max(frame.width, frame.height) / 32));
+  for (let y = 0; y < frame.height; y += sampleStep) {
+    for (let x = 0; x < frame.width; x += sampleStep) {
+      const index = (y * frame.width + x) * 4;
+      if (data[index] > 8 || data[index + 1] > 8 || data[index + 2] > 8) signal += 1;
+    }
+  }
+  if (signal === 0) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "source frame has no signal";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
   const black = Number(state.streamerLevels.black) || 0;
   const white = Number(state.streamerLevels.white) || 255;
   const scale = 255 / Math.max(1, white - black);
@@ -13293,9 +13237,54 @@ function renderStreamerProcessedFrame() {
     data[i + 1] = lut[data[i + 1]];
     data[i + 2] = lut[data[i + 2]];
   }
-  if (canvas.width !== frame.width) canvas.width = frame.width;
-  if (canvas.height !== frame.height) canvas.height = frame.height;
-  ctx.putImageData(image, 0, 0);
+  let processedSignal = 0;
+  for (let y = 0; y < frame.height; y += sampleStep) {
+    for (let x = 0; x < frame.width; x += sampleStep) {
+      const index = (y * frame.width + x) * 4;
+      if (data[index] > 8 || data[index + 1] > 8 || data[index + 2] > 8) processedSignal += 1;
+    }
+  }
+  if (processedSignal === 0) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = "processed frame has no signal";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  try {
+    ctx.putImageData(image, 0, 0);
+  } catch (error) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = error?.message || "could not draw processed frame";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  // Verify the visible canvas itself. A successful putImageData call can still
+  // produce a blank surface after a GPU/context loss; keep the live stream
+  // visible instead of hiding it behind that blank canvas.
+  try {
+    if (ctx.isContextLost?.()) throw new Error("canvas context lost");
+    const visible = ctx.getImageData(0, 0, frame.width, frame.height).data;
+    let visibleSignal = 0;
+    for (let y = 0; y < frame.height; y += sampleStep) {
+      for (let x = 0; x < frame.width; x += sampleStep) {
+        const index = (y * frame.width + x) * 4;
+        if (visible[index] > 8 || visible[index + 1] > 8 || visible[index + 2] > 8) visibleSignal += 1;
+      }
+    }
+    if (visibleSignal === 0) throw new Error("visible canvas is blank");
+  } catch (error) {
+    state.streamerLevels.processedReady = false;
+    state.streamerLevels.processedSourceKey = "";
+    state.streamerLevels.processedError = error?.message || "visible canvas unavailable";
+    $("streamerFrame")?.closest(".viewer.streamer")?.classList.remove("levels-active");
+    return false;
+  }
+  state.streamerLevels.processedReady = true;
+  state.streamerLevels.processedSourceKey = frame.key;
+  state.streamerLevels.processedError = "";
+  $("streamerFrame")?.closest(".viewer.streamer")?.classList.add("levels-active");
   return true;
 }
 
@@ -13385,8 +13374,8 @@ function renderFrame(name, frame) {
     if (name === "streamer") {
       applyStreamerView();
       requestStreamerResolutionUpdate();
-      if (streamerLevelsHasAdjustment()) renderStreamerProcessedFrame();
-      if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh(true);
+      if (streamerLevelsHasAdjustment()) queueStreamerProcessedFrame();
+      if (state.streamerLevels.panelOpen) queueStreamerHistogramRefresh();
     }
   } else {
     if (name === "streamer" && img.getAttribute("src")) {
@@ -13849,6 +13838,13 @@ function handleCalibrationKeyup(event) {
 }
 
 function handleSelectedDropletKeydown(event) {
+  if (state.matrixMoveConfirmation || state.matrixMoveGesture) {
+    if (keyboardEventTargetsEditor(event)) return;
+    event.preventDefault();
+    if (event.key === "Enter" && state.matrixMoveConfirmation) confirmMatrixDropletMove();
+    else if (["Escape", "Delete", "Backspace"].includes(event.key)) cancelMatrixDropletMove();
+    return;
+  }
   if (state.calibration.active || state.calibration.data?.active) return;
   if (keyboardEventTargetsEditor(event)) return;
   const selectedIds = selectedMatrixDropletIds();
@@ -15302,34 +15298,22 @@ function paintMatrixFoV(scene, geom, reset = false) {
   const overlay = $("matrixFoV");
   const canvas = $("matrixScene");
   if (!overlay || !canvas || !geom) return null;
-  const layer = state.matrixStaticLayer;
   if (reset || overlay.width !== canvas.width || overlay.height !== canvas.height) {
     overlay.width = canvas.width;
     overlay.height = canvas.height;
-    layer.fovBounds = null;
   }
   const ctx = overlay.getContext("2d");
   if (!ctx || !Number.isFinite(Number(geom.width)) || Number(geom.width) <= 0) return null;
-  const scale = canvas.width / geom.width;
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  if (reset) ctx.clearRect(0, 0, geom.width, geom.height);
-  if (layer.fovBounds) {
-    const bounds = layer.fovBounds;
-    ctx.clearRect(bounds.x, bounds.y, bounds.width, bounds.height);
-  }
+  const scaleX = canvas.width / geom.width;
+  const scaleY = canvas.height / geom.height;
+  // This layer contains only the FoV marker. Clear the complete backing
+  // bitmap before every repaint so a zoom, resize, or stage update cannot
+  // leave pixels from the previous geometry behind. Clearing only the last
+  // rectangle is fragile when the geometry changes between frames.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   const center = drawMicroscopeFoV(ctx, geom, scene);
-  if (center) {
-    const point = matrixContinuousCellCenter(geom, center.row, center.col);
-    const radius = 2.5 * geom.cell;
-    layer.fovBounds = {
-      x: point.x - radius - 10,
-      y: point.y - radius - 24,
-      width: radius * 2 + 20,
-      height: radius * 2 + 34,
-    };
-  } else {
-    layer.fovBounds = null;
-  }
   return center;
 }
 
@@ -15397,6 +15381,8 @@ function microscopeFoVGeometry(geom, center, streamer) {
   const pitchY = electrodeHeight + spacingY;
 
   const point = matrixContinuousCellCenter(geom, center.row, center.col);
+  // Matrix rows are drawn horizontally and columns vertically, matching the
+  // visualizer overlay (frame width -> rows, frame height -> columns).
   const width = frameWidth / pitchX * geom.cell;
   const height = frameHeight / pitchY * geom.cell;
   return {
@@ -16019,12 +16005,12 @@ function renderMatrixCommandPanel() {
   } else if (!state.timeline.followLive) {
     meta.textContent = "Go Live before adding planned frames";
   } else if (selectedIds.length > 1) {
-    meta.textContent = `Hover to preview, press R to rotate, click empty matrix to plan`;
+    meta.textContent = "Use the droplet menu to move the selected group";
   } else if (queue.length) {
     const last = queue[queue.length - 1];
     meta.textContent = `${queue.length} waypoint${queue.length === 1 ? "" : "s"} -> ${last.row}, ${last.col}`;
   } else {
-    meta.textContent = "Hover to preview, R rotates, click empty matrix to plan";
+    meta.textContent = "Click a droplet for actions, or use the menu to move it";
   }
   clear.disabled = state.matrixCommands.planning || !queue.length;
   plan.disabled = state.matrixCommands.planning || !queue.length || selectedIds.length > 1 || !state.timeline.followLive;
@@ -16895,7 +16881,89 @@ function selectedMatrixDropletIds() {
   return [...ids].filter(Number.isFinite);
 }
 
+// A short click inspects; a held drag prepares a move. Hardware commands require confirmation.
+function startMatrixDropletGesture(event) {
+  if (state.matrixMoveConfirmation) return true;
+  const canvas = $("matrixScene");
+  const rect = canvas.getBoundingClientRect();
+  const hit = topMatrixHitboxAt({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+  if (!hit || event.shiftKey) return false;
+  event.preventDefault();
+  canvas.setPointerCapture?.(event.pointerId);
+  const electrode = matrixElectrodeFromPointerEvent(event);
+  const selected = selectedMatrixDropletIds();
+  const ids = selected.includes(Number(hit.droplet.id)) ? selected : [Number(hit.droplet.id)];
+  const scene = matrixSceneForTimeline(state.live?.scene?.result || state.live?.scene);
+  const cells = uniqueMatrixCells(matrixDropletsWithOverrides(scene?.droplets || []).filter((droplet) => ids.includes(Number(droplet.id))).flatMap(dropletDisplayCells));
+  const bbox = bboxFromCells(cells);
+  if (!electrode || !bbox) return false;
+  state.matrixMoveGesture = {
+    id: Number(hit.droplet.id), ids, x: event.clientX, y: event.clientY,
+    startedAt: performance.now(), active: false, moved: false,
+    offset: [electrode.row - bbox.row_min, electrode.col - bbox.col_min],
+  };
+  return true;
+}
+
+function updateMatrixDropletGesture(event) {
+  const gesture = state.matrixMoveGesture;
+  if (!gesture) return;
+  gesture.moved ||= Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) >= 4;
+  if (!gesture.active && gesture.moved && performance.now() - gesture.startedAt >= 300) {
+    if (!state.timeline.followLive || state.matrixCommands.planning) return;
+    setMatrixSelectedDropletIds(gesture.ids);
+    gesture.active = true;
+    $("matrixScene").classList.add("dragging");
+  }
+  if (gesture.active) updateMatrixMovePreviewFromPointer(event);
+}
+
+function endMatrixDropletGesture(event) {
+  updateMatrixDropletGesture(event);
+  const gesture = state.matrixMoveGesture;
+  state.matrixMoveGesture = null;
+  stopMatrixEdgePan();
+  $("matrixScene").classList.remove("dragging");
+  if (gesture.active && state.matrixMovePreview.hover) {
+    state.matrixMoveConfirmation = true;
+    renderMatrixMoveConfirmation();
+  } else if (!gesture.moved) {
+    handleMatrixSceneClick(event);
+  } else cancelMatrixDropletMove();
+}
+
+function renderMatrixMoveConfirmation() {
+  const panel = $("matrixMoveConfirm");
+  panel.hidden = !state.matrixMoveConfirmation;
+  if (panel.hidden) return;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  const preview = matrixMovePreviewState(scene, matrixDropletsWithOverrides(scene?.droplets || []));
+  $("matrixMoveConfirmText").textContent = preview?.valid && preview.changed
+    ? `Plan move: ${preview.targets.map((item) => `#${item.droplet_id} → [${item.target.join(", ")}]`).join("; ")}`
+    : preview?.reason || "Choose a different destination";
+  $("matrixMoveConfirmOk").disabled = !preview?.valid || !preview.changed;
+}
+
+function cancelMatrixDropletMove() {
+  state.matrixMoveGesture = null;
+  state.matrixMoveConfirmation = false;
+  state.matrixMovePreview.hover = null;
+  $("matrixMoveConfirm").hidden = true;
+  $("matrixScene").classList.remove("dragging");
+  stopMatrixEdgePan();
+  scheduleMatrixSceneRender();
+}
+
+function confirmMatrixDropletMove() {
+  renderMatrixMoveConfirmation(); // Validate against the latest live scene before sending.
+  if ($("matrixMoveConfirmOk").disabled) return;
+  state.matrixMoveConfirmation = false;
+  $("matrixMoveConfirm").hidden = true;
+  commitMatrixMovePreview();
+}
+
 function updateMatrixMovePreviewFromPointer(event) {
+  if (!state.matrixMoveGesture?.active) return;
   const selectedIds = selectedMatrixDropletIds();
   if (
     !selectedIds.length
@@ -16911,7 +16979,8 @@ function updateMatrixMovePreviewFromPointer(event) {
     return;
   }
   const electrode = matrixElectrodeFromPointerEvent(event);
-  const next = electrode ? { row: electrode.row, col: electrode.col } : null;
+  const offset = state.matrixMoveGesture.offset;
+  const next = electrode ? { row: electrode.row - offset[0], col: electrode.col - offset[1] } : null;
   const previous = state.matrixMovePreview.hover;
   const changed = (!previous && next)
     || (previous && !next)
@@ -17105,9 +17174,6 @@ function handleMatrixSceneClick(event) {
   const dropletId = Number(hit?.droplet?.id);
   const selectedIds = selectedMatrixDropletIds();
   const hitIsSelected = Number.isFinite(dropletId) && selectedIds.includes(dropletId);
-  if (!Number.isFinite(dropletId) && selectedIds.length && commitMatrixMovePreview()) {
-    return;
-  }
   if (Number.isFinite(dropletId) && !hitIsSelected) {
     setMatrixSelectedDropletIds([dropletId]);
   } else if (Number.isFinite(dropletId)) {
@@ -17115,9 +17181,9 @@ function handleMatrixSceneClick(event) {
   } else {
     setMatrixSelectedDropletIds([]);
   }
-  if (Number.isFinite(dropletId)) setBottomTab("timeline");
   renderMatrixPanel(state.live || {});
   schedulePlanTimelineRender();
+  openMatrixContextMenu(event);
 }
 
 function moveStageToMatrixPoint(point) {
@@ -17205,8 +17271,13 @@ function openMatrixContextMenu(event) {
   }
 
   menu.replaceChildren();
+  const metadata = target.droplet
+    ? (state.matrixDropletCatalog || []).find((item) => Number(item.id) === Number(target.droplet.id)) || target.droplet
+    : null;
   const title = document.createElement("strong");
-  title.textContent = target.droplet ? `Droplet ${target.droplet.id}` : "Matrix";
+  title.textContent = target.droplet
+    ? `Droplet ${target.droplet.id}${metadata?.name ? ` · ${metadata.name}` : ""}`
+    : "Matrix";
   const electrode = document.createElement("span");
   electrode.textContent = `Electrode ${target.electrode.row}, ${target.electrode.col}`;
   const stage = document.createElement("code");
@@ -17226,17 +17297,55 @@ function openMatrixContextMenu(event) {
   menu.appendChild(move);
 
   if (target.droplet) {
+    const dropletId = Number(target.droplet.id);
     const select = document.createElement("button");
     select.type = "button";
-    select.textContent = "Select droplet";
+    select.textContent = "Use in command panel";
     select.addEventListener("click", () => {
       hideMatrixContextMenu();
-      setMatrixSelectedDropletIds([Number(target.droplet.id)]);
+      setMatrixSelectedDropletIds([dropletId]);
       setBottomTab("timeline");
       renderMatrixPanel(state.live || {});
       schedulePlanTimelineRender();
     });
     menu.appendChild(select);
+
+    const moveDroplet = document.createElement("button");
+    moveDroplet.type = "button";
+    moveDroplet.textContent = "Move droplet";
+    moveDroplet.disabled = state.matrixCommands.planning || !state.timeline.followLive;
+    moveDroplet.title = moveDroplet.disabled
+      ? "Go Live before planning a droplet move"
+      : "Choose a destination on the matrix";
+    moveDroplet.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      beginMatrixDropletPlacement(dropletId);
+    });
+    menu.appendChild(moveDroplet);
+
+    const deleteDroplet = document.createElement("button");
+    deleteDroplet.type = "button";
+    deleteDroplet.className = "danger-button";
+    deleteDroplet.textContent = "Delete droplet";
+    deleteDroplet.disabled = state.matrixCommands.planning;
+    deleteDroplet.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      send({
+        type: "mcp_tool",
+        tool: "delete_droplet",
+        arguments: { droplet_id: dropletId, persist_electrodes: false },
+      });
+    });
+    menu.appendChild(deleteDroplet);
+
+    const history = document.createElement("button");
+    history.type = "button";
+    history.textContent = "Open droplet history";
+    history.addEventListener("click", () => {
+      hideMatrixContextMenu();
+      window.DropletLineage?.open(dropletId);
+    });
+    menu.appendChild(history);
   }
 
   menu.hidden = false;
@@ -17332,11 +17441,96 @@ function downloadVisualizerFrame(visualizer) {
   });
 }
 
-function handleVisualizerDownload(data) {
+async function applyStreamerLevelsToDownloadedFrame(frame) {
+  const payload = frame?.result || frame;
+  if (!payload?.base64 || !payload?.mime_type || !streamerLevelsHasAdjustment()) return payload;
+  const image = new Image();
+  const source = `data:${payload.mime_type};base64,${payload.base64}`;
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error("downloaded frame could not be decoded"));
+    image.src = source;
+  });
+  if (!image.naturalWidth || !image.naturalHeight) throw new Error("downloaded frame has no dimensions");
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+  if (!ctx) throw new Error("download adjustment canvas unavailable");
+  ctx.drawImage(image, 0, 0);
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  clampStreamerLevels();
+  const black = Number(state.streamerLevels.black) || 0;
+  const white = Number(state.streamerLevels.white) || 255;
+  const scale = 255 / Math.max(1, white - black);
+  const lut = new Uint8ClampedArray(256);
+  for (let index = 0; index < 256; index += 1) {
+    lut[index] = clamp(Math.round((index - black) * scale), 0, 255);
+  }
+  for (let index = 0; index < pixels.data.length; index += 4) {
+    pixels.data[index] = lut[pixels.data[index]];
+    pixels.data[index + 1] = lut[pixels.data[index + 1]];
+    pixels.data[index + 2] = lut[pixels.data[index + 2]];
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return {
+    ...payload,
+    base64: canvas.toDataURL("image/png").split(",", 2)[1],
+    mime_type: "image/png",
+    format: "png",
+    frame_source: `${payload.frame_source || "frame"}_levels`,
+  };
+}
+
+function beginMatrixDropletPlacement(dropletId) {
+  if (state.matrixCommands.planning || !state.timeline.followLive) return false;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  const droplet = (matrixDropletsWithOverrides(scene?.droplets || []) || [])
+    .find((item) => Number(item?.id) === Number(dropletId) && item?.active !== false);
+  if (!droplet) return false;
+  setMatrixSelectedDropletIds([Number(dropletId)]);
+  const cells = uniqueMatrixCells(dropletDisplayCells(droplet));
+  const bbox = bboxFromCells(cells);
+  if (!bbox) return false;
+  state.matrixMoveGesture = {
+    mode: "placement",
+    id: Number(dropletId),
+    ids: [Number(dropletId)],
+    active: true,
+    moved: false,
+    offset: [Math.floor((bbox.row_max - bbox.row_min) / 2), Math.floor((bbox.col_max - bbox.col_min) / 2)],
+  };
+  state.matrixMovePreview.hover = null;
+  state.matrixMoveConfirmation = false;
+  $("matrixScene")?.classList.add("dragging");
+  scheduleMatrixSceneRender();
+  return true;
+}
+
+function endMatrixDropletPlacement(event) {
+  if (!state.matrixMoveGesture?.active) return;
+  updateMatrixMovePreviewFromPointer(event);
+  const preview = matrixMovePreviewState(
+    state.live?.scene?.result || state.live?.scene,
+    matrixDropletsWithOverrides((state.live?.scene?.result || state.live?.scene)?.droplets || []),
+  );
+  if (state.matrixMoveGesture?.mode === "placement" && preview?.valid && preview.changed) {
+    state.matrixMoveGesture = null;
+    $("matrixScene")?.classList.remove("dragging");
+    commitMatrixMovePreview();
+    return;
+  }
+  if (state.matrixMoveGesture?.mode === "placement" && preview && !preview.valid) {
+    state.matrixCommands.lastError = preview.reason || "Choose a different destination";
+    renderMatrixCommandPanel();
+  }
+}
+
+async function handleVisualizerDownload(data) {
   const visualizer = data.visualizer || "visualizer";
   const button = visualizer === "streamer" ? $("downloadStreamer") : $("downloadMatrix");
   if (button) button.classList.remove("busy");
-  const frame = data.frame?.result || data.frame;
+  let frame = data.frame?.result || data.frame;
   if (!frame?.base64) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -17345,6 +17539,18 @@ function handleVisualizerDownload(data) {
       message: `No ${visualizer} frame available to download`,
     });
     return;
+  }
+  if (visualizer === "streamer" && streamerLevelsHasAdjustment()) {
+    try {
+      frame = await applyStreamerLevelsToDownloadedFrame(frame);
+    } catch (error) {
+      appendEvent({
+        ts: new Date().toISOString(),
+        type: "ui_error",
+        level: "warning",
+        message: `Could not apply streamer levels to download: ${error?.message || "unknown error"}`,
+      });
+    }
   }
   const mime = frame.mime_type || "image/png";
   const extension = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
@@ -17476,40 +17682,7 @@ function temperatureStorageSamplesFromEvents(events) {
 }
 
 function renderMatrixLineage(scene) {
-  const panel = $("matrixLineagePanel");
-  const list = $("matrixLineageList");
-  if (!panel || !list || panel.hidden) return;
-  const catalog = Array.isArray(scene?.droplet_catalog) ? scene.droplet_catalog : [];
-  const revision = JSON.stringify(catalog);
-  if (list.dataset.revision === revision) return;
-  list.dataset.revision = revision;
-  if (!catalog.length) {
-    list.innerHTML = '<p class="matrix-lineage-empty">No droplets recorded</p>';
-    return;
-  }
-  const byId = new Map(catalog.map((item) => [Number(item.id), item]));
-  const children = new Map();
-  for (const item of catalog) {
-    for (const parentId of item.parent_ids || []) {
-      const key = Number(parentId);
-      if (!children.has(key)) children.set(key, []);
-      children.get(key).push(item);
-    }
-  }
-  const renderItem = (item, ancestors = new Set()) => {
-    const id = Number(item.id);
-    const descendants = ancestors.has(id) ? [] : (children.get(id) || []);
-    const label = `#${id}${item.name ? ` ${item.name}` : ""}`;
-    const parentLabel = (item.parent_ids || []).length
-      ? `from ${(item.parent_ids || []).map((parentId) => `#${parentId}`).join(", ")}` : "";
-    const content = `<span class="matrix-lineage-item ${item.active ? "active" : "inactive"}" title="${escapeHtml(item.description || label)}"><span class="matrix-lineage-label">${escapeHtml(label)}</span><small>${escapeHtml(parentLabel || (item.active ? "Active" : "Inactive"))}</small>${item.description ? `<span class="matrix-lineage-details">${escapeHtml(item.description)}</span>` : ""}</span>`;
-    if (!descendants.length) return `<li>${content}</li>`;
-    const nextAncestors = new Set(ancestors);
-    nextAncestors.add(id);
-    return `<li><details open><summary>${content}</summary><ul>${descendants.map((child) => renderItem(child, nextAncestors)).join("")}</ul></details></li>`;
-  };
-  const roots = catalog.filter((item) => !(item.parent_ids || []).some((parentId) => byId.has(Number(parentId))));
-  list.innerHTML = `<ul>${(roots.length ? roots : catalog).map((item) => renderItem(item)).join("")}</ul>`;
+  window.DropletLineage?.render(scene);
 }
 
 function ingestTemperatureHistoryEvent(event) {
@@ -18041,3 +18214,9 @@ function escapeHtml(value) {
     }[char] || char
   ));
 }
+function contextDisplayKeys(value) {
+  const keys = Object.keys(value);
+  const providerOrder = ["tools", "instructions", "system", "input", "messages"];
+  return [...providerOrder.filter((key) => keys.includes(key)), ...keys.filter((key) => !providerOrder.includes(key))];
+}
+

@@ -222,14 +222,40 @@ class StateEventTests(unittest.IsolatedAsyncioTestCase):
         await self.app.state_event_tick()
         self.app.queue_agent_prompt.assert_awaited_once()
 
-    async def test_completed_goal_cancels_old_wakeup(self):
+    async def test_completed_goal_does_not_cancel_explicit_wakeup(self):
         await self.app.record("goal_set", objective="Original task")
         monitor, hint = await self.start()
         await self.arm(hint)
         await self.app.record("goal_completed", summary="Finished")
         await self.app.observe_monitor(monitor, {"execution_id": "exec-1", "is_executing": False, "current_frame": 116, "total_frames": 116})
-        self.app.queue_agent_prompt.assert_not_awaited()
+        self.app.queue_agent_prompt.assert_awaited_once()
+        delivery = next(iter(self.app._wakeup_outbox.values()))
+        self.assertTrue(self.app.acknowledge_wakeup_delivery(self.run_id, delivery["prompt"]))
         self.assertFalse(self.app._event_wakeups)
+
+    async def test_wakeup_without_goal_is_delivered(self):
+        monitor, hint = await self.start()
+        result = await self.arm(hint)
+        self.assertIsNone(self.app._event_wakeups[result["subscription_id"]].get("goal_event_id"))
+        await self.app.observe_monitor(monitor, {"execution_id": "exec-1", "is_executing": False, "current_frame": 116, "total_frames": 116})
+        self.app.queue_agent_prompt.assert_awaited_once()
+
+    async def test_wakeup_after_completed_goal_is_unbound(self):
+        await self.app.record("goal_set", objective="Original task")
+        await self.app.record("goal_completed", summary="Finished")
+        monitor, hint = await self.start()
+        result = await self.arm(hint)
+        self.assertIsNone(self.app._event_wakeups[result["subscription_id"]].get("goal_event_id"))
+        await self.app.observe_monitor(monitor, {"execution_id": "exec-1", "is_executing": False, "current_frame": 116, "total_frames": 116})
+        self.app.queue_agent_prompt.assert_awaited_once()
+
+    async def test_clearing_goal_does_not_cancel_unbound_wakeup(self):
+        await self.app.record("goal_set", objective="Original task")
+        monitor, hint = await self.start()
+        await self.arm(hint)
+        await self.app.record("goal_cleared", objective="Original task")
+        await self.app.observe_monitor(monitor, {"execution_id": "exec-1", "is_executing": False, "current_frame": 116, "total_frames": 116})
+        self.app.queue_agent_prompt.assert_awaited_once()
 
     async def test_queued_wakeup_does_not_start_a_replaced_goal(self):
         await self.app.record("goal_set", objective="Original task")

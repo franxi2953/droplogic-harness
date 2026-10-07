@@ -23,6 +23,38 @@ def _is_windows_sharing_lock(exc: OSError) -> bool:
     return os.name == "nt" and getattr(exc, "winerror", None) in {5, 32}
 
 
+def reversed_run_lines(path: Path):
+    """Read newest JSONL records first with bounded I/O and Windows sharing retries.
+
+    Capture the file length on opening: appended data belongs to live events,
+    and must not produce a moving boundary while loading this window.
+    """
+    delays = (0.02, 0.05, 0.1, 0.2)
+    for attempt in range(len(delays) + 1):
+        try:
+            stream = path.open("rb")
+            break
+        except OSError as exc:
+            if not _is_windows_sharing_lock(exc) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+    with stream:
+        stream.seek(0, 2)
+        remaining = stream.tell()
+        suffix = b""
+        while remaining:
+            size = min(65536, remaining)
+            remaining -= size
+            stream.seek(remaining)
+            lines = (stream.read(size) + suffix).split(b"\n")
+            suffix = lines[0]
+            for line in reversed(lines[1:]):
+                if line.strip():
+                    yield line
+        if suffix.strip():
+            yield suffix
+
+
 def read_run_text(path: Path) -> str:
     """Read a run log despite a brief Windows sharing lock from another process."""
     delays = (0.02, 0.05, 0.1, 0.2)
@@ -40,9 +72,8 @@ def utc_now() -> str:
 
 
 class RunRecorder:
-    def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True, *, name: str | None = None):
+    def __init__(self, runs_dir: Path, run_id: str | None = None, remember_active: bool = True, *, name: str | None = None, metadata: dict[str, Any] | None = None):
         self.runs_dir = runs_dir
-        self.catalog_roots = (runs_dir,)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or self.new_run_id(name)
         self.run_dir = self.runs_dir / self.run_id
@@ -58,7 +89,7 @@ class RunRecorder:
         self._temperature_history_cache: dict[str, Any] | None = None
         self._last_temperature_history_sample: dict[str, Any] | None = None
         if not run_id:
-            self.write_run_metadata(name or "BoxMini experiment")
+            self.write_run_metadata(name or "BoxMini experiment", metadata=metadata)
         if remember_active:
             self.remember_active_run(self.run_id)
 
@@ -69,13 +100,15 @@ class RunRecorder:
         slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")[:48].rstrip("-") or "experiment"
         return f"{stamp}_{slug}_{uuid.uuid4().hex[:8]}"
 
-    def write_run_metadata(self, name: str = "") -> None:
+    def write_run_metadata(self, name: str = "", *, metadata: dict[str, Any] | None = None) -> None:
         payload = {
             "run_id": self.run_id,
             "name": name[:150],
             "created_at": utc_now(),
             "events_path": str(self.events_path),
         }
+        if isinstance(metadata, dict):
+            payload.update({key: value for key, value in metadata.items() if key not in {"run_id", "created_at", "events_path"}})
         self.run_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     def read_metadata(self, run_dir: Path | None = None) -> dict[str, Any]:
@@ -177,7 +210,7 @@ class RunRecorder:
         max_samples: int | None = None,
     ) -> dict[str, Any]:
         if run_id and run_id != self.run_id:
-            run_dir = self.locate_run_dir(run_id)
+            run_dir = self.runs_dir / run_id
             self._assert_safe_run_path(run_dir)
             path = run_dir / TEMPERATURE_HISTORY_FILENAME
             history = read_temperature_history_file(path, run_id)
@@ -261,7 +294,7 @@ class RunRecorder:
         return events
 
     def events_for_run(self, run_id: str, limit: int | None = None) -> list[dict[str, Any]]:
-        run_dir = self.locate_run_dir(run_id)
+        run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -278,7 +311,7 @@ class RunRecorder:
         return events
 
     def timeline_photo_events_for_run(self, run_id: str) -> list[dict[str, Any]]:
-        run_dir = self.locate_run_dir(run_id)
+        run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -312,9 +345,9 @@ class RunRecorder:
         before_t: float | None = None,
         limit: int = 350,
         omit_types: set[str] | None = None,
-        include_initial_prompt: bool = False,
+        fast_tail: bool = False,
     ) -> dict[str, Any]:
-        run_dir = self.locate_run_dir(run_id)
+        run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
         events_path = run_dir / "events.jsonl"
         if not events_path.exists():
@@ -328,6 +361,35 @@ class RunRecorder:
                     "oldest_t": None,
                 },
             }
+
+        if fast_tail:
+            safe_limit = max(1, min(2000, int(limit or 350)))
+            events = []
+            for line in reversed_run_lines(events_path):
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(event, dict) or event.get("type") in (omit_types or set()):
+                    continue
+                if before_t is not None:
+                    try:
+                        if float(event.get("t")) >= before_t:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                events.append(event)
+                if len(events) > safe_limit:
+                    break
+            has_more = len(events) > safe_limit
+            events = list(reversed(events[:safe_limit]))
+            return {"events": events, "meta": {
+                "run_id": run_id, "loaded_event_count": len(events),
+                "total_event_count": None, "has_more": has_more,
+                "oldest_t": events[0].get("t") if events else None,
+                "oldest_ts": events[0].get("ts") if events else None,
+                "oldest_index": None,
+            }}
 
         omit = set(omit_types or set())
         parsed: list[tuple[int, dict[str, Any]]] = []
@@ -353,22 +415,6 @@ class RunRecorder:
 
         safe_limit = max(1, min(2000, int(limit or 350)))
         window = eligible[-safe_limit:]
-        if include_initial_prompt and window:
-            initial = next(
-                (
-                    item
-                    for item in parsed
-                    if item[1].get("type") in {"agent_prompt", "agent_steer"}
-                ),
-                None,
-            )
-            if initial is None:
-                initial = next(
-                    (item for item in parsed if item[1].get("type") == "goal_set"),
-                    None,
-                )
-            if initial is not None and initial[0] < window[0][0]:
-                window = [initial, *window]
         events = [event for _, event in window]
         oldest_index = window[0][0] if window else None
         return {
@@ -385,7 +431,7 @@ class RunRecorder:
         }
 
     def context_checkpoint_path(self, run_id: str | None = None) -> Path:
-        run_dir = self.locate_run_dir(run_id or self.run_id)
+        run_dir = self.runs_dir / (run_id or self.run_id)
         self._assert_safe_run_path(run_dir)
         return run_dir / "context_checkpoint.json"
 
@@ -405,9 +451,7 @@ class RunRecorder:
 
     def list_runs(self) -> list[dict[str, Any]]:
         runs = []
-        directories = {path.name: path for root in reversed(self.catalog_roots)
-                       if root.is_dir() for path in root.iterdir() if self._looks_like_run_dir(path)}
-        for run_dir in sorted(directories.values(), key=lambda p: p.name, reverse=True):
+        for run_dir in sorted(self.runs_dir.iterdir(), reverse=True):
             if not self._looks_like_run_dir(run_dir):
                 continue
             try:
@@ -464,24 +508,27 @@ class RunRecorder:
             "event_count": event_count,
             "last_event_at": last_event_at,
             "preview": preview,
+            "run_type": str(metadata.get("run_type") or "experiment"),
+            "tags": list(metadata.get("tags") or []),
+            "ai_eval": metadata.get("ai_eval") if isinstance(metadata.get("ai_eval"), dict) else None,
         }
         _RUN_SUMMARY_CACHE[cache_key] = (signature, summary)
         return summary
 
-    def delete_run(self, run_id: str) -> None:
-        run_dir = self.locate_run_dir(run_id)
+    def delete_run(self, run_id: str, *, allow_active: bool = False) -> None:
+        run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
-        if run_id == self.run_id:
+        if run_id == self.run_id and not allow_active:
             raise ValueError("Cannot delete the active run.")
         if run_dir.exists():
             shutil.rmtree(run_dir)
 
-    def delete_runs(self, run_ids: list[str]) -> None:
+    def delete_runs(self, run_ids: list[str], *, allow_active: bool = False) -> None:
         for run_id in run_ids:
-            self.delete_run(run_id)
+            self.delete_run(run_id, allow_active=allow_active)
 
     def rename_run(self, run_id: str, name: str) -> None:
-        run_dir = self.locate_run_dir(run_id)
+        run_dir = self.runs_dir / run_id
         self._assert_safe_run_path(run_dir)
         if not run_dir.exists():
             raise FileNotFoundError(f"Run does not exist: {run_id}")
@@ -493,25 +540,12 @@ class RunRecorder:
         self.write_metadata(metadata, run_dir)
 
     def open_run(self, run_id: str, remember_active: bool = True) -> "RunRecorder":
-        recorder = RunRecorder(self.locate_run_dir(run_id).parent, run_id=run_id, remember_active=remember_active)
-        recorder.catalog_roots = self.catalog_roots
-        return recorder
-
-    def locate_run_dir(self, run_id: str) -> Path:
-        if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
-            raise ValueError("Invalid run path.")
-        for root in self.catalog_roots:
-            path = root / run_id
-            self._assert_safe_run_path(path)
-            if self._looks_like_run_dir(path):
-                return path
-        path = self.runs_dir / run_id
-        self._assert_safe_run_path(path)
-        return path
+        return RunRecorder(self.runs_dir, run_id=run_id, remember_active=remember_active)
 
     def _assert_safe_run_path(self, path: Path) -> None:
+        root = self.runs_dir.resolve()
         resolved = path.resolve()
-        if not any(resolved == root.resolve() or root.resolve() in resolved.parents for root in self.catalog_roots):
+        if root != resolved and root not in resolved.parents:
             raise ValueError("Invalid run path.")
 
 
@@ -535,19 +569,10 @@ def read_temperature_history_file(path: Path, run_id: str) -> dict[str, Any]:
             "max_bytes": TEMPERATURE_HISTORY_MAX_BYTES,
             "samples": [],
         }
-    payload: Any = {}
-    # A legacy writer edited this file in place, so a reader could briefly see
-    # the JSON between its closing bracket and the appended sample. Retry the
-    # short transient instead of treating the history as empty.
-    delays = (0.02, 0.05, 0.1, 0.2)
-    for attempt in range(len(delays) + 1):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            break
-        except (OSError, json.JSONDecodeError):
-            if attempt == len(delays):
-                break
-            time.sleep(delays[attempt])
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        payload = {}
     if not isinstance(payload, dict):
         payload = {}
     samples = compact_temperature_history_samples(payload.get("samples") or [])
@@ -564,28 +589,18 @@ def read_temperature_history_file(path: Path, run_id: str) -> dict[str, Any]:
 
 
 def append_temperature_sample_to_file(path: Path, sample: dict[str, Any]) -> None:
-    # Write a complete replacement so readers always observe either the old
-    # valid document or the new valid document, never a partially appended one.
-    delays = (0.02, 0.05, 0.1, 0.2)
-    for attempt in range(len(delays) + 1):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("Temperature history JSON must be an object.")
-            samples = payload.get("samples")
-            if not isinstance(samples, list):
-                raise ValueError("Temperature history JSON has no samples array.")
-            samples.append(sample)
-            payload["updated_at"] = utc_now()
-            encoded = json.dumps(payload, ensure_ascii=True, indent=2, default=str).encode("utf-8")
-            tmp_path = path.with_suffix(".tmp")
-            tmp_path.write_bytes(encoded)
-            tmp_path.replace(path)
-            return
-        except (OSError, json.JSONDecodeError):
-            if attempt == len(delays):
-                raise
-            time.sleep(delays[attempt])
+    sample_bytes = json.dumps(sample, ensure_ascii=True, separators=(",", ":"), default=str).encode("utf-8")
+    closing_index = find_last_byte(path, b"]")
+    if closing_index is None:
+        raise ValueError("Temperature history JSON has no samples array close.")
+    previous_index = previous_non_whitespace_byte(path, closing_index)
+    empty_array = previous_index is not None and read_one_byte(path, previous_index) == b"["
+    with path.open("r+b") as handle:
+        handle.seek(closing_index)
+        tail = handle.read()
+        handle.seek(closing_index)
+        handle.write((b"" if empty_array else b",") + sample_bytes + tail)
+        handle.truncate()
 
 
 def find_last_byte(path: Path, target: bytes) -> int | None:

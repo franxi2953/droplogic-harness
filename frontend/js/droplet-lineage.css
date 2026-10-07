@@ -1,0 +1,91 @@
+#matrixLineageToggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: #b1eee1; border-color: rgba(109, 220, 193, .24);
+  background: linear-gradient(135deg, rgba(70, 177, 152, .14), rgba(70, 177, 152, .04));
+}
+#matrixLineageToggle svg { width: 15px; height: 18px; fill: rgba(109, 220, 193, .15); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+#matrixLineageToggle:hover { border-color: #6ddcc1; background: rgba(70, 177, 152, .22); }
+.matrix-lineage-panel {
+  width: min(1480px, 94vw); height: 90vh; max-width: 94vw; max-height: 94vh;
+  margin: auto; padding: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  color: #ecf2f1; border: 1px solid #374341; border-radius: 20px;
+  background: #151c1d; box-shadow: 0 30px 120px #0009;
+}
+.matrix-lineage-panel[hidden] { display: none; }
+.matrix-lineage-panel::backdrop { background: rgba(6, 10, 13, .90); backdrop-filter: blur(7px); }
+.lineage-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 28px 32px 24px; border-bottom: 1px solid #ffffff0e; }
+.lineage-heading { display: flex; gap: 17px; align-items: center; min-width: 0; }
+.lineage-emblem { display: grid; place-items: center; width: 48px; height: 54px; flex-shrink: 0; font-size: 33px; color: #90e0ca; background: #88ddbd10; border: 1px solid #88ddbd22; border-radius: 15px; }
+.lineage-eyebrow { font-size: 10px; font-weight: 650; letter-spacing: .17em; color: #8fdcc6; }
+.lineage-heading h2 { font-size: 27px; letter-spacing: -.035em; margin: 3px 0 5px; font-weight: 650; }
+.lineage-heading p { color: #93a39f; font-size: 12px; }
+.lineage-close { border-radius: 50%; width: 36px; height: 36px; font-size: 23px; padding: 0; color: #a8b6b2; background: #ffffff05; border-color: #ffffff15; }
+.lineage-toolbar { display: flex; gap: 20px; align-items: center; padding: 14px 32px; background: #111718; border-bottom: 1px solid #ffffff0b; }
+.lineage-stats { display: flex; align-items: baseline; gap: 7px; font-size: 11px; color: #849793; margin-right: auto; white-space: nowrap; }
+.lineage-stats strong { font-size: 18px; color: #e1eae7; }
+.lineage-stats .lineage-stat-active { color: #8cdac2; padding-left: 12px; }
+.lineage-search { display: flex; align-items: center; gap: 6px; border: 1px solid #ffffff14; border-radius: 8px; padding: 0 10px; color: #8eaaa1; }
+.lineage-search > span { font-size: 23px; }
+.lineage-search input { width: 178px; background: transparent; border: 0; padding: 8px 0; font-size: 12px; color: #e1eae7; min-height: 32px; }
+.lineage-search input:focus { outline: none; box-shadow: none; }
+.lineage-search:focus-within { border-color: #80d5bba0; }
+.lineage-zoom { display: flex; align-items: center; gap: 3px; }
+.lineage-zoom button { background: #ffffff05; border-color: #ffffff13; min-width: 30px; padding: 5px 9px; border-radius: 6px; min-height: 31px; font-size: 13px; }
+.lineage-zoom output { color: #92a69f; font-size: 11px; width: 40px; text-align: center; }
+.lineage-body { display: grid; grid-template-columns: minmax(0, 1fr) 260px; flex: 1; min-height: 0; }
+.matrix-lineage-list { position: relative; overflow: auto; min-height: 0; cursor: grab; background: radial-gradient(circle at 50% 30%, #253c333a, transparent 60%), radial-gradient(#748c8224 .7px, transparent .7px); background-size: auto, 20px 20px; scrollbar-color: #485d55 transparent; scrollbar-width: thin; overscroll-behavior: contain; touch-action: none; }
+.matrix-lineage-list:active { cursor: grabbing; }
+.lineage-spacer { position: relative; }
+.lineage-graph { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.lineage-edges { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.lineage-edges path { fill: none; stroke: #5e8576; stroke-width: 1.5; stroke-linejoin: round; transition: opacity .15s, stroke .15s; }
+.lineage-edges path.highlighted { stroke: #a2f2d8; stroke-width: 2.2; }
+.lineage-edges path.dimmed { opacity: .12; }
+.lineage-node { position: absolute; width: 188px; height: 92px; min-height: 92px; padding: 12px 14px; text-align: left; border-radius: 12px; background: linear-gradient(135deg, #283a33, #202d28); border: 1px solid #638876; display: flex; flex-direction: column; gap: 7px; box-shadow: 0 6px 16px #0003; cursor: pointer; transition: opacity .15s, border-color .15s, box-shadow .15s; }
+.lineage-node.inactive { border-color: #485550; background: linear-gradient(135deg, #242c29, #1b2421); }
+.lineage-node.missing { border-style: dashed; }
+.lineage-node:hover, .lineage-node:focus-visible, .lineage-node.selected { border-color: #a7ecd2; box-shadow: 0 0 0 3px #93dbbe15, 0 8px 20px #0004; outline: none; }
+.lineage-node.search-match { border-color: #e2d295; box-shadow: 0 0 0 3px #e2d29520; }
+.lineage-node.dimmed { opacity: .22; }
+.lineage-node-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; width: 100%; }
+.lineage-node-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; color: #b5c6bc; }
+.lineage-node-status { color: #a7efd2; font-size: 9px; }
+.lineage-node-status::before { content: ''; width: 5px; height: 5px; background: currentColor; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: 1px; }
+.lineage-node.inactive .lineage-node-status { color: #889d91; }
+.lineage-node-name { width: 100%; color: #eef7f1; font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.25; }
+.lineage-node-origin { color: #91a89a; font-size: 10px; }
+.lineage-detail { padding: 26px 22px; border-left: 1px solid #ffffff0e; background: #141b1a; overflow: auto; font-size: 12px; min-width: 0; }
+.lineage-detail h3 { margin: 9px 0 12px; font-size: 21px; line-height: 1.2; letter-spacing: -.025em; overflow-wrap: anywhere; }
+.lineage-detail p { color: #adbbb2; font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.lineage-detail h4 { margin: 22px 0 9px; color: #8ea398; text-transform: uppercase; letter-spacing: .12em; font-size: 10px; font-weight: 600; }
+.lineage-detail-icon { font-size: 36px; color: #6b9d83; }
+.lineage-detail .lineage-detail-note { color: #7c9183; margin-top: 14px; font-size: 11px; }
+.lineage-detail-status { display: inline-flex; border: 1px solid #85c9a438; border-radius: 5px; padding: 4px 7px; color: #a6e2be; font-size: 10px; margin-bottom: 20px; }
+.lineage-detail-status.inactive { color: #91a49a; border-color: #91a49a38; }
+.lineage-relatives { display: flex; flex-wrap: wrap; gap: 6px; }
+.lineage-relatives button { font-size: 11px; padding: 5px 7px; min-height: 27px; color: #c8dfd1; background: #95bfad08; border-color: #95bfad24; max-width: 100%; overflow-wrap: anywhere; }
+.lineage-view-matrix { width: 100%; margin: 4px 0 2px; padding: 9px 10px; border: 1px solid #80d5bb55; border-radius: 7px; background: #80d5bb16; color: #dff7ec; font-size: 11px; font-weight: 700; text-align: left; }
+.lineage-view-matrix:hover, .lineage-view-matrix:focus-visible { border-color: #80d5bb; background: #80d5bb28; }
+.lineage-footer { display: flex; gap: 20px; align-items: center; justify-content: space-between; padding: 12px 32px; color: #81978c; border-top: 1px solid #ffffff0c; font-size: 10px; }
+.lineage-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #a7efd2; margin-right: 5px; }
+.lineage-dot.inactive { background: #74857b; margin-left: 14px; }
+.lineage-empty { margin: auto; max-width: 360px; text-align: center; padding: 100px 24px; font-size: 13px; color: #819b8b; line-height: 1.7; }
+@media (max-width: 760px) {
+  .matrix-lineage-panel { width: 97vw; max-width: 97vw; height: 94dvh; border-radius: 14px; }
+  .lineage-header { padding: 18px; }
+  .lineage-heading h2 { font-size: 23px; }
+  .lineage-heading p { max-width: 240px; font-size: 11px; }
+  .lineage-emblem { display: none; }
+  .lineage-toolbar { flex-wrap: wrap; padding: 10px 16px; gap: 10px; }
+  .lineage-stats { width: 100%; }
+  .lineage-search { flex: 1; min-width: 0; }
+  .lineage-search input { width: 100%; min-width: 0; }
+  .lineage-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 155px; }
+  .lineage-detail { border-left: 0; border-top: 1px solid #ffffff0e; padding: 13px 18px; }
+  .lineage-detail h3 { font-size: 18px; margin: 4px 0 7px; }
+  .lineage-detail-status { margin-bottom: 8px; }
+  .lineage-detail-icon { display: none; }
+  .lineage-footer { padding: 10px 16px; font-size: 9px; gap: 6px; }
+  .lineage-footer-help { display: none; }
+}

@@ -25,6 +25,7 @@ STATE_SNAPSHOT_TOOLS = {
     "state_summary",
     "read_state",
     "matrix_summary",
+    "matrix_voltage_status",
     "execution_status_summary",
     "execution_scene",
     "visualizer_status",
@@ -266,6 +267,9 @@ def build_authoritative_current_state(
             section_value = find_named_mapping(result, section_name)
             if section_value is not None:
                 set_section(section_name, section_value, event, f"successful_tool:{tool}")
+        matrix_state = find_named_mapping(result, "electrode_matrix")
+        if matrix_state is not None:
+            set_section("matrix", matrix_state, event, f"successful_tool:{tool}")
         set_root_tool_section(tool, result, event, set_section)
 
     known = {name: value for name, value in facts.items()}
@@ -310,6 +314,10 @@ def build_authoritative_current_state(
                     section_value = root if root_name == section_name else find_named_mapping(root, section_name)
                     if section_value is not None:
                         set_section(section_name, section_value, live_event, f"dashboard_live_snapshot:{root_name}")
+                if root_name == "state":
+                    matrix_state = find_named_mapping(root, "electrode_matrix")
+                    if matrix_state is not None:
+                        set_section("matrix", matrix_state, live_event, "dashboard_live_snapshot:state")
     unknown = [name for name in ("mcp_running", "system_loaded", "loaded_system", "timeline_paused") if name not in known]
     system_loaded = known.get("system_loaded", {}).get("value")
     if initialization is not None and system_loaded is not True:
@@ -506,8 +514,8 @@ def build_active_event_waits(
         "count": len(waits),
         "waits": waits,
         "semantics": (
-            "Pending event-driven continuations in this run. Each matching future event resumes the same goal and "
-            "agent context; an empty list means no automatic continuation is currently armed."
+            "Pending event-driven continuations in this run. Each matching future event resumes the saved request "
+            "and agent context, with or without an active goal; an empty list means no automatic continuation is currently armed."
         ),
     }
 
@@ -882,6 +890,43 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
         # droplet_info and droplets_summary.
         projected.update(compact_active_droplet_inventory(value))
         return projected or None
+    if name == "matrix":
+        projected = selected_fields(
+            value,
+            (
+                "rows",
+                "columns",
+                "shape",
+                "active_count",
+                "zero_count",
+                "voltage",
+                "initial_voltages",
+                "version",
+            ),
+        )
+        voltage_status = value.get("voltage_status")
+        if not isinstance(voltage_status, dict) and any(
+            key in value for key in ("values", "display", "count", "all_equal", "state_voltage")
+        ):
+            voltage_status = value
+        if isinstance(voltage_status, dict):
+            projected["voltage_status"] = selected_fields(
+                voltage_status,
+                (
+                    "ok",
+                    "source",
+                    "values",
+                    "voltage",
+                    "state_voltage",
+                    "count",
+                    "all_equal",
+                    "display",
+                    "read_at",
+                    "observed_at",
+                    "error",
+                ),
+            )
+        return projected or None
     if name == "visualizers":
         projected: dict[str, Any] = {}
         for visualizer, status in value.items():
@@ -937,6 +982,8 @@ def set_root_tool_section(
         "execution_status_summary": "executor",
         "plan_summary": "plan",
         "droplets_summary": "droplets",
+        "matrix_summary": "matrix",
+        "matrix_voltage_status": "matrix",
         "visualizer_status": "visualizers",
         "temperature_routine_status": "routine",
     }

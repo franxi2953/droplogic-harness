@@ -16,7 +16,6 @@ import sys
 import threading
 import time
 import uuid
-import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, unquote, urlparse
@@ -36,14 +35,10 @@ if __package__ in {None, ""}:
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
         GOAL_USER_INPUT_TOOL,
-        PROTOCOL_NOTIFY_TOOL,
-        VISUALIZER_CAPTURE_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
         goal_user_input_tool,
-        protocol_notify_tool,
-        visualizer_capture_tool,
         filter_agent_tools,
         parse_optional_float,
     )
@@ -60,18 +55,15 @@ if __package__ in {None, ""}:
     from backend.live_snapshot import LiveSnapshotMixin
     from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.mcp_client import McpStdioClient
-    from backend.next_guides import parse_next_guides_text, strip_next_guides_metadata
     from backend.pinned_context import (
         GUIDE_EXPANSION_CHAR_LIMIT,
         compact_pinned_context_file,
         guide_shard_catalog,
     )
-    from backend.recorder import RunRecorder
+    from backend.recorder import RunRecorder, utc_now
     from backend.output_layout import run_capture_dir, run_log_dir
     from backend.runtime_utils import safe_filename, websocket_closed_ok
-    from backend.webhook import ProtocolWebhook
     from backend.reporting import generate_run_report
-    from backend.settings import SettingsMixin
     from backend.researcher import ResearcherBridge, tools as researcher_tools
     from backend.run_notes import execute as execute_run_note, tools as run_note_tools
     from backend.tool_payloads import (
@@ -91,14 +83,10 @@ else:
         DASHBOARD_EVENT_WAKE_TOOL,
         DASHBOARD_LIST_EVENTS_TOOL,
         GOAL_USER_INPUT_TOOL,
-        PROTOCOL_NOTIFY_TOOL,
-        VISUALIZER_CAPTURE_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
         goal_user_input_tool,
-        protocol_notify_tool,
-        visualizer_capture_tool,
         filter_agent_tools,
         parse_optional_float,
     )
@@ -115,18 +103,15 @@ else:
     from .live_snapshot import LiveSnapshotMixin
     from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .mcp_client import McpStdioClient
-    from .next_guides import parse_next_guides_text, strip_next_guides_metadata
     from .pinned_context import (
         GUIDE_EXPANSION_CHAR_LIMIT,
         compact_pinned_context_file,
         guide_shard_catalog,
     )
-    from .recorder import RunRecorder
+    from .recorder import RunRecorder, utc_now
     from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
-    from .webhook import ProtocolWebhook
     from .reporting import generate_run_report
-    from .settings import SettingsMixin
     from .researcher import ResearcherBridge, tools as researcher_tools
     from .run_notes import execute as execute_run_note, tools as run_note_tools
     from .tool_payloads import (
@@ -144,6 +129,7 @@ FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
 GOAL_COMPLETE_TOOL = "dashboard_complete_goal"
 GUIDE_CONTEXT_TOOL = "select_guide_context"
 NEXT_GUIDES_MARKER = "NEXT_GUIDES"
+NEXT_GUIDES_PATTERN = re.compile(r"(?im)^\s*NEXT_GUIDES\s*:\s*(\[[^\r\n]*\])\s*$")
 DEFAULT_AGENT_FRAME_DELAY_SECONDS = 1.0
 DEFAULT_AGENT_EXECUTION_WAIT_SECONDS = 30.0
 DEFAULT_AGENT_PLANNING_WAIT_SECONDS = 15.0
@@ -191,10 +177,32 @@ MCP_HEALTH_GUARDED_TOOLS = {
 
 def parse_next_guide_declaration(text: str, allowed_paths: list[str]) -> dict[str, Any]:
     """Parse the model's ordered next-turn guide declaration."""
-    parsed = parse_next_guides_text(text)
-    if parsed["status"] != "valid":
-        return {key: value for key, value in parsed.items() if key != "declarations"}
-    raw_paths = parsed["paths"]
+    matches = NEXT_GUIDES_PATTERN.findall(str(text or ""))
+    if not matches:
+        return {"status": "missing", "paths": [], "invalid_paths": []}
+    if len(matches) != 1:
+        return {
+            "status": "invalid",
+            "paths": [],
+            "invalid_paths": [],
+            "error": f"Expected exactly one {NEXT_GUIDES_MARKER} line; received {len(matches)}.",
+        }
+    try:
+        raw_paths = json.loads(matches[0])
+    except json.JSONDecodeError as exc:
+        return {
+            "status": "invalid",
+            "paths": [],
+            "invalid_paths": [],
+            "error": f"{NEXT_GUIDES_MARKER} is not a valid JSON array: {exc.msg}.",
+        }
+    if not isinstance(raw_paths, list) or not all(isinstance(path, str) for path in raw_paths):
+        return {
+            "status": "invalid",
+            "paths": [],
+            "invalid_paths": [],
+            "error": f"{NEXT_GUIDES_MARKER} must be a JSON array of guide path strings.",
+        }
     allowed = set(allowed_paths)
     paths: list[str] = []
     invalid: list[str] = []
@@ -325,7 +333,41 @@ def exception_diagnostic(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {detail}"
 
 
-class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, StateEventsMixin, SettingsMixin):
+def score_ai_eval_events(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Score an AI evaluation from deterministic tool-call evidence."""
+    if not isinstance(events, list):
+        return None
+    calls = [event for event in events if event.get("type") in {"mcp_tool_call", "dashboard_tool_call"}]
+    tool_names = {str(event.get("tool") or "") for event in calls}
+    result_text = json.dumps(
+        [event.get("result") for event in events if event.get("type") == "mcp_tool_result"],
+        ensure_ascii=True,
+        default=str,
+    ).lower()
+    verify_debug = any(
+        event.get("tool") == "verify_droplets"
+        and isinstance(event.get("arguments"), dict)
+        and event["arguments"].get("debug") is True
+        for event in calls
+    )
+    checkpoint = bool({"transport_checkpoint_schedule", "execute_segment_to_breakpoint"} & tool_names) or "checkpoint" in result_text
+    extraction = bool({"plan_reservoir_extraction", "extract_droplet", "create_droplet"} & tool_names)
+    long_move = bool({"plan_move", "move_stage"} & tool_names)
+    checks = {
+        "reservoir_extraction": extraction,
+        "long_movement": long_move,
+        "checkpoint_scheduling": checkpoint,
+        "verify_droplets_debug_true": verify_debug,
+    }
+    return {
+        "status": "passed" if all(checks.values()) else "failed",
+        "checks": checks,
+        "tool_count": len(calls),
+        "analyzed_at": utc_now(),
+    }
+
+
+class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, StateEventsMixin):
     def __init__(self, config: CockpitConfig):
         self.config = config
         runs_dir = Path(config.runs_dir)
@@ -338,33 +380,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             contextvars.ContextVar("droplogic_agent_run_recorder", default=None)
         )
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
-        self._settings_run_roots = tuple(dict.fromkeys([runs_dir, *map(Path, config.history_runs_dirs)]))
-        self.recorder.catalog_roots = self._settings_run_roots
         self.long_term_memory = LongTermMemoryStore(runs_dir)
         self.researcher = ResearcherBridge(config, runs_dir)
         self.ai = AiProvider(config.ai)
-        self.protocol_webhook = ProtocolWebhook(
-            url=config.protocol_webhook.url if config.protocol_webhook.enabled else "",
-            secret=config.protocol_webhook.secret,
-            secret_env=config.protocol_webhook.secret_env,
-            timeout_seconds=config.protocol_webhook.timeout_seconds,
-            max_image_bytes=config.protocol_webhook.max_image_bytes,
-            allowed_roots=(
-                runs_dir,
-                Path(config.captures_dir),
-                Path(config.mcp.env.get("DROPLOGIC_CAPTURE_ROOT") or config.captures_dir),
-                COCKPIT_ROOT,
-            ),
-        )
-        self._webhook_handoff_tasks: dict[str, asyncio.Task[Any]] = {}
         mcp_env = dict(config.mcp.env)
         if config.unified_output:
             mcp_env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(runs_dir, self.recorder.run_id))
             mcp_env["DROPLOGIC_LOG_DIR"] = str(run_log_dir(runs_dir, self.recorder.run_id))
             mcp_env["DROPLOGIC_LOG_FILE"] = str(run_log_dir(runs_dir, self.recorder.run_id) / "droplogic_debug.log")
-        capture_root = Path(mcp_env.get("DROPLOGIC_CAPTURE_ROOT") or config.captures_dir).resolve()
-        if capture_root not in self.protocol_webhook.allowed_roots:
-            self.protocol_webhook.allowed_roots = (*self.protocol_webhook.allowed_roots, capture_root)
         self.mcp = McpStdioClient(
             command=config.mcp.command,
             args=config.mcp.args,
@@ -505,7 +528,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return 30.0
         return DASHBOARD_USER_TOOL_DEFAULT_TIMEOUT_SECONDS
 
-    def status(self, recorder: RunRecorder | None = None) -> dict[str, Any]:
+    def status(self, recorder: RunRecorder | None = None, *, include_history: bool = True) -> dict[str, Any]:
         recorder = recorder or self._selected_recorder
         try:
             connection_generation = self.mcp.connection_generation
@@ -525,9 +548,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             lifecycle_status = None
         return {
             "run_id": recorder.run_id,
-            "runs": recorder.list_runs(),
+            **({"runs": recorder.list_runs(),
+                "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder)} if include_history else {}),
             "now": self.now,
-            "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder),
             "calibration": self.calibration.state() if self.calibration else {"active": False},
             "mcp": {
                 "running": self.mcp.running,
@@ -1125,124 +1148,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if recorder.run_id == self._selected_recorder.run_id:
             await self.broadcast_event(event)
         await self._dispatch_event_wakeups(event)
-        if event.get("type") in {"agent_prompt", "agent_steer"}:
-            reminder = self._webhook_handoff_tasks.pop(recorder.run_id, None)
-            if reminder is not None and not reminder.done():
-                reminder.cancel()
-        protocol_webhook = getattr(self, "protocol_webhook", None)
-        if protocol_webhook is not None and protocol_webhook.enabled:
-            webhook_task = asyncio.create_task(self.notify_protocol_webhook(recorder, event))
-            self._dashboard_tasks.add(webhook_task)
-            webhook_task.add_done_callback(self._dashboard_tasks.discard)
-
-    @staticmethod
-    def _protocol_name_from_events(events: list[dict[str, Any]], fallback: str = "DropLogic protocol") -> str:
-        for event in events:
-            if event.get("type") not in {"goal_set", "goal_updated", "agent_prompt", "agent_steer"}:
-                continue
-            text = str(event.get("objective") or event.get("prompt") or "").strip()
-            if text:
-                first = next((line.strip(" #*-\t") for line in text.splitlines() if line.strip()), "")
-                return first[:120] or fallback
-        return fallback
-
-    def _webhook_event_spec(self, recorder: RunRecorder, event: dict[str, Any]) -> dict[str, Any] | None:
-        event_type = str(event.get("type") or "")
-        tool = str(event.get("tool") or "")
-        result = event.get("result") if isinstance(event.get("result"), dict) else {}
-        high_level_tools = {
-            "load_system", "restart_system", "plan_move", "plan_reservoir_extraction",
-            "execute_segment_to_breakpoint", "verify_droplets", "start_temperature_routine",
-            "temperature_hold", "start_melting_curve_capture", "capture_droplet_images",
-            "report_generate_run_report",
-        }
-        if event_type in {"goal_set", "goal_updated"}:
-            return {"status": "running", "detail": "Protocol started."}
-        if event_type == "goal_completed":
-            return {"status": "success", "detail": str(event.get("summary") or "Protocol completed.")[:500]}
-        if event_type == "goal_cleared":
-            return {"status": "cancelled", "detail": "Protocol goal was cancelled."}
-        if event_type == "goal_paused":
-            return {"status": "paused", "detail": "Protocol paused by the operator."}
-        if event_type == "dashboard_handoff_suppressed":
-            return {"status": "running", "detail": "Routine blocker is being recovered autonomously."}
-        if event_type == "dashboard_tool_result" and tool == GOAL_USER_INPUT_TOOL and result.get("handoff"):
-            return {"status": "paused", "detail": str(result.get("question") or "Operator action required.")[:500]}
-        if event_type in {"agent_response", "agent_finished"} and event.get("level") == "error":
-            return {"status": "error", "detail": str(event.get("error") or event.get("message") or "Agent error.")[:500]}
-        if event_type == "mcp_tool_result" and tool in high_level_tools:
-            if event.get("ok") is False:
-                return {"status": "error", "detail": str(result.get("error") or f"{tool} failed.")[:500]}
-            return {"status": "running", "detail": f"Major step completed: {tool}."}
-        return None
-
-    async def notify_protocol_webhook(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
-        if not self.protocol_webhook.enabled:
-            return
-        spec = self._webhook_event_spec(recorder, event)
-        if spec is None:
-            return
-        run_id = recorder.run_id
-        key = f"{run_id}:{event.get('t')}:{event.get('type')}"
-        events = recorder.events_for_run(run_id)
-        step = sum(1 for item in events if self._webhook_event_spec(recorder, item) is not None)
-        try:
-            await self.protocol_webhook.send_once(
-                key,
-                protocol=self._protocol_name_from_events(events),
-                run_id=run_id,
-                status=spec["status"],
-                step=step,
-                total_steps="?",
-                detail=spec["detail"],
-            )
-            if spec["status"] == "paused" and event.get("type") == "dashboard_tool_result":
-                self.schedule_webhook_handoff_reminder(recorder, event)
-        except Exception:
-            # Webhook delivery is observability only and must never interrupt hardware.
-            return
-
-    def schedule_webhook_handoff_reminder(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
-        delay = float(self.config.protocol_webhook.handoff_reminder_seconds or 0)
-        if delay <= 0:
-            return
-        run_id = recorder.run_id
-        previous = self._webhook_handoff_tasks.pop(run_id, None)
-        if previous is not None and not previous.done():
-            previous.cancel()
-        task = asyncio.create_task(self._send_webhook_handoff_reminder(recorder, event, delay))
-        self._webhook_handoff_tasks[run_id] = task
-        self._dashboard_tasks.add(task)
-        task.add_done_callback(self._dashboard_tasks.discard)
-
-    async def _send_webhook_handoff_reminder(
-        self, recorder: RunRecorder, event: dict[str, Any], delay: float,
-    ) -> None:
-        try:
-            await asyncio.sleep(max(1.0, delay))
-            handoff_t = float(event.get("t") or 0)
-            later = recorder.events_for_run(recorder.run_id)
-            if any(
-                item.get("type") in {"agent_prompt", "agent_steer"}
-                and float(item.get("t") or 0) > handoff_t
-                for item in later
-            ):
-                return
-            events = recorder.events_for_run(recorder.run_id)
-            step = sum(1 for item in events if self._webhook_event_spec(recorder, item) is not None)
-            await self.protocol_webhook.send_once(
-                f"{recorder.run_id}:{event.get('t')}:handoff-reminder",
-                protocol=self._protocol_name_from_events(events),
-                run_id=recorder.run_id,
-                status="paused",
-                step=step,
-                total_steps="?",
-                detail="Reminder: operator confirmation is still required to continue the protocol.",
-            )
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            return
 
     async def record_for_run(self, run_id: str, event_type: str, **fields: Any) -> dict[str, Any]:
         """Record a background event in the run that created the work.
@@ -1310,13 +1215,30 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def _switch_run(self, recorder: Any) -> None:
         """Switch the active run without discarding other live subscriptions."""
         self.recorder = recorder
-        recorder.catalog_roots = getattr(self, "_settings_run_roots", (recorder.runs_dir,))
         if getattr(getattr(self, "config", None), "unified_output", False):
             self.mcp.env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(recorder.runs_dir, recorder.run_id))
             log_dir = run_log_dir(recorder.runs_dir, recorder.run_id)
             self.mcp.env["DROPLOGIC_LOG_DIR"] = str(log_dir)
             self.mcp.env["DROPLOGIC_LOG_FILE"] = str(log_dir / "droplogic_debug.log")
         self._restore_event_wakeups()
+
+    def analyze_ai_eval_run(self, run_id: str) -> dict[str, Any] | None:
+        """Score a reasoning evaluation from recorded calls, independent of prose."""
+        recorder = self._selected_recorder.open_run(run_id, remember_active=False)
+        metadata = recorder.read_metadata()
+        evaluation = metadata.get("ai_eval")
+        if not isinstance(evaluation, dict):
+            return None
+        events = recorder.events_for_run(run_id)
+        result = score_ai_eval_events(events)
+        if result is None:
+            return None
+        evaluation["status"] = result["status"]
+        evaluation["result"] = result
+        metadata["ai_eval"] = evaluation
+        recorder.write_metadata(metadata)
+        return result
+
 
     def active_event_wakeup_summaries(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Return all unexpired subscriptions for one run in a model-safe shape."""
@@ -1449,7 +1371,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return False
         if not self.wakeup_goal_is_current(current["run_id"], current.get("goal_event_id")):
             self._event_wakeups.pop(subscription_id, None)
-            await self._record_event_wakeup_lifecycle("dashboard_event_wakeup_cancelled", current, reason="goal_replaced_or_completed")
+            await self._record_event_wakeup_lifecycle(
+                "dashboard_event_wakeup_cancelled",
+                current,
+                reason="goal_replaced",
+            )
             self.persist_event_observers()
             return False
         trigger_count = int(current.get("trigger_count") or 0) + 1
@@ -1489,8 +1415,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "This is a continuation of the same dashboard run and agent thread, not a new user request. "
             "Preserve the prior goal, decisions, tool results, guide choices, and execution history. "
             "Do not re-initialize, reset, delete, or otherwise restart work merely because this is a new reasoning turn.\n\n"
-            "A dashboard event you explicitly asked to monitor has fired. Continue the active objective from "
-            "the current authoritative state; re-check live state and do not assume the objective is complete.\n\n"
+            "A dashboard event you explicitly asked to monitor has fired. Continue the saved request or active "
+            "objective from the current authoritative state; re-check live state and do not assume the work is complete.\n\n"
             f"RUN CONTINUATION: run_id={subscription.get('run_id')}, subscription_id={subscription.get('subscription_id')}\n\n"
             f"WAKEUP INSTRUCTION:\n{subscription.get('instruction', '')}\n\n"
             f"TRIGGER EVENT:\n{encoded}"
@@ -1509,129 +1435,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             event_types=subscription.get("event_types"),
             **fields,
         )
-
-    @staticmethod
-    def prompt_is_temperature_correction(prompt: str) -> bool:
-        """Recognize an explicit temperature/incubation correction."""
-        text = " ".join(str(prompt or "").casefold().split())
-        has_temperature = any(
-            marker in text
-            for marker in ("incub", "temperatura", "temperature", "setpoint", "celsius", "°c", "grados")
-        )
-        if not has_temperature:
-            return False
-        has_action = any(
-            marker in text
-            for marker in (
-                "pon", "poner", "cambia", "cambiar", "set", "change", "incub",
-                "mantén", "mantener", "hold", "start", "reanuda", "reintenta",
-            )
-        )
-        # Spanish requests often omit the unit ("incubación a 35").
-        has_value = bool(
-            re.search(
-                r"(?:°\s*c|\bcelsius\b|\bgrados?\b|\b(?:[1-9]|[1-9][0-9]|1[0-9]{2})(?:[.,][0-9]+)?\b)",
-                text,
-            )
-        )
-        return has_action and has_value
-
-    async def cancel_superseded_thermal_work(
-        self,
-        prompt: str,
-        *,
-        persist_goal_correction: bool = True,
-    ) -> dict[str, Any] | None:
-        """Cancel old thermal work before an operator temperature correction."""
-        if not self.prompt_is_temperature_correction(prompt):
-            return None
-        run_id = self.recorder.run_id
-        old_status: dict[str, Any] = {}
-        active_thermal_statuses: list[dict[str, Any]] = []
-        cancel_results: list[Any] = []
-        # Invalidate observers synchronously before any awaited MCP call. This
-        # closes the race where the old routine finishes while its status is
-        # being queried and queues a stale continuation.
-        thermal_types = {
-            "melting_curve_capture_finished",
-            "temperature_routine_finished",
-            "temperature_routine_failed",
-        }
-        removed_subscriptions: list[dict[str, Any]] = []
-        for subscription_id, subscription in list(self._event_wakeups.items()):
-            if str(subscription.get("run_id") or "") != run_id:
-                continue
-            event_types = set(subscription.get("event_types") or [])
-            if not event_types.intersection(thermal_types):
-                continue
-            removed = self._event_wakeups.pop(subscription_id, None)
-            if removed is not None:
-                removed_subscriptions.append(removed)
-        self._agent_queue = [
-            queued
-            for queued in self._agent_queue
-            if not (
-                str(queued.get("run_id") or "") == run_id
-                and str(queued.get("event_type") or "") == "agent_event_wakeup"
-            )
-        ]
-        for delivery_id, item in list(getattr(self, "_wakeup_outbox", {}).items()):
-            if str(item.get("run_id") or "") == run_id:
-                self._wakeup_outbox.pop(delivery_id, None)
-        self.persist_event_observers()
-        if getattr(self.mcp, "running", False):
-            for status_tool, cancel_tool in (
-                ("melting_curve_capture_status", "cancel_melting_curve_capture"),
-                ("temperature_routine_status", "cancel_temperature_routine"),
-            ):
-                status_result = await self.guarded_safe_tool(
-                    status_tool, {}, via="dashboard_user.temperature_correction"
-                )
-                payload = compact_tool_payload(status_result)
-                if not isinstance(payload, dict) or not bool(payload.get("running")):
-                    continue
-                active_thermal_statuses.append(payload)
-                if not old_status:
-                    old_status = payload
-                cancel_result = await self.guarded_safe_tool(
-                    cancel_tool, {}, via="dashboard_user.temperature_correction"
-                )
-                cancel_results.append(cancel_result)
-                active_step = payload.get("active_step")
-                await self.record(
-                    "thermal_routine_cancelled_for_user_correction",
-                    routine_id=payload.get("routine_id"),
-                    status_tool=status_tool,
-                    cancel_tool=cancel_tool,
-                    previous_target_c=active_step.get("target_c") if isinstance(active_step, dict) else payload.get("target_c"),
-                    prompt=prompt,
-                    result=compact_tool_payload(cancel_result),
-                )
-
-        for subscription in removed_subscriptions:
-            await self._record_event_wakeup_lifecycle(
-                "dashboard_event_wakeup_cancelled",
-                subscription,
-                reason="superseded_by_user_temperature_correction",
-            )
-
-        if persist_goal_correction:
-            goal = self.goal_status()
-            if goal.get("status") == "active" and goal.get("objective"):
-                await self.record(
-                    "goal_updated",
-                    objective=goal["objective"],
-                    previous_status=goal.get("status"),
-                    user_instruction=prompt,
-                    reason="authoritative_temperature_correction",
-                )
-        return {
-            "ok": True,
-            "temperature_correction": True,
-            "previous_routine_id": old_status.get("routine_id"),
-            "previous_routine_running": bool(old_status.get("running")),
-            "cancelled": bool(cancel_results),
-        }
 
     @staticmethod
     def _event_time_value(event: dict[str, Any]) -> float:
@@ -1745,8 +1548,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         events_for_run = getattr(self.recorder, "events_for_run", None)
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
         listen_since_t = self._current_agent_turn_started_at(run_events)
-        latest_goal_revision = self.latest_goal_revision_event(run_events)
-        goal_event_id = latest_goal_revision.get("t") if latest_goal_revision else None
+        # Bind a wait only to the current goal revision.  If the latest goal
+        # lifecycle event completed or cleared that goal, this is a one-off
+        # request and must remain unbound even when older goal_set events are
+        # still present in the append-only run log.
+        goal_event_id = None
+        for lifecycle_event in reversed(run_events):
+            if lifecycle_event.get("type") in {"goal_set", "goal_updated"}:
+                goal_event_id = lifecycle_event.get("t")
+            if lifecycle_event.get("type") in {
+                "goal_set", "goal_updated", "goal_completed", "goal_cleared"
+            }:
+                break
         subscription_id = f"wake_{uuid.uuid4().hex[:12]}"
         subscription = {
             "subscription_id": subscription_id,
@@ -2675,8 +2488,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
     async def send_initial_dashboard_payload(self, websocket: Any) -> None:
         try:
-            payload = await asyncio.to_thread(self.run_loaded_payload)
+            recorder = self._selected_recorder
+            load_id = uuid.uuid4().hex
+            payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
+            payload["history_load_id"] = load_id
             await self.safe_send(websocket, payload)
+            await self.send_dashboard_history_supplement(recorder, load_id, websocket)
         except Exception as exc:
             if not websocket_closed_ok(exc):
                 await self.safe_send(websocket, {
@@ -2684,6 +2501,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "source": "run_history",
                     "error": f"Dashboard history load failed: {exc}",
                 })
+
+    async def send_dashboard_history_supplement(self, recorder, load_id: str, websocket=None) -> None:
+        """Enrich the already visible conversation without resetting its scroll or live events."""
+        try:
+            payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder)
+            payload["type"] = "run_history_supplement"
+            payload["run_id"] = recorder.run_id
+            payload["history_load_id"] = load_id
+            if self._selected_recorder.run_id != recorder.run_id:
+                return
+            if websocket is None:
+                await self.broadcast_json(payload)
+            else:
+                await self.safe_send(websocket, payload)
+        except Exception as exc:
+            payload = {"type": "run_history_supplement", "run_id": recorder.run_id,
+                       "history_load_id": load_id, "error": str(exc)}
+            if websocket is None:
+                await self.broadcast_json(payload)
+            else:
+                await self.safe_send(websocket, payload)
 
     async def handle_live_ws(self, websocket: Any) -> None:
         websocket_path = getattr(websocket, "path", "")
@@ -2778,15 +2616,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.safe_send(websocket, {"type": "live", "live": self.live})
             return
 
-        if msg_type in {"settings_get", "settings_save", "settings_reveal", "settings_test"}:
-            if not background:
-                task = asyncio.create_task(self.handle_message(websocket, message, background=True))
-                self._dashboard_tasks.add(task)
-                task.add_done_callback(self._dashboard_tasks.discard)
-                return
-            await self.handle_settings_message(websocket, message)
-            return
-
         if msg_type == "list_runs":
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
             return
@@ -2812,12 +2641,67 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "new_run":
-            self._switch_run(RunRecorder(Path(self.config.runs_dir), name=str(message.get("name") or "BoxMini experiment").strip()[:150]))
+            run_name = str(message.get("name") or "BoxMini experiment").strip()[:150]
+            run_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else None
+            self._switch_run(RunRecorder(self.recorder.runs_dir, name=run_name, metadata=run_metadata))
             self.context_capture_enabled = True
             self.now = "New run"
             await self.record("cockpit_run_created")
             await self.stop_timeline_for_new_run()
             await self.broadcast_run_loaded()
+            return
+
+        if msg_type == "start_ai_eval":
+            case_id = str(message.get("case_id") or "checkpoint_verification").strip()[:80]
+            profile_id = str(message.get("profile_id") or "").strip()
+            prompt = str(message.get("prompt") or "").strip()
+            hardware = bool(message.get("hardware", False))
+            if not prompt:
+                prompt = (
+                    "AI reasoning evaluation: choose one reservoir droplet, extract one droplet, and plan a "
+                    "long movement far enough to require transport checkpoints. Use verify_droplets with debug=true "
+                    "at the checkpoints and report what was actually observed."
+                )
+            if not hardware:
+                prompt = (
+                    "This is a trace-only AI reasoning evaluation. Do not call hardware-mutating MCP tools or move the real stage; "
+                    "reason through the required sequence and explicitly state which calls would be needed, including debug=true.\n\n"
+                    + prompt
+                )
+            if hardware:
+                prompt = (
+                    "This is an AI reasoning evaluation on explicitly authorized hardware. Follow the requested scenario, "
+                    "use the real MCP tools, and keep verify_droplets(debug=true) enabled so the run can be audited.\n\n"
+                    + prompt
+                )
+            if profile_id:
+                if self._agent_task is not None and not self._agent_task.done():
+                    raise RuntimeError("Cannot switch AI model while the agent is running.")
+                self.ai.set_profile(profile_id)
+            prefix = "AI TEST"
+            run_name = f"{prefix} · {case_id}"
+            active_profile = self.ai.status().get("profile")
+            active_profile_id = active_profile.get("id") if isinstance(active_profile, dict) else None
+            eval_meta = {
+                "run_type": "ai_eval",
+                "tags": ["ai-test", "reasoning", case_id],
+                "ai_eval": {
+                    "case_id": case_id,
+                    "profile_id": profile_id or active_profile_id,
+                    "hardware": hardware,
+                    "prompt": prompt,
+                    "status": "running",
+                    "checks": ["reservoir extraction", "long movement", "checkpoint scheduling", "verify_droplets debug=true"],
+                },
+            }
+            self._switch_run(RunRecorder(self.recorder.runs_dir, name=run_name, metadata=eval_meta))
+            await self.record("ai_eval_started", case_id=case_id, hardware=hardware, profile_id=eval_meta["ai_eval"]["profile_id"], prompt=prompt)
+            if not hardware:
+                await self.record("ai_eval_mode", mode="simulation_requested", message="Evaluation was launched without hardware permission; hardware calls must be treated as unavailable.")
+            self.context_capture_enabled = True
+            self.now = f"AI evaluation: {case_id}"
+            await self.broadcast_run_loaded()
+            await self.start_agent_task(websocket, prompt, event_type="ai_eval_prompt", run_id=self.recorder.run_id)
             return
 
         if msg_type == "select_run":
@@ -2833,12 +2717,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise ValueError("Can only page events for the active run.")
             before_t = parse_optional_float(message.get("before_t"))
             limit = int(message.get("limit") or RUN_EVENT_OLDER_LIMIT)
-            window = self.recorder.event_window_for_run(
+            recorder = self.recorder
+            window = await asyncio.to_thread(recorder.event_window_for_run,
                 run_id,
                 before_t=before_t,
                 limit=limit,
                 omit_types=FRONTEND_OMITTED_EVENT_TYPES,
+                fast_tail=True,
             )
+            window["events"] = await asyncio.to_thread(attach_saved_model_contexts, window["events"], recorder.run_dir)
             await websocket.send(
                 json.dumps(
                     {
@@ -2854,14 +2741,33 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         if msg_type == "delete_run":
             run_id = str(message.get("run_id", "")).strip()
-            self.recorder.delete_run(run_id)
-            await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
+            if not run_id:
+                raise ValueError("A run_id is required.")
+            if self._agent_task is not None and not self._agent_task.done() and run_id == self.recorder.run_id:
+                raise RuntimeError("Cannot delete the selected run while its agent is running.")
+            all_runs = self.recorder.list_runs()
+            neighbor = next((run for run in all_runs if run.get("run_id") != run_id), None)
+            self.recorder.delete_run(run_id, allow_active=True)
+            if run_id == self.recorder.run_id and neighbor:
+                self._switch_run(self.recorder.open_run(str(neighbor["run_id"])))
+                await self.broadcast_run_loaded()
+            else:
+                await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
 
         if msg_type == "delete_runs":
             run_ids = [str(item).strip() for item in message.get("run_ids", []) if str(item).strip()]
-            self.recorder.delete_runs(run_ids)
+            if self._agent_task is not None and not self._agent_task.done() and self.recorder.run_id in run_ids:
+                raise RuntimeError("Cannot delete the selected run while its agent is running.")
+            current_run_id = self.recorder.run_id
+            remaining = [run for run in self.recorder.list_runs() if run.get("run_id") not in set(run_ids)]
+            self.recorder.delete_runs(run_ids, allow_active=True)
+            if current_run_id in run_ids and remaining:
+                self._switch_run(self.recorder.open_run(str(remaining[0]["run_id"])))
+                await self.broadcast_run_loaded()
+                await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+                return
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
             await websocket.send(json.dumps({"type": "status", "status": self.status()}))
             return
@@ -2899,7 +2805,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 objective=objective,
                 previous_status=previous.get("status"),
             )
-            await self.cancel_superseded_thermal_work(objective, persist_goal_correction=False)
             # Publish the authoritative goal state before starting model work.
             # Agent startup can take several seconds (or fail), and the UI
             # should not remain in the grey "No goal" state while that happens.
@@ -2948,7 +2853,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             events = self.recorder.events_for_run(run_id)
             if not events:
                 raise ValueError("Run has no events to name.")
-            run_dir = self.recorder.locate_run_dir(run_id)
+            run_dir = self.recorder.runs_dir / run_id
             model_context = build_model_context(
                 events,
                 run_dir=run_dir,
@@ -4005,9 +3910,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self.now = f"Loaded run {requested_run_id}"
                 await self.broadcast_run_loaded()
             prompt = str(message.get("prompt", "")).strip()
-            correction = await self.cancel_superseded_thermal_work(prompt)
-            if correction and self._agent_task is not None and not self._agent_task.done():
-                await self.cancel_agent("Superseded by user temperature correction")
             await self.start_agent_task(websocket, prompt, event_type="agent_prompt")
             return
 
@@ -4018,7 +3920,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self.now = f"Loaded run {requested_run_id}"
                 await self.broadcast_run_loaded()
             prompt = str(message.get("prompt", "")).strip()
-            await self.cancel_superseded_thermal_work(prompt)
             if self._agent_task is not None and not self._agent_task.done():
                 await self.cancel_agent("Steered by user")
             await self.start_agent_task(websocket, prompt, event_type="agent_steer")
@@ -4292,6 +4193,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "values": [40, 40] + run_values[2:],
             "notes": "Whole-board holding profile for stationary incubation.",
         })
+        matrix.setdefault("VerifyVoltage", {
+            "values": [20, 20] + run_values[2:],
+            "notes": "Brief whole-board profile for droplet verification; restore the previous voltage afterwards.",
+        })
         normalized["electrode_matrix"] = matrix
         return normalized
 
@@ -4345,7 +4250,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         original_category = str(original_category or "").strip()
         original_name = str(original_name or "").strip()
         if (original_category == "electrode_matrix"
-                and original_name in {"RunVoltage", "StillVoltage"}
+                and original_name in {"RunVoltage", "StillVoltage", "VerifyVoltage"}
                 and (original_category, original_name) != (category, name)):
             raise ValueError(f"The required {original_name} preset cannot be renamed.")
         if not isinstance(value, dict):
@@ -4355,7 +4260,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if (not isinstance(values, list) or len(values) != 9
                     or any(type(item) is not int or item < 0 or item > 255 for item in values)):
                 raise ValueError("Voltage presets require nine integer values from 0 to 255.")
-            if name in {"RunVoltage", "StillVoltage"} and values[2:4] != [0, 0]:
+            if name in {"RunVoltage", "StillVoltage", "VerifyVoltage"} and values[2:4] != [0, 0]:
                 raise ValueError(f"{name} must keep V3 and V4 at 0 V.")
 
         config_path = resolve_config_path()
@@ -4563,71 +4468,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             and (self._agent_run_id is None or self._agent_run_id == target_run_id),
         )
 
-    @staticmethod
-    def autonomous_goal_mode(objective: str, current_prompt: str = "") -> bool:
-        """Return whether the operator explicitly asked this goal to run unattended."""
-        text = " ".join((str(objective or ""), str(current_prompt or ""))).casefold()
-        text = "".join(
-            char for char in unicodedata.normalize("NFKD", text)
-            if not unicodedata.combining(char)
-        )
-        markers = (
-            "work autonomously", "operate autonomously", "run autonomously",
-            "autonomous", "without bothering me", "do not bother me",
-            "dont bother me", "don't bother me", "do not ask me again",
-            "dont ask me again", "don't ask me again", "ask no more",
-            "no further confirmation", "no more feedback", "no me molestes",
-            "no me preguntes", "sin molestarme", "sin preguntarme",
-            "de forma autonoma", "autonomamente", "continua solo",
-            "sigue solo", "no consultar al operador", "no pidas confirmacion",
-        )
-        return any(marker in text for marker in markers)
-
-    @staticmethod
-    def safety_critical_handoff(question: str, reason: str) -> bool:
-        """Allow unattended runs to stop only for an immediate physical hazard."""
-        text = " ".join((str(question or ""), str(reason or ""))).casefold()
-        text = "".join(
-            char for char in unicodedata.normalize("NFKD", text)
-            if not unicodedata.combining(char)
-        )
-        markers = (
-            "emergency", "emergencia", "smoke", "humo", "fire", "fuego",
-            "spark", "chispa", "leak", "fuga", "burn", "quemado",
-            "hardware damage", "danos al hardware", "unsafe to continue",
-            "inseguro continuar", "safety interlock", "interbloqueo",
-            "manual injection", "inyeccion manual", "replace cartridge",
-            "cambiar el cartucho", "operator must physically",
-            "intervencion fisica inmediata",
-        )
-        return any(marker in text for marker in markers)
-
-    @staticmethod
-    def protocol_handoff_allowed(protocol_text: str, question: str, reason: str) -> bool:
-        """Accept a protocol handoff only when the protocol names a human action."""
-        def normalize(value: str) -> str:
-            text = str(value or "").casefold()
-            return "".join(
-                char for char in unicodedata.normalize("NFKD", text)
-                if not unicodedata.combining(char)
-            )
-
-        protocol = normalize(protocol_text)
-        request = normalize(" ".join((str(question or ""), str(reason or ""))))
-        protocol_markers = (
-            "inject", "injection", "reagent", "manual", "operator", "user confirmation",
-            "confirm injection", "inyecta", "inyeccion", "reactivo", "manual", "operador",
-            "confirmacion", "cargar el cartucho", "carga manual",
-        )
-        request_markers = (
-            "inject", "injection", "reagent", "manual", "operator", "user confirmation",
-            "confirm injection", "inyecta", "inyeccion", "reactivo", "operador",
-            "confirmacion", "cargar el cartucho", "carga manual",
-        )
-        return any(marker in protocol for marker in protocol_markers) and any(
-            marker in request for marker in request_markers
-        )
-
     def require_selected_run_id(self, message: dict[str, Any], action: str) -> str:
         requested_run_id = str(message.get("run_id") or "").strip()
         if not requested_run_id:
@@ -4642,10 +4482,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             )
         return requested_run_id
 
-    def goal_pinned_context(self, goal: dict[str, Any], current_prompt: str = "") -> str:
+    def goal_pinned_context(self, goal: dict[str, Any]) -> str:
         if goal.get("status") != "active" or not goal.get("objective"):
             return ""
-        sections = [
+        return "\n".join(
+            [
                 "## Active Dashboard Goal Completion Contract",
                 "",
                 "The durable objective and completion criteria are in CURRENT_STATE.PENDING_OBJECTIVE.",
@@ -4653,30 +4494,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
                 "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
                 "Do not count a planned-but-unexecuted segment as completed hardware work. Do not count a tool result with `ok=false`, `primitive_validation.ok=false`, `move_validation.ok=false`, or `planning_success=false` as successful progress.",
-                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
+                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded, whether or not a goal is active; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
                 f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
                 f"If progress requires a user decision or external action, call `{GOAL_USER_INPUT_TOOL}` with the specific question and reason, then tell the user what is needed. Its result is the language-independent handoff signal. Use `{DASHBOARD_EVENT_WAKE_TOOL}` for observable background operations.",
-        ]
-        if self.autonomous_goal_mode(str(goal.get("objective") or ""), current_prompt):
-            sections.extend(
-                [
-                    "## Autonomous / No-Disturb Goal Mode",
-                    "The operator explicitly requested unattended progress. Do not call dashboard_request_user_input for routine extraction failures, missed verification, a lost or malformed droplet, routing difficulty, or a recoverable planning error.",
-                    "Use a bounded recovery ladder: inspect the latest confirmed state, retry with a changed safe parameter or shorter cardinal segment, restore the last confirmed position when possible, and re-extract a replacement product when repeated attempts fail. Keep independent branches moving and record partial results.",
-                    "A routine failure is not catastrophic. Hand off only for an operator action explicitly required by the active protocol (for example manual reagent injection), immediate safety-critical physical intervention, or irreversible hardware risk such as smoke, fire, leak, or hardware damage. Mark a protocol handoff with protocol_step=true. Background work must use dashboard_wait_for_event, never a user handoff.",
-                ]
-            )
-        latest_instruction = str(goal.get("latest_user_instruction") or "").strip()
-        if latest_instruction:
-            sections.extend(
-                [
-                    "## Latest Authoritative Operator Correction",
-                    "This correction supersedes earlier conflicting protocol parameters and must be preserved across wakeups:",
-                    latest_instruction,
-                ]
-            )
-        return "\n".join(sections)
+            ]
+        )
 
     def goal_completion_tool(self, goal: dict[str, Any]) -> list[dict[str, Any]]:
         if goal.get("status") != "active" or not goal.get("objective"):
@@ -5185,8 +5008,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         event_type: str,
         run_id: str | None = None,
     ) -> None:
-        turn_ai = self.ai
-        turn_ai_config = turn_ai.config
         current_task = asyncio.current_task()
         target_run_id = str(run_id or self._selected_recorder.run_id)
         agent_recorder = (
@@ -5197,10 +5018,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         recorder_token = self._run_recorder_context.set(agent_recorder)
         try:
             if event_type == "agent_event_wakeup" and not self.acknowledge_wakeup_delivery(target_run_id, prompt):
-                await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_or_completed_before_delivery")
+                await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_before_delivery")
                 return
             await self.record(event_type, prompt=prompt)
-            await self.record("agent_started", message="Thinking", ai_profile=turn_ai.status().get("profile"))
+            await self.record("agent_started", message="Thinking", ai_profile=self.ai.status().get("profile"))
             tools: list[dict[str, Any]] = []
             try:
                 await self.ensure_mcp_started_for_tool(via="agent", tool="list_tools")
@@ -5230,8 +5051,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             # request an asynchronous continuation without the dashboard
             # guessing which events matter for its objective.
             tools = [*tools, *dashboard_event_wakeup_tools()]
-            tools.append(protocol_notify_tool())
-            tools.append(visualizer_capture_tool())
             restored_guide_paths = self.continuation_guide_paths(event_type)
             guide_context_state: dict[str, Any] = {
                 "paths": restored_guide_paths,
@@ -5256,86 +5075,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             agent_continuity_state: dict[str, Any] = {}
 
             async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
-                if tool == VISUALIZER_CAPTURE_TOOL:
-                    call_event = await self.record(
-                        "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
-                    )
-                    visualizer = str(arguments.get("visualizer") or "matrix").strip().lower()
-                    if visualizer not in {"matrix", "streamer"}:
-                        result = {"ok": False, "isError": True, "error": "visualizer must be matrix or streamer."}
-                    else:
-                        frame_source = str(arguments.get("frame_source") or ("processed" if visualizer == "streamer" else "snapshot"))
-                        image_format = str(arguments.get("image_format") or ("jpg" if visualizer == "streamer" else "png"))
-                        output_path = f"webhook_snapshots/{target_run_id}_{visualizer}_{time.time_ns()}.{image_format}"
-                        try:
-                            raw_result = await self.call_agent_mcp_tool(
-                                "visualizer_frame",
-                                {
-                                    "visualizer": visualizer,
-                                    "frame_source": frame_source,
-                                    "image_format": image_format,
-                                    "include_base64": False,
-                                    "output_path": output_path,
-                                },
-                            )
-                            frame = compact_tool_payload(raw_result)
-                            if isinstance(frame, dict) and frame.get("path"):
-                                result = {
-                                    "ok": frame.get("ok", True) is not False,
-                                    "visualizer": visualizer,
-                                    "frame_source": frame_source,
-                                    "path": frame.get("path"),
-                                    "mime_type": frame.get("mime_type"),
-                                    "format": frame.get("format") or image_format,
-                                }
-                            else:
-                                result = {"ok": False, "isError": True, "error": "The visualizer did not produce a saved snapshot."}
-                        except Exception as exc:
-                            result = {"ok": False, "isError": True, "error": exception_diagnostic(exc)}
-                    await self.record(
-                        "dashboard_tool_result", tool=tool, ok=bool(result.get("ok")),
-                        result=result, call_event_id=call_event.get("t"), via="agent",
-                    )
-                    return result
-                if tool == PROTOCOL_NOTIFY_TOOL:
-                    call_event = await self.record(
-                        "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
-                    )
-                    status_value = str(arguments.get("status") or "").strip().lower()
-                    allowed_statuses = {"running", "success", "error", "blocked", "paused", "cancelled"}
-                    detail = str(arguments.get("detail") or "").strip()
-                    snapshot_path = str(arguments.get("snapshot_path") or "").strip() or None
-                    if status_value not in allowed_statuses or not detail or len(detail) > 500:
-                        result = {"ok": False, "isError": True, "error": "status and a short detail are required."}
-                    else:
-                        try:
-                            events = agent_recorder.events_for_run(target_run_id)
-                            step = arguments.get("step", "?")
-                            total_steps = arguments.get("total_steps", "?")
-                            payload = self.protocol_webhook.build_payload(
-                                protocol=self._protocol_name_from_events(events),
-                                run_id=target_run_id,
-                                status=status_value,
-                                step=step,
-                                total_steps=total_steps,
-                                detail=detail,
-                                snapshot_path=snapshot_path,
-                            )
-                            delivery = await asyncio.to_thread(self.protocol_webhook._post_sync, payload)
-                            result = {
-                                "ok": bool(delivery.get("ok")),
-                                "status": status_value,
-                                "delivery": {key: value for key, value in delivery.items() if key != "response_body"},
-                            }
-                            if not result["ok"]:
-                                result["error"] = delivery.get("error", "Webhook delivery failed.")
-                        except Exception as exc:
-                            result = {"ok": False, "isError": True, "error": str(exc)}
-                    await self.record(
-                        "dashboard_tool_result", tool=tool, ok=bool(result.get("ok")),
-                        result=result, call_event_id=call_event.get("t"), via="agent",
-                    )
-                    return result
                 if tool in {"run_note_list", "run_note_read", "run_note_write"}:
                     call_event = await self.record("dashboard_tool_call", tool=tool, arguments=arguments, via="agent")
                     try:
@@ -5493,69 +5232,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     question = str(arguments.get("question") or "").strip()
                     reason = str(arguments.get("reason") or "").strip()
                     options = arguments.get("options", [])
-                    protocol_step = arguments.get("protocol_step", False)
                     if not question or len(question) > 1000 or not reason or len(reason) > 500:
                         result = {"ok": False, "isError": True, "error": "Provide a question and reason within the tool limits."}
                     elif not isinstance(options, list) or len(options) > 8 or any(
                         not isinstance(option, str) or not option.strip() or len(option) > 120 for option in options
                     ):
                         result = {"ok": False, "isError": True, "error": "options must contain at most eight short, nonempty strings."}
-                    elif not isinstance(protocol_step, bool):
-                        result = {"ok": False, "isError": True, "error": "protocol_step must be a boolean."}
                     else:
-                        goal_for_handoff = self.goal_status(
-                            run_id=target_run_id,
-                            recorder=agent_recorder,
-                        )
-                        autonomous = self.autonomous_goal_mode(
-                            str(goal_for_handoff.get("objective") or ""),
-                            prompt,
-                        )
-                        critical = self.safety_critical_handoff(question, reason)
-                        protocol_allowed = self.protocol_handoff_allowed(
-                            str(goal_for_handoff.get("objective") or ""), question, reason,
-                        )
-                        if autonomous and not critical and not (protocol_step and protocol_allowed):
-                            result = {
-                                "ok": False,
-                                "isError": True,
-                                "handoff": False,
-                                "status": "autonomy_continuation_required",
-                                "question": question,
-                                "reason": reason,
-                                "options": [option.strip() for option in options],
-                                "error": (
-                                    "Autonomous/no-disturb mode is active. This is a recoverable routine blocker, "
-                                    "so do not wait for the operator. Inspect the last confirmed state, retry with "
-                                    "changed safe parameters or shorter segments, and re-extract a replacement when "
-                                    "needed. Use handoff only for an explicitly required protocol action marked "
-                                    "protocol_step=true, or for immediate safety-critical physical risk."
-                                ),
-                                "run_id": target_run_id,
-                            }
-                            await self.record(
-                                "dashboard_handoff_suppressed",
-                                level="warning",
-                                question=question,
-                                reason=reason,
-                                safety_critical=False,
-                                protocol_step=False,
-                                run_id=target_run_id,
-                            )
-                        else:
-                            result = {
-                                "ok": True, "handoff": True, "status": "waiting_for_user",
-                                "question": question, "reason": reason,
-                                "options": [option.strip() for option in options],
-                                "protocol_step": protocol_step,
-                                "warning": (
-                                    "Protocol-required operator action: keep the hardware paused, perform the "
-                                    "requested manual step, then reply with confirmation to resume."
-                                    if protocol_step else ""
-                                ),
-                                "run_id": target_run_id,
-                            }
-                            await self.record("agent_message", text=question, source="dashboard_handoff")
+                        result = {
+                            "ok": True, "handoff": True, "status": "waiting_for_user",
+                            "question": question, "reason": reason,
+                            "options": [option.strip() for option in options],
+                            "run_id": target_run_id,
+                        }
+                        await self.record("agent_message", text=question, source="dashboard_handoff")
                     await self.record(
                         "dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
                         call_event_id=call_event.get("t"), via="agent",
@@ -5718,6 +5408,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     return {"error": str(exc), "isError": True}
 
             async def logged_reasoning(text: str, round_index: int) -> None:
+                await self.record("agent_thinking", text=text, round=round_index)
                 await self.apply_agent_guide_declaration(
                     guide_context_state,
                     guide_declaration_state,
@@ -5725,28 +5416,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     round_index=round_index,
                     source="reasoning",
                 )
-                await self.record(
-                    "agent_thinking",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parse_next_guides_text(text).get("paths", []),
-                )
 
             async def logged_text(text: str, round_index: int) -> None:
+                await self.record("agent_message", text=text, round=round_index)
                 await self.apply_agent_guide_declaration(
                     guide_context_state,
                     guide_declaration_state,
                     text,
                     round_index=round_index,
                     source="assistant_text",
-                )
-                parsed = parse_next_guides_text(text)
-                await self.record(
-                    "agent_message",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parsed.get("paths", []),
-                    next_guides_status=parsed.get("status", "missing"),
                 )
 
             async def logged_model_response(metrics: dict[str, Any]) -> None:
@@ -5788,27 +5466,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             ),
                         }
                     )
-                metrics["ai_profile"] = turn_ai.status().get("profile")
+                metrics["ai_profile"] = self.ai.status().get("profile")
                 metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
                 metrics["guide_context_revision"] = guide_context_state["revision"]
                 metrics["guide_context_source"] = "agent_next_guides_declaration"
                 await self.record("agent_model_response", **metrics)
 
             async def logged_text(text: str, round_index: int) -> None:
+                await self.record("agent_message", text=text, round=round_index)
                 await self.apply_agent_guide_declaration(
                     guide_context_state,
                     guide_declaration_state,
                     text,
                     round_index=round_index,
                     source="assistant_text",
-                )
-                parsed = parse_next_guides_text(text)
-                await self.record(
-                    "agent_message",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parsed.get("paths", []),
-                    next_guides_status=parsed.get("status", "missing"),
                 )
 
             async def logged_model_response(metrics: dict[str, Any]) -> None:
@@ -5850,7 +5521,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             ),
                         }
                     )
-                metrics["ai_profile"] = turn_ai.status().get("profile")
+                metrics["ai_profile"] = self.ai.status().get("profile")
                 metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
                 metrics["guide_context_revision"] = guide_context_state["revision"]
                 metrics["guide_context_source"] = "agent_next_guides_declaration"
@@ -5873,10 +5544,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             model_context = build_model_context(
                 model_events,
                 run_dir=self.recorder.run_dir,
-                max_chars=turn_ai_config.max_context_chars,
-                target_chars=turn_ai_config.target_context_chars,
-                recent_event_target=min(turn_ai_config.recent_event_target, 80),
-                large_event_chars=turn_ai_config.large_event_chars,
+                max_chars=self.config.ai.max_context_chars,
+                target_chars=self.config.ai.target_context_chars,
+                recent_event_target=min(self.config.ai.recent_event_target, 80),
+                large_event_chars=self.config.ai.large_event_chars,
                 protect_latest_tool_result=True,
             )
             if checkpoint_details is not None:
@@ -5892,7 +5563,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             )
             objective_source = "active_goal" if goal.get("status") == "active" else "current_user_request"
             pinned_context, pinned_context_metadata = self.load_pinned_context()
-            goal_context = self.goal_pinned_context(goal, prompt)
+            goal_context = self.goal_pinned_context(goal)
             if goal_context:
                 tools = [*tools, *self.goal_completion_tool(goal), goal_user_input_tool()]
                 pinned_context = f"{goal_context}\n\n{pinned_context}" if pinned_context else goal_context
@@ -5939,9 +5610,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if section
                 )
 
-            active_profile = turn_ai.status().get("profile")
+            active_profile = self.ai.status().get("profile")
             profile_id = str(
-                active_profile.get("id") if isinstance(active_profile, dict) else turn_ai_config.active_profile or "responses"
+                active_profile.get("id") if isinstance(active_profile, dict) else self.config.ai.active_profile or "responses"
             )
             response_context_path = (
                 self.recorder.run_dir
@@ -5950,7 +5621,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 / "responses"
                 / f"{safe_filename(profile_id)}.json"
             )
-            response = await turn_ai.ask_with_tools(
+            response = await self.ai.ask_with_tools(
                 prompt,
                 model_context.events,
                 tools,
@@ -5959,7 +5630,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 response_session_key=f"{self.recorder.run_id}:{profile_id}",
                 response_session_path=response_context_path,
                 response_session_profile_id=profile_id,
-                response_context_max_chars=turn_ai_config.max_context_chars,
+                response_context_max_chars=self.config.ai.max_context_chars,
                 current_state_provider=lambda: build_authoritative_current_state(
                     self.recorder.events_for_run(active_run_id),
                     self.live if isinstance(self.live, dict) else None,
@@ -5972,8 +5643,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 on_retry=logged_provider_retry,
                 # Unlimited unless the operator explicitly configures
                 # COCKPIT_AI_MAX_TOOL_ROUNDS (or ai.max_tool_rounds).
-                max_tool_rounds=turn_ai_config.max_tool_rounds,
-                max_tool_output_chars=turn_ai_config.max_tool_output_chars,
+                max_tool_rounds=self.config.ai.max_tool_rounds,
+                max_tool_output_chars=self.config.ai.max_tool_output_chars,
                 on_context_compacted=logged_context_compaction,
                 on_context_capture=self.capture_model_context,
             )
@@ -5987,9 +5658,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     artifact_path=str(response_context_path.relative_to(self.recorder.run_dir)),
                     **response_context,
                 )
-            raw_text = str(response.get("text", ""))
-            text = strip_next_guides_metadata(raw_text)
-            parsed_response_guides = parse_next_guides_text(raw_text)
+            text = str(response.get("text", ""))
             recent_events = self.recorder.events_for_run(self.recorder.run_id, limit=20)
             already_emitted = any(
                 event.get("type") == "agent_message" and str(event.get("text", "")) == text
@@ -5999,10 +5668,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "agent_response",
                 text=text,
                 hidden=already_emitted,
-                next_guides=parsed_response_guides.get("paths", []),
-                next_guides_status=parsed_response_guides.get("status", "missing"),
             )
             await self.record("agent_finished", message="Done")
+            if isinstance(agent_recorder.read_metadata().get("ai_eval"), dict):
+                result = self.analyze_ai_eval_run(target_run_id)
+                if result is not None:
+                    await self.record_for_run(target_run_id, "ai_eval_result", result=result)
             await self.safe_send(
                 websocket,
                 {"type": "agent_result", "run_id": target_run_id, "event": event, "text": text},
@@ -6026,6 +5697,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 error_repr=repr(exc),
             )
             await self.record("agent_finished", level="error", message=message)
+            if isinstance(agent_recorder.read_metadata().get("ai_eval"), dict):
+                result = self.analyze_ai_eval_run(target_run_id)
+                if result is not None:
+                    await self.record_for_run(target_run_id, "ai_eval_result", result=result)
             await self.safe_send(
                 websocket,
                 {"type": "agent_result", "run_id": target_run_id, "event": event, "text": message},
@@ -6715,7 +6390,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> dict[str, Any]:
         try:
             path = resolve_run_artifact_path(
-                self.recorder.locate_run_dir(run_id or self.recorder.run_id).parent,
+                self.recorder.runs_dir,
                 run_id or self.recorder.run_id,
                 path_value,
                 absolute_path_value,
@@ -6916,10 +6591,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await asyncio.wait_for(send_locked(), timeout=max(0.001, float(timeout_seconds)))
 
     async def broadcast_run_loaded(self) -> None:
-        await self.broadcast_json(self.run_loaded_payload())
-
-    def run_loaded_payload(self) -> dict[str, Any]:
         recorder = self._selected_recorder
+        load_id = uuid.uuid4().hex
+        payload = await asyncio.to_thread(self.run_loaded_payload, recorder=recorder, recent_only=True)
+        payload["history_load_id"] = load_id
+        await self.broadcast_json(payload)
+        task = asyncio.create_task(self.send_dashboard_history_supplement(recorder, load_id))
+        self._dashboard_tasks.add(task)
+        task.add_done_callback(self._dashboard_tasks.discard)
+
+    def run_loaded_payload(self, *, recorder=None, recent_only: bool = False) -> dict[str, Any]:
+        recorder = recorder or self._selected_recorder
+        if recent_only:
+            window = recorder.event_window_for_run(
+                recorder.run_id, limit=80, omit_types=FRONTEND_OMITTED_EVENT_TYPES,
+                fast_tail=True,
+            )
+            return {
+                "type": "run_loaded", "status": self.status(recorder=recorder, include_history=False),
+                "events": window["events"], "event_window": window["meta"],
+                "history_pending": True,
+            }
         temperature_history = recorder.read_temperature_history(
             recorder.run_id,
             max_samples=60000,
@@ -6935,7 +6627,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             recorder.run_id,
             limit=RUN_EVENT_WINDOW_LIMIT,
             omit_types=FRONTEND_OMITTED_EVENT_TYPES,
-            include_initial_prompt=True,
         )
         window["events"] = attach_saved_model_contexts(
             window["events"],
@@ -6960,9 +6651,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         selected.  A run may provide a compact ``artifacts/historical_scene``
         snapshot so the plan/frame view remains inspectable offline.
         """
-        run_dir = self.recorder.locate_run_dir(str(run_id)).resolve()
+        run_dir = (self.recorder.runs_dir / str(run_id)).resolve()
         try:
-            self.recorder._assert_safe_run_path(run_dir)
+            run_dir.relative_to(self.recorder.runs_dir.resolve())
         except ValueError:
             return None
         path = run_dir / "artifacts" / "historical_scene.json"
@@ -7014,8 +6705,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         httpd = None
         try:
             httpd = start_http_server(self.config.host, self.config.port, self.recorder.runs_dir, captures_dir=self.config.captures_dir, researcher=self.researcher, mjpeg_port=int(self.config.mcp.env.get("DROPLOGIC_MJPEG_PORT", os.environ.get("DROPLOGIC_MJPEG_PORT", "8791"))))
-            self._http_server = httpd
-            httpd.output_settings = {"runs_roots": self._settings_run_roots, "capture_roots": (self.config.captures_dir,)}
             ws_port = self.config.port + 1
             live_ws_port = self.config.port + 2
             async with (
@@ -7323,19 +7012,7 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             path_value = (params.get("path") or [""])[0]
             absolute_path_value = (params.get("absolute_path") or [""])[0]
             try:
-                settings = self.server.output_settings
-                artifact_path = None
-                for root in settings["runs_roots"]:
-                    for capture_root in settings["capture_roots"] or (None,):
-                        try:
-                            artifact_path = resolve_run_artifact_path(root, run_id, path_value, absolute_path_value, captures_dir=capture_root)
-                            break
-                        except ValueError:
-                            continue
-                    if artifact_path is not None:
-                        break
-                if artifact_path is None:
-                    raise ValueError("Artifact file not found.")
+                artifact_path = resolve_run_artifact_path(runs_dir, run_id, path_value, absolute_path_value, captures_dir=captures_dir)
                 content_type = mimetypes.guess_type(str(artifact_path))[0] or "application/octet-stream"
                 data = artifact_path.read_bytes()
             except Exception as exc:
@@ -7360,7 +7037,6 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
         daemon_threads = True
 
     httpd = StreamHTTPServer((host, port), Handler)
-    httpd.output_settings = {"runs_roots": (runs_dir,), "capture_roots": (captures_dir,)}
     thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="CockpitHTTP")
     thread.start()
     return httpd

@@ -206,3 +206,93 @@ def test_run_loaded_payload_stays_on_original_run_during_switch() -> None:
         assert payload["status"]["run_id"] == first.run_id
         assert payload["event_window"]["run_id"] == first.run_id
         assert [event["text"] for event in payload["events"]] == ["First run"]
+
+
+def test_fast_tail_matches_full_window_with_large_unicode_lines() -> None:
+    from backend.recorder import reversed_run_lines
+    with tempfile.TemporaryDirectory() as directory:
+        recorder = RunRecorder(Path(directory) / "runs")
+        for index in range(200):
+            recorder.append("agent_message", text=f"Message {index} — 日本語 " + "x" * (70000 if index == 175 else 100))
+            recorder.append("state_changed", state={"index": index})
+        with (recorder.run_dir / "events.jsonl").open("ab") as stream:
+            stream.write(b'\n{malformed}\n{"partial":')
+        assert list(reversed_run_lines(recorder.run_dir / "events.jsonl"))[0] == b'{"partial":'
+        full = recorder.event_window_for_run(recorder.run_id, limit=80, omit_types={"state_changed"})
+        fast = recorder.event_window_for_run(recorder.run_id, limit=80, omit_types={"state_changed"}, fast_tail=True)
+        assert fast["events"] == full["events"]
+        assert fast["meta"]["has_more"] is True
+        assert fast["meta"]["total_event_count"] is None
+        older = recorder.event_window_for_run(recorder.run_id, limit=80, before_t=fast["meta"]["oldest_t"], omit_types={"state_changed"}, fast_tail=True)
+        assert len(older["events"]) == 80
+        assert older["events"][-1]["text"].startswith("Message 119")
+
+
+def test_fast_tail_opens_with_windows_sharing_retry() -> None:
+    from backend.recorder import reversed_run_lines
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "events.jsonl"
+        path.write_text('{"type":"ok"}\n', encoding="utf-8")
+        original_open = Path.open
+        attempts = 0
+
+        def flaky_open(target, *args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                error = PermissionError("sharing violation")
+                error.winerror = 32
+                raise error
+            return original_open(target, *args, **kwargs)
+
+        with patch("backend.recorder.Path.open", autospec=True, side_effect=flaky_open), patch("backend.recorder._is_windows_sharing_lock", return_value=True), patch("backend.recorder.time.sleep") as sleep:
+            assert list(reversed_run_lines(path)) == [b'{"type":"ok"}']
+        assert attempts == 2
+        sleep.assert_called_once_with(0.02)
+
+
+def test_recent_payload_skips_expensive_history() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        recorder = RunRecorder(Path(directory) / "runs")
+        for index in range(150):
+            recorder.append("agent_message", text=f"Recent {index}")
+        app = object.__new__(CockpitApp)
+        app.recorder = recorder
+        calls = []
+        app.status = lambda **kwargs: calls.append(kwargs) or {"run_id": kwargs["recorder"].run_id}
+        with patch.object(recorder, "read_temperature_history", side_effect=AssertionError("thermal history is deferred")), patch.object(recorder, "list_runs", side_effect=AssertionError("run enumeration is deferred")), patch("backend.server.attach_saved_model_contexts", side_effect=AssertionError("context scans are deferred")):
+            payload = app.run_loaded_payload(recent_only=True)
+        assert len(payload["events"]) == 80
+        assert payload["events"][0]["text"] == "Recent 70"
+        assert payload["history_pending"] is True
+        assert calls[0]["include_history"] is False
+
+
+def test_recent_messages_are_sent_before_slow_history_and_stale_supplement_is_skipped() -> None:
+    import asyncio
+
+    async def exercise():
+        app = object.__new__(CockpitApp)
+        app._selected_recorder = SimpleNamespace(run_id="one")
+        sent = []
+        recent_sent = asyncio.Event()
+
+        def payload(*, recorder, recent_only=False):
+            assert recorder.run_id == "one"
+            if not recent_only:
+                assert recent_sent.is_set(), "History must not block the recent-message batch"
+                app._selected_recorder = SimpleNamespace(run_id="two")
+            return {"type": "run_loaded", "status": {"run_id": recorder.run_id}}
+
+        async def send(_ws, message):
+            sent.append(message)
+            recent_sent.set()
+
+        app.run_loaded_payload = payload
+        app.safe_send = send
+        await app.send_initial_dashboard_payload(object())
+        assert len(sent) == 1
+        assert sent[0]["type"] == "run_loaded"
+        assert sent[0]["history_load_id"]
+
+    asyncio.run(exercise())

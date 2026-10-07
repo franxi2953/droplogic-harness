@@ -287,7 +287,8 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
             "description": (
                 "Dashboard orchestration: arm a background continuation for a future recorded event. "
                 "This returns immediately; when a matching event occurs the dashboard queues a new agent turn "
-                "with the active goal, current state, and the event. Use this after starting a background routine "
+                "with the current state and the event. It works with an active goal, a completed goal, or no goal "
+                "for one-off requests. A completed goal does not cancel an explicitly armed wait. Use this after starting a background routine "
                 "or wait, and do not claim completion merely because the wakeup was armed. Event names must come "
                 "from dashboard_list_events; unknown or invented event names are rejected. If the matching event "
                 "already occurred during the current agent turn, it is returned immediately instead of leaving a "

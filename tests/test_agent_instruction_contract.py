@@ -59,6 +59,17 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("Default to no note calls", guide)
         self.assertIn("user explicitly asks", guide)
 
+    def test_dashboard_current_state_is_fresh_and_authoritative(self) -> None:
+        instructions = DASHBOARD_AGENT_INSTRUCTIONS
+        self.assertIn("rebuilds CURRENT_STATE immediately before each model round", instructions)
+        self.assertIn("do not re-query them just to rediscover them", instructions)
+
+        from pathlib import Path
+
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        self.assertIn("including matrix voltage", guide)
+        self.assertIn("do not ask for them again", guide)
+
     def test_long_term_memory_is_small_and_cross_run(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         self.assertIn("LONG_TERM_MEMORY", instructions)
