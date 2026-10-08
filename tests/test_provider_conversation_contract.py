@@ -116,7 +116,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             ("anthropic_messages", True),
         ):
             with self.subTest(transport=transport, cache_enabled=cache_enabled):
-                provider = AiProvider(AiConfig(
+                provider = AiProvider(AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1", model="test", api_key="test",
                     wire_api=transport, anthropic_prompt_cache_enabled=cache_enabled,
                 ))
@@ -186,7 +186,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_responses_refreshes_replaceable_state_after_each_mcp_round(self) -> None:
         provider = AiProvider(
-            AiConfig(
+            AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="gpt-test",
                 api_key="test",
@@ -298,7 +298,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
                 "response_session_profile_id": "codex",
             }
             first = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-test",
                     api_key="test",
@@ -332,7 +332,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("A persisted tool call must not be replayed")
 
             second = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-test",
                     api_key="test",
@@ -363,7 +363,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_claude_uses_same_turn_contract_with_uncached_state_suffix(self) -> None:
         provider = AiProvider(
-            AiConfig(
+            AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="claude-test",
                 api_key="test",

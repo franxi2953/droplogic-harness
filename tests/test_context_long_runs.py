@@ -25,7 +25,7 @@ GOAL = (
 
 class LongContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_semantic_retry_keeps_status_facts_without_replaying_large_mcp_payload(self):
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         calls = []
         attempts = []
         large_result = {
@@ -61,7 +61,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_120_rounds_changing_guides_wakeups_and_compaction(self):
         """Transport stress test, not a claim of simulated physical validation."""
-        provider = AiProvider(AiConfig(enabled=True, api_key="test", model="claude-test", base_url="https://test.invalid/v1",
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", model="claude-test", base_url="https://test.invalid/v1",
             wire_api="anthropic_messages", max_context_tokens=60_000))
         requests, compactions = [], []
         counter = 0
@@ -127,7 +127,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_metadata_only_repair_is_bounded_preserves_goal_and_never_replays_tools(self):
         for transport in ("responses", "chat_completions", "anthropic_messages"):
             with self.subTest(transport=transport):
-                provider = AiProvider(AiConfig(enabled=True, api_key="test", wire_api=transport))
+                provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", wire_api=transport))
                 calls, prompts, retries = [], [], []
                 state = {"PENDING_OBJECTIVE": {"status": "active", "objective": GOAL},
                          "ACTIVE_EVENT_WAITS": {"count": 0}}
@@ -154,7 +154,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(retries), 1)
 
     async def test_persistent_empty_output_errors_instead_of_false_done(self):
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         attempts = []
         async def one(*args, **kwargs):
             attempts.append(1)
@@ -167,7 +167,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 3)
 
     async def test_blocker_text_in_any_language_requires_explicit_handoff(self):
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         attempts = []
         async def one(*args, **kwargs):
             attempts.append(1)
@@ -179,7 +179,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 3)
 
     async def test_active_goal_forces_continuation_after_nonterminal_narrative(self):
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         prompts, calls = [], []
 
         async def one(prompt, events, tools, call_tool, **kwargs):
@@ -210,7 +210,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(prompts), 2)
 
     async def test_wait_firing_during_inference_does_not_schedule_duplicate_continuation(self):
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         async def one(prompt, events, tools, tool, **kwargs):
             await tool("dashboard_wait_for_event", {})
             return {"text": "NEXT_GUIDES: []"}
@@ -224,7 +224,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_long_chat_and_responses_runs_obey_full_payload_budget(self):
         for transport in ("responses", "chat_completions"):
             with self.subTest(transport=transport):
-                provider = AiProvider(AiConfig(enabled=True, api_key="test", model="test",
+                provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", model="test",
                     base_url="https://test.invalid/v1", wire_api=transport, max_context_tokens=30_000))
                 captures, compactions = [], []
                 counter = 0

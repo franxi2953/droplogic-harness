@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/styles.css?v=20261007-settings-stream" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
     <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
+    <link rel="stylesheet" href="/js/context-stack.css?v=20261008-heap" />
   </head>
   <body>
     <main class="app">
@@ -539,6 +540,8 @@
               <label><input type="checkbox" data-token-line="request" checked /> Context per request</label>
               <label><input type="checkbox" data-token-line="cumulative" /> Total sent</label>
               <label><input type="checkbox" data-token-line="mean5" /> Last 5 mean</label>
+              <label><input type="checkbox" data-token-line="prefixBars" checked /> Unchanged prefix (estimate)</label>
+              <label><input type="checkbox" data-token-line="cacheRead" checked /> Cache read (measured)</label>
               <label class="context-capture-toggle" title="Save the complete provider context for every model round in the active run">
                 <input id="contextCaptureToggle" type="checkbox" checked /> Save full context
               </label>
@@ -601,12 +604,14 @@
             <div class="context-viewer-meta" id="contextViewerMeta"></div>
             <div class="context-viewer-toolbar" role="toolbar" aria-label="Context view options">
               <div class="context-viewer-view-tabs" role="tablist" aria-label="Context representation">
-                <button class="context-view-tab active" type="button" data-context-view="structured" role="tab" aria-selected="true">Inspector</button>
+                <button class="context-view-tab active" type="button" data-context-view="stack" role="tab" aria-selected="true">Context stack</button>
+                <button class="context-view-tab" type="button" data-context-view="structured" role="tab" aria-selected="false">Inspector</button>
                 <button class="context-view-tab" type="button" data-context-view="raw" role="tab" aria-selected="false">Raw JSON</button>
               </div>
               <span id="contextViewerSummary" class="context-viewer-summary"></span>
             </div>
             <div id="contextViewerStructured" class="context-viewer-structured" role="tabpanel">Loading…</div>
+            <div id="contextViewerStack" class="context-viewer-stack" role="tabpanel" hidden></div>
             <pre id="contextViewerContent" class="context-viewer-content" hidden>Loading…</pre>
             <footer class="context-viewer-footer">
               <a id="contextViewerOpen" href="#" target="_blank" rel="noopener">Open raw file</a>
@@ -825,6 +830,7 @@
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/app.js?v=20261007-settings-stream"></script>
+    <script src="/js/context-stack.js?v=20261008-heap"></script>
+    <script src="/app.js?v=20261008-context-stack"></script>
   </body>
 </html>

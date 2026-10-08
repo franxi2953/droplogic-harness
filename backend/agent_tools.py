@@ -13,6 +13,53 @@ REPORT_GENERATE_TOOL = "report_generate_run_report"
 PROTOCOL_NOTIFY_TOOL = "dashboard_send_protocol_update"
 VISUALIZER_CAPTURE_TOOL = "dashboard_capture_visualizer_snapshot"
 
+# MCP exposes a few operations for the Dashboard/UI and for diagnostics.  They
+# remain callable by internal UI code, but are deliberately outside the model's
+# harness catalog.  Keep this metadata in one place so tool-search can reuse it
+# later without inferring intent from descriptions.
+UI_TOOLS: frozenset[str] = frozenset({
+    "bring_visualizer_to_front",
+    "start_visualizer",
+    "stop_visualizer",
+    "prepare_visualizers",
+    "visualizer_status",
+    "calibration_stage_jog",
+    "calibration_stage_move_to_target",
+    "calibration_stage_set_speed",
+    "calibration_stage_position",
+}) | frozenset(DASHBOARD_INTERNAL_TOOLS)
+DEBUG_TOOLS: frozenset[str] = frozenset({
+    "capabilities",
+    "system_call",
+    "set_system_state",
+    "list_advanced_drop_methods",
+    "advanced_drop_call",
+    "start_advanced_drop_call",
+    "advanced_drop_job_status",
+    "cancel_advanced_drop_job",
+    "read_large_state",
+})
+NON_HARNESS_TOOLS = UI_TOOLS | DEBUG_TOOLS
+
+
+def annotate_tool_catalog(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach stable exposure metadata without changing MCP schemas."""
+    annotated: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        item = dict(tool)
+        name = str(item.get("name") or "")
+        meta = item.get("_meta") or {}
+        exposure = meta.get("droplogic/exposure") if isinstance(meta, dict) else None
+        exposure = exposure if isinstance(exposure, dict) else {
+            "harness": name not in NON_HARNESS_TOOLS,
+            "kind": "ui" if name in UI_TOOLS else "debug" if name in DEBUG_TOOLS else "harness",
+        }
+        item["_meta"] = {**(meta if isinstance(meta, dict) else {}), "droplogic/exposure": exposure}
+        annotated.append(item)
+    return annotated
+
 
 def goal_user_input_tool() -> dict[str, Any]:
     return {
@@ -415,6 +462,14 @@ def filter_agent_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if name in DASHBOARD_INTERNAL_TOOLS:
             continue
         if description.lower().startswith("dashboard internal:"):
+            continue
+        exposure = tool.get("_cockpit_exposure")
+        if not isinstance(exposure, dict):
+            meta = tool.get("_meta") or {}
+            exposure = meta.get("droplogic/exposure") if isinstance(meta, dict) else None
+        if isinstance(exposure, dict) and exposure.get("harness") is False:
+            continue
+        if name in NON_HARNESS_TOOLS:
             continue
         visible.append(tool)
     return visible

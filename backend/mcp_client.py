@@ -397,7 +397,7 @@ class McpStdioClient:
 
 def mcp_result_to_json(value: Any) -> Any:
     if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json")
+        return mcp_result_to_json(value.model_dump(mode="json"))
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     if isinstance(value, list):
@@ -405,5 +405,22 @@ def mcp_result_to_json(value: Any) -> Any:
     if isinstance(value, tuple):
         return [mcp_result_to_json(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): mcp_result_to_json(item) for key, item in value.items()}
+        result = {str(key): mcp_result_to_json(item) for key, item in value.items()}
+        structured = result.get("structuredContent")
+        content = result.get("content")
+        if structured is not None and isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                    continue
+                try:
+                    if json.loads(item["text"]) == structured:
+                        # The MCP envelope carried the same payload twice.  Keep
+                        # content as the portable representation and remove the
+                        # duplicate structured copy before it reaches events or
+                        # model context.
+                        result.pop("structuredContent", None)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+                break
+        return result
     return str(value)

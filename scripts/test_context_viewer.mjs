@@ -9,6 +9,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const frontendRoot = resolve(repoRoot, "frontend");
 const runId = "run-context-viewer";
 const artifactPath = "artifacts/model_context/rounds/round-1.json";
+const nextArtifactPath = "artifacts/model_context/rounds/round-2.json";
 const summaryArtifactPath = "artifacts/model_context/rounds/summary-1.json";
 const artifact = {
   model: "gpt-test",
@@ -25,6 +26,14 @@ const artifact = {
   ],
 };
 const summaryArtifact = { model: "gpt-test", input: [{ role: "user", content: "summary block evidence" }] };
+const nextArtifact = structuredClone(artifact);
+nextArtifact.input.splice(-1, 1,
+  { type: "function_call", name: "search_tools", call_id: "discovery-2", arguments: '{"query":"verify_droplets"}' },
+  { type: "function_call_output", call_id: "discovery-2", output: JSON.stringify({ schemas: [
+    { name: "verify_droplets", description: "Verify physical positions.", inputSchema: { type: "object" } },
+  ] }) },
+  { role: "user", content: "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true,\"frame_idx\":2}}" },
+);
 
 const status = {
   run_id: runId,
@@ -46,15 +55,15 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname === "/run-artifact") {
     assert.equal(url.searchParams.get("run_id"), runId);
     const path = url.searchParams.get("path");
-    assert.ok([artifactPath, summaryArtifactPath].includes(path));
+    assert.ok([artifactPath, nextArtifactPath, summaryArtifactPath].includes(path));
     response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(path === artifactPath ? artifact : summaryArtifact));
+    response.end(JSON.stringify(path === artifactPath ? artifact : path === nextArtifactPath ? nextArtifact : summaryArtifact));
     return;
   }
   const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
   try {
     const data = await readFile(resolve(frontendRoot, file));
-    response.writeHead(200, { "Content-Type": file.endsWith(".js") ? "text/javascript" : "text/html" });
+    response.writeHead(200, { "Content-Type": file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html" });
     response.end(data);
   } catch {
     response.writeHead(404);
@@ -69,7 +78,7 @@ const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error)));
 
-await page.addInitScript(({ status, artifactPath, summaryArtifactPath }) => {
+await page.addInitScript(({ status, artifactPath, nextArtifactPath, summaryArtifactPath }) => {
   class FakeWebSocket {
     static OPEN = 1;
     constructor() {
@@ -102,6 +111,13 @@ await page.addInitScript(({ status, artifactPath, summaryArtifactPath }) => {
             },
           }, {
             type: "agent_model_response",
+            round: 2,
+            t: Date.now() / 1000 + .5,
+            input_tokens: 1500, output_tokens: 100, cached_input_tokens: 260,
+            context_capture: { artifact_path: nextArtifactPath, previous_artifact_path: artifactPath,
+              bytes: 110, round: 2, transport: "responses", preview: "second context" },
+          }, {
+            type: "agent_model_response",
             usage_purpose: "context_summary",
             t: Date.now() / 1000 + 1,
             input_tokens: 850,
@@ -122,11 +138,11 @@ await page.addInitScript(({ status, artifactPath, summaryArtifactPath }) => {
     }
   }
   window.WebSocket = FakeWebSocket;
-}, { status, artifactPath, summaryArtifactPath });
+}, { status, artifactPath, nextArtifactPath, summaryArtifactPath });
 
 await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "domcontentloaded" });
 await page.evaluate(() => document.querySelector('[data-tab="context"]').click());
-await page.waitForFunction(() => document.querySelector("#tokenSummary")?.textContent === "1 model calls · 1 compactions");
+await page.waitForFunction(() => document.querySelector("#tokenSummary")?.textContent === "2 model calls · 1 compactions");
 const chart = page.locator("#tokenCumulativeChart");
 const box = await chart.boundingBox();
 assert.ok(box, "context chart is visible");
@@ -134,7 +150,7 @@ const diagnostics = await page.evaluate(() => {
   const canvas = document.querySelector("#tokenCumulativeChart");
   const rect = canvas.getBoundingClientRect();
   const plot = chartPlotArea(Math.round(rect.width), Math.round(rect.height));
-  const markerX = tokenChartX(1, 2, plot);
+  const markerX = tokenChartX(2, 3, plot);
   const point = nearestTokenPointAtEvent({
     clientX: rect.left + markerX,
     clientY: rect.top + plot.y + 6,
@@ -158,12 +174,18 @@ await page.evaluate(() => document.querySelector("#contextViewerClose").click())
 await page.evaluate(() => openContextViewer(tokenSamples()[0]));
 await page.waitForFunction(() => document.querySelector("#contextViewerContent")?.textContent?.includes("Dashboard preface"));
 assert.match(await page.locator("#contextViewerTitle").textContent(), /Round 1/);
+await page.waitForFunction(() => document.querySelector("#contextViewerStack .context-stack-region"));
+assert.ok(await page.locator(".context-stack-region-heading").count() >= 3);
+assert.match(await page.locator("#contextViewerStack").textContent(), /UNCHANGED PREFIX/);
+await page.locator('.context-stack-entry[data-category="current_state"]').click();
+assert.match(await page.locator(".context-detail-content").textContent(), /CURRENT_STATE_ESSENTIAL/);
+await page.locator('[data-context-view="structured"]').click();
 const instructionsPanel = page.locator('.context-section-panel[data-section="instructions"]');
 const inputPanel = page.locator('.context-section-panel[data-section="input"]');
 const responseTabs = await page.locator(".context-section-tab").allTextContents();
 assert.ok(responseTabs.findIndex((text) => text.includes("Tools / MCP schemas"))
-  < responseTabs.findIndex((text) => text.includes("Instructions")));
-assert.ok(responseTabs.findIndex((text) => text.includes("Instructions"))
+  < responseTabs.findIndex((text) => text.includes("Harness instructions")));
+assert.ok(responseTabs.findIndex((text) => text.includes("Harness instructions"))
   < responseTabs.findIndex((text) => text.includes("Input sequence")));
 assert.match(await instructionsPanel.textContent(), /Dashboard preface/);
 assert.match(await instructionsPanel.textContent(), /Active Dashboard Goal Completion Contract/);
@@ -171,13 +193,48 @@ assert.match(await inputPanel.textContent(), /Old guide/);
 assert.match(await inputPanel.textContent(), /Current guide/);
 const inputText = await inputPanel.textContent();
 assert.ok(inputText.indexOf("Old guide") < inputText.indexOf("Current guide"));
-assert.match(inputText, /01 · Operating guides/);
-assert.match(inputText, /02 · Operating guides/);
+assert.match(inputText, /01 · Harness guide/);
+assert.match(inputText, /02 · Harness guide/);
 assert.match(inputText, /03 · Active goal/);
 assert.match(inputText, /04 · Historical timeline/);
 assert.match(inputText, /05 · Tool call · execution_status_summary/);
 assert.match(inputText, /06 · Tool result/);
 assert.match(inputText, /07 · Current state/);
+
+// An appended discovery preserves the prefix and opens its exact schema.
+await page.evaluate(() => openContextViewer(tokenSamples()[1]));
+await page.waitForFunction(() => document.querySelector("#contextViewerTitle")?.textContent?.includes("Round 2")
+  && Number(document.querySelector(".context-stack-rail")?.getAttribute("aria-valuenow")) > 0);
+assert.equal(await page.locator(".context-stack-rail-segment").count(), await page.locator(".context-stack-entry").count());
+await page.locator('.context-stack-entry[data-category="tool_schema"]').first().click();
+assert.match(await page.locator(".context-detail-content").first().textContent(), /verify_droplets/);
+assert.match(await page.locator(".context-stack-detail").textContent(), /TOOL SCHEMA/);
+await page.locator('.context-detail-schema summary').click();
+assert.match(await page.locator('.context-detail-schema').textContent(), /Verify physical positions/);
+await page.locator('.context-stack-rail-segment').first().click();
+assert.match(await page.locator('.context-stack-detail').textContent(), /mcp_tool/);
+await page.locator('.region-tools summary').click();
+assert.equal(await page.locator('.region-tools').getAttribute('open'), null);
+await page.locator('.region-tools summary').click();
+assert.match(await page.locator('.region-system').textContent(), /Exact system content/);
+await page.evaluate(({ payload, previous }) => {
+  const manifest = ContextStackViewer.fallback(payload, previous);
+  manifest.engine = 'heap';
+  ContextStackViewer.render(document.querySelector('#contextViewerStack'), payload, manifest, { cachedTokens: 260 });
+}, { payload: nextArtifact, previous: artifact });
+assert.match(await page.locator('.region-system').textContent(), /Fixed at run start/);
+assert.match(await page.locator('.region-tools').textContent(), /Constant tools/);
+await page.evaluate(() => { document.querySelector('#contextViewerStack').scrollTop = 0; });
+await page.screenshot({ path: '/tmp/droplogic-context-stack-desktop.png' });
+await page.setViewportSize({ width: 390, height: 844 });
+await page.locator('.context-stack-entry[data-category="current_state"]').click();
+const mobile = await page.evaluate(() => {
+  const stack = document.querySelector('#contextViewerStack');
+  return { content: stack.scrollWidth, visible: stack.clientWidth };
+});
+assert.ok(mobile.content <= mobile.visible + 2, JSON.stringify(mobile));
+await page.screenshot({ path: '/tmp/droplogic-context-stack-mobile.png' });
+await page.setViewportSize({ width: 1280, height: 900 });
 
 // Anthropic carries replaceable guides in system[1], not in messages.
 await page.evaluate(() => renderContextInspector({

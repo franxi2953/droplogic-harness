@@ -116,7 +116,7 @@ def effective_document(config: CockpitConfig) -> dict:
         result["ai"].pop(key, None)
     # Runtime-selected model fields are profile state, not shared defaults.
     # Avoid letting an active model's credential fill a different empty profile.
-    for key in ("api_key", "model", "base_url", "provider_name", "wire_api", "reasoning_effort", "reasoning_summary", "reasoning_context", "chat_template_kwargs"):
+    for key in ("api_key", "model", "base_url", "provider_name", "wire_api", "reasoning_effort", "reasoning_summary", "reasoning_context", "responses_cache_mode", "chat_template_kwargs"):
         result["ai"].pop(key, None)
     original_profiles = {p.get("id"): p for p in raw.get("ai", {}).get("profiles", [])}
     for profile in result["ai"]["profiles"]:
@@ -148,6 +148,9 @@ def revision_for(path: Path, document: dict) -> str:
 def validate_settings(raw: dict, path: Path) -> CockpitConfig:
     if not isinstance(raw, dict):
         raise ValueError("Settings must be an object.")
+    cache_mode = raw.get("ai", {}).get("responses_cache_mode")
+    if cache_mode not in {None, "implicit", "explicit"}:
+        raise ValueError("Responses cache mode must be implicit or explicit.")
     profiles = raw.get("ai", {}).get("profiles", [])
     if not isinstance(profiles, list) or not profiles:
         raise ValueError("Configure at least one model profile.")
@@ -279,12 +282,15 @@ class SettingsMixin:
             return await notifier.send(protocol="DropLogic notification test", run_id="settings-test",
                                        status="running", step=0, total_steps=0,
                                        detail="Test notification sent from Harness Settings.")
-        if target != "api": raise ValueError("Unknown connection test.")
+        if target not in {"api", "explicit_cache"}: raise ValueError("Unknown connection test.")
         from .config import select_ai_profile
         select_ai_profile(candidate.ai, str(message.get("profile_id") or ""))
         cfg = candidate.ai
         if not cfg.base_url or not cfg.model or not cfg.api_key:
             raise ValueError("Set an API URL, model and key before testing.")
+        if target == "explicit_cache":
+            from .prompt_cache import test_explicit_cache_support
+            return await test_explicit_cache_support(cfg)
         import httpx
         headers = {"Authorization": "Bearer " + cfg.api_key, "Content-Type": "application/json"}
         if cfg.wire_api == "anthropic_messages":

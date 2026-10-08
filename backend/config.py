@@ -80,6 +80,8 @@ class AiProfile:
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     reasoning_context: str | None = None
+    # Responses only. Claude keeps explicit cache_control boundaries.
+    responses_cache_mode: str | None = None
     max_context_tokens: int | None = None
     # Extra OpenAI-compatible request fields used by local runtimes. Qwen3.6
     # uses chat_template_kwargs to enable and preserve its thinking channel.
@@ -111,6 +113,11 @@ class AiConfig:
     # amount of context retained. 130k is the largest practical shared value
     # below the DGX 131,072-token window while leaving gateway/output headroom.
     max_context_tokens: int | None = 130_000
+    # Shared append-only Harness context. Legacy is retained for comparison.
+    context_engine: str = "heap"
+    heap_compact_tokens: int = 100_000
+    # Compatible Responses gateways must explicitly support the new markers.
+    heap_responses_explicit_cache: bool = False
     # Pre-budget cap used while constructing the event snapshot. The complete
     # serialized provider request is checked again against max_context_tokens;
     # that final token budget is authoritative.
@@ -134,6 +141,7 @@ class AiConfig:
     # Responses API: group requests from one run/profile so compatible
     # gateways can route an append-only conversation to the same prompt cache.
     responses_prompt_cache_key_enabled: bool = True
+    responses_cache_mode: str | None = None
     # Supported GPT-5.6/6 Responses models: keep explicit history endpoints
     # before replaceable guides/state. Disable for gateways rejecting the API.
     responses_explicit_cache_enabled: bool = True
@@ -292,6 +300,9 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
                 else AiConfig().max_context_tokens
             ),
             max_context_chars=int(ai_raw.get("max_context_chars", 300_000)),
+            context_engine=str(ai_raw.get("context_engine", "heap")),
+            heap_compact_tokens=int(ai_raw.get("heap_compact_tokens", 100_000)),
+            heap_responses_explicit_cache=bool(ai_raw.get("heap_responses_explicit_cache", False)),
             target_context_chars=int(ai_raw.get("target_context_chars", 40_000)),
             recent_event_target=int(ai_raw.get("recent_event_target", 80)),
             large_event_chars=int(ai_raw.get("large_event_chars", 6_000)),
@@ -307,6 +318,7 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
                 ai_raw.get("responses_prompt_cache_key_enabled", True)
             ),
             responses_explicit_cache_enabled=bool(ai_raw.get("responses_explicit_cache_enabled", True)),
+            responses_cache_mode=ai_raw.get("responses_cache_mode"),
             native_response_compaction_enabled=bool(ai_raw.get("native_response_compaction_enabled", False)),
             native_response_compaction_threshold=int(ai_raw.get("native_response_compaction_threshold", 200_000)),
             pinned_context_files=[
@@ -463,6 +475,7 @@ def parse_ai_profile(raw: dict[str, Any]) -> AiProfile:
         reasoning_effort=raw.get("reasoning_effort"),
         reasoning_summary=raw.get("reasoning_summary"),
         reasoning_context=raw.get("reasoning_context"),
+        responses_cache_mode=raw.get("responses_cache_mode"),
         max_context_tokens=(
             int(raw["max_context_tokens"])
             if raw.get("max_context_tokens") is not None
@@ -576,6 +589,11 @@ def apply_env_overrides(cfg: CockpitConfig) -> None:
     if cfg.ai.anthropic_cache_ttl not in {"5m", "1h"}:
         raise ValueError("anthropic_cache_ttl must be '5m' or '1h'")
     cfg.ai.anthropic_cache_mode = os.environ.get("COCKPIT_AI_ANTHROPIC_CACHE_MODE", cfg.ai.anthropic_cache_mode)
+    cfg.ai.context_engine = os.environ.get("HARNESS_CONTEXT_ENGINE", cfg.ai.context_engine)
+    if cfg.ai.context_engine not in {"heap", "legacy"}:
+        raise ValueError("context_engine must be 'heap' or 'legacy'")
+    if cfg.ai.heap_compact_tokens < 8_000:
+        raise ValueError("heap_compact_tokens must reserve at least 8000 input tokens")
     if cfg.ai.anthropic_cache_mode not in {"static_prefix", "automatic", "explicit"}:
         raise ValueError("anthropic_cache_mode must be 'static_prefix', 'automatic' or 'explicit'")
     cfg.ai.responses_prompt_cache_key_enabled = parse_bool(
@@ -689,6 +707,7 @@ def finalize_ai_profiles(ai: AiConfig) -> None:
                 reasoning_effort=ai.reasoning_effort,
                 reasoning_summary=ai.reasoning_summary,
                 reasoning_context=ai.reasoning_context,
+                responses_cache_mode=ai.responses_cache_mode,
                 max_context_tokens=ai.max_context_tokens,
                 chat_template_kwargs=dict(ai.chat_template_kwargs),
                 api_key=ai.api_key,
@@ -738,6 +757,14 @@ def resolve_ai_profile(profile: AiProfile, fallback: AiConfig) -> None:
     fill_profile_field(profile, "reasoning_effort", fallback.reasoning_effort)
     fill_profile_field(profile, "reasoning_summary", fallback.reasoning_summary)
     fill_profile_field(profile, "reasoning_context", fallback.reasoning_context)
+    if profile.responses_cache_mode is None:
+        # Preserve older explicit settings on other models. GPT-5.6 defaults
+        # to implicit; a per-profile selection always takes precedence.
+        legacy = "explicit" if (fallback.responses_explicit_cache_enabled or fallback.heap_responses_explicit_cache) else "implicit"
+        default = "implicit" if (profile.model or "").startswith("gpt-5.6") else legacy
+        profile.responses_cache_mode = fallback.responses_cache_mode or default
+    if profile.responses_cache_mode not in {"implicit", "explicit"}:
+        raise ValueError("Responses cache mode must be implicit or explicit.")
     if not profile.chat_template_kwargs and fallback.chat_template_kwargs:
         profile.chat_template_kwargs = dict(fallback.chat_template_kwargs)
     if profile.api_key_env and not profile.api_key:
@@ -774,6 +801,7 @@ def select_ai_profile(
     ai.reasoning_effort = profile.reasoning_effort
     ai.reasoning_summary = profile.reasoning_summary
     ai.reasoning_context = profile.reasoning_context
+    ai.responses_cache_mode = profile.responses_cache_mode
     # max_context_tokens is a harness-wide ceiling, not active-profile
     # state. A profile may advertise a tighter model limit, but selecting a
     # profile must never remove or enlarge the common dashboard budget.
@@ -825,6 +853,7 @@ def active_ai_profile_public(ai: AiConfig) -> dict[str, Any]:
         "reasoning_effort": ai.reasoning_effort,
         "reasoning_summary": ai.reasoning_summary,
         "reasoning_context": ai.reasoning_context,
+        "responses_cache_mode": ai.responses_cache_mode,
         "max_context_tokens": ai.max_context_tokens,
         "chat_template_kwargs": dict(ai.chat_template_kwargs),
         "configured": bool(ai.enabled and ai.api_key and ai.base_url and ai.model),
@@ -853,6 +882,7 @@ def ai_profile_public(
         "reasoning_effort": profile.reasoning_effort,
         "reasoning_summary": profile.reasoning_summary,
         "reasoning_context": profile.reasoning_context,
+        "responses_cache_mode": profile.responses_cache_mode,
         "max_context_tokens": min(limits) if limits else None,
         "dashboard_max_context_tokens": dashboard_max_context_tokens,
         "profile_max_context_tokens": profile.max_context_tokens,

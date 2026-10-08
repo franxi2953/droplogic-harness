@@ -155,7 +155,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "as authoritative when it conflicts with memory. "
     "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
     "Provide both at creation or derivation; if either is missing or becomes clearer later, call "
-    "update_droplet_metadata immediately. Derived droplets need their own name and description. "
+    "set_droplet_metadata immediately. Derived droplets need their own name and description. "
     "Names, parent IDs, and verified status are compact CURRENT_STATE fields; retrieve descriptions only "
     "with droplets_summary(droplet_ids=[...]) when a specific droplet needs analysis. "
     "An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
@@ -1011,6 +1011,7 @@ class AiProvider:
             "anthropic_prompt_cache_enabled": self.config.anthropic_prompt_cache_enabled,
             "anthropic_cache_ttl": self.config.anthropic_cache_ttl,
             "anthropic_cache_mode": self.config.anthropic_cache_mode,
+            "responses_cache_mode": self.config.responses_cache_mode,
             "responses_prompt_cache_key_enabled": bool(
                 self.config.responses_prompt_cache_key_enabled
             ),
@@ -1299,6 +1300,13 @@ class AiProvider:
         The retry asks the model to choose; it neither invents a hardware call
         nor replays an earlier one. All transports use the same bounded policy.
         """
+        if getattr(self.config, "context_engine", "legacy") == "heap":
+            from .heap_provider import ask_heap
+            return await ask_heap(self, prompt, events, tools, call_tool, **options)
+        # Legacy is kept independently selectable during HEAP replay validation.
+        options.pop("heap_resources_provider", None)
+        options.pop("heap_required_guides_provider", None)
+        options.pop("heap_events_provider", None)
         retry_events = list(events)
         all_calls: list[dict[str, Any]] = []
         all_reasoning: list[str] = []
@@ -2525,9 +2533,12 @@ class AiProvider:
         on_retry_compact: Callable[[int], Awaitable[None]] | None = None,
         max_attempts: int | None = None,
     ) -> dict[str, Any]:
+        from .prompt_cache import responses_session_headers
+
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
+            **responses_session_headers(payload),
         }
         url = f"{self.config.base_url}/responses"
         attempt_limit = normalized_provider_attempt_limit(max_attempts)
@@ -3268,6 +3279,15 @@ def responses_cache_wire_payload(payload: dict[str, Any]) -> dict[str, Any]:
     wire = deepcopy(payload)
     if (wire.get("prompt_cache_options") or {}).get("mode") != "explicit":
         return wire
+    def has_heap_markers(value):
+        if isinstance(value, dict):
+            return "prompt_cache_breakpoint" in value or any(has_heap_markers(item) for item in value.values())
+        return isinstance(value, list) and any(has_heap_markers(item) for item in value)
+    if has_heap_markers(wire.get("input", [])):
+        # The HEAP engine already selected its saved/current boundaries. Keep
+        # the exact captured request; legacy marker selection must not replace
+        # them or mark a native CURRENT_STATE content block.
+        return wire
     eligible = []
     for item in wire.get("input", []):
         if is_response_guide_message(item) or is_dashboard_current_state_message(item):
@@ -3472,7 +3492,8 @@ def apply_response_context_options(payload: dict[str, Any], config: AiConfig) ->
 
     if uses_chat_completions(config) or uses_anthropic_messages(config):
         return
-    if (config.responses_explicit_cache_enabled
+    from .prompt_cache import prompt_cache_mode
+    if (prompt_cache_mode(config) == "explicit"
             and any(is_dashboard_current_state_message(item) for item in payload.get("input", []) if isinstance(item, dict))
             and re.match(r"^gpt-(?:5\.6(?:[-.]|$)|6(?:[-.]|$))", str(config.model or ""))):
         payload["prompt_cache_options"] = {"mode": "explicit", "ttl": "30m"}

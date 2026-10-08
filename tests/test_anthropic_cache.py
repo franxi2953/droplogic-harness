@@ -330,7 +330,7 @@ class AnthropicCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(complete_transcript(bad))
 
     def provider(self, **kwargs):
-        return AiProvider(AiConfig(model="claude-test", wire_api="anthropic_messages",
+        return AiProvider(AiConfig(context_engine="legacy", model="claude-test", wire_api="anthropic_messages",
                                    api_key="test", base_url="https://example.invalid/v1", **kwargs))
 
     async def exercise(self, *, rounds=4, thinking_size=10, batch=1, budget=122_000, retry=False,
