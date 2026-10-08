@@ -54,7 +54,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_ask_with_tools_redacts_next_guides_from_final_text(self) -> None:
         async def exercise() -> dict:
             provider = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-5.6-terra",
                     api_key="test-key",
@@ -239,7 +239,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         )
 
     def test_profile_token_budget_counts_tool_schemas_and_bounds_initial_request(self) -> None:
-        config = AiConfig(max_context_tokens=10_000)
+        config = AiConfig(context_engine="legacy", max_context_tokens=10_000)
         payload = {
             "model": "dgx-auto",
             "messages": [
@@ -274,7 +274,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertIn("User request:\ndo the work", payload["messages"][-1]["content"])
 
     def test_global_budget_compacts_responses_and_anthropic_payloads(self) -> None:
-        config = AiConfig(max_context_tokens=10_000)
+        config = AiConfig(context_engine="legacy", max_context_tokens=10_000)
         current = current_state_message({"section": "CURRENT_STATE", "system_loaded": True})
         history = historical_context_message(
             {
@@ -324,7 +324,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
             self.assertEqual(details["scope"], "global_context_budget")
 
     def test_context_estimator_calibrates_from_returned_input_usage(self) -> None:
-        provider = AiProvider(AiConfig(active_profile="dgx", max_context_tokens=100_000))
+        provider = AiProvider(AiConfig(context_engine="legacy", active_profile="dgx", max_context_tokens=100_000))
         payload = {"model": "dgx-auto", "messages": [{"role": "user", "content": "x" * 9_900}]}
         metrics = {"input_tokens": 7_500}
 
@@ -339,7 +339,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         )
 
     def test_context_estimator_requires_repeated_evidence_and_rises_gradually(self) -> None:
-        provider = AiProvider(AiConfig(active_profile="codex", max_context_tokens=122_000))
+        provider = AiProvider(AiConfig(context_engine="legacy", active_profile="codex", max_context_tokens=122_000))
         payload = {"messages": [{"role": "user", "content": "x" * 54_900}]}
 
         ratios = []
@@ -355,7 +355,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertEqual(metrics["previous_context_estimator_chars_per_token"], round(ratios[-2], 4))
 
     def test_context_estimator_ignores_one_high_outlier_and_moves_down_for_safety(self) -> None:
-        provider = AiProvider(AiConfig(active_profile="codex"))
+        provider = AiProvider(AiConfig(context_engine="legacy", active_profile="codex"))
         high_payload = {"messages": [{"role": "user", "content": "x" * 59_900}]}
         provider.annotate_and_calibrate_context_metrics({"input_tokens": 10_000}, high_payload)
         self.assertEqual(provider.context_chars_per_token(), 2.0)
@@ -365,7 +365,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertLess(provider.context_chars_per_token(), 2.0)
 
     def test_context_estimator_does_not_learn_from_base64_images(self) -> None:
-        provider = AiProvider(AiConfig(active_profile="codex"))
+        provider = AiProvider(AiConfig(context_engine="legacy", active_profile="codex"))
         payload = {
             "input": [{
                 "role": "user",
@@ -394,7 +394,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertLess(model_context_budget_chars(payload, 4.0), 25_000)
 
     def test_context_budget_keeps_compact_one_shot_image(self) -> None:
-        config = AiConfig(active_profile="codex", max_context_tokens=20_000)
+        config = AiConfig(context_engine="legacy", active_profile="codex", max_context_tokens=20_000)
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "x" * 2_000,
@@ -409,7 +409,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertIn("data:image/jpeg;base64,", payload["input"][0]["content"][0]["image_url"])
 
     def test_calibrated_budget_avoids_early_compaction_but_keeps_hard_limit(self) -> None:
-        provider = AiProvider(AiConfig(active_profile="codex", max_context_tokens=122_000))
+        provider = AiProvider(AiConfig(context_engine="legacy", active_profile="codex", max_context_tokens=122_000))
         calibration_payload = {"messages": [{"role": "user", "content": "x" * 54_900}]}
         for _index in range(5):
             provider.annotate_and_calibrate_context_metrics(
@@ -439,7 +439,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
     def test_turn_guides_and_current_state_are_a_replaceable_suffix_for_all_transports(self) -> None:
         async def exercise(transport: str) -> list[dict]:
-            provider = AiProvider(AiConfig(
+            provider = AiProvider(AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="test-model",
                 api_key="test-key",
@@ -649,7 +649,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_chat_tool_round_replaces_current_state_after_tool_result(self) -> None:
         async def exercise() -> list[dict]:
             provider = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="dgx-auto",
                     api_key="test-key",
@@ -712,7 +712,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_goal_completion_stops_chat_tool_loop_without_followup_model_call(self) -> None:
         async def exercise() -> tuple[dict, list[dict]]:
             provider = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="dgx-auto",
                     api_key="test-key",
@@ -775,7 +775,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_unlimited_tool_rounds_continue_past_former_default_cap(self) -> None:
         async def exercise() -> tuple[dict, list[dict]]:
             provider = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="dgx-auto",
                     api_key="test-key",
@@ -878,7 +878,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
     def test_chat_tool_loop_emits_and_replays_reasoning_content(self) -> None:
         async def exercise() -> tuple[dict, list[dict], list[tuple[str, int]]]:
-            config = AiConfig(
+            config = AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="openai/gpt-oss-120b",
                 api_key="test-key",
@@ -981,7 +981,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         self.assertTrue(requests[1]["messages"][-1]["content"].startswith("CURRENT_STATE"))
 
     def test_native_response_compaction_is_transport_specific(self) -> None:
-        responses_config = AiConfig(
+        responses_config = AiConfig(context_engine="legacy",
             wire_api="responses",
             native_response_compaction_enabled=True,
             native_response_compaction_threshold=180_000,
@@ -994,7 +994,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         )
         self.assertEqual(context_compaction_strategy(responses_config), "dashboard+native_responses")
 
-        claude_config = AiConfig(
+        claude_config = AiConfig(context_engine="legacy",
             wire_api="anthropic_messages",
             native_response_compaction_enabled=True,
         )
@@ -1130,7 +1130,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_responses_followup_metrics_keep_full_context_capture_reference(self) -> None:
         async def exercise() -> list[dict]:
             provider = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-5.6-terra",
                     api_key="test-key",
@@ -1205,7 +1205,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
 
     def test_response_context_replays_opaque_items_on_the_next_dashboard_prompt(self) -> None:
         async def exercise() -> tuple[list[dict], str | None]:
-            config = AiConfig(
+            config = AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="gpt-5.6-terra",
                 api_key="test-key",

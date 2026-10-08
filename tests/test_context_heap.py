@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx  # load the real transport before older tests install optional stubs
+
+from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, count_input_images
+from backend.config import AiConfig
+from backend.context_heap import HeapSession, resource_hash
+from backend.context_stack import build_context_stack, resolve_entry, token_estimate
+from backend.heap_provider import add_cache_boundaries, checkpoint_batches, checkpoint_evidence, decode_anthropic_stream, decode_chat_stream, import_event_delta, prepare_responses_cache_blocks, text_wire, validate_checkpoint_response
+from backend.heap_provider import refresh_system_goal
+
+
+TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet positions.',
+        'inputSchema': {'type': 'object', 'properties': {'frame_idx': {'type': 'integer'}}, 'required': ['frame_idx'], 'additionalProperties': False}}
+
+
+class StackTests(unittest.TestCase):
+    def test_heap_goal_update_replaces_system_slot(self):
+        session = type('Session', (), {'system': 'Harness rules\n\nINITIAL_OBJECTIVE (later user updates supersede it):\nOld goal'})()
+        self.assertTrue(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'active', 'objective': 'New goal'}}))
+        self.assertEqual(session.system, 'Harness rules\n\nACTIVE_GOAL (full objective and completion criteria):\nNew goal')
+        self.assertFalse(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'active', 'objective': 'New goal'}}))
+        self.assertTrue(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'none'}}))
+        self.assertEqual(session.system, 'Harness rules')
+
+    def test_responses_explicit_cache_marks_previous_and_new_tool_result_boundaries(self):
+        config = AiConfig(heap_responses_explicit_cache=True)
+        payload = {'model': 'gpt-test', 'input': [
+            {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Stable Harness instructions'}]},
+            {'type': 'function_call', 'call_id': 'c1', 'name': 'search_tools', 'arguments': '{}'},
+            {'type': 'function_call_output', 'call_id': 'c1', 'output': json.dumps({'schemas': [TOOL]})},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'CURRENT_STATE\n{"x":1}'}]},
+        ]}
+        prepare_responses_cache_blocks(payload)
+        first = build_context_stack(payload)
+        add_cache_boundaries(payload, 'responses', first, config)
+        self.assertIn('prompt_cache_breakpoint', payload['input'][2]['output'][0])
+        prior = build_context_stack(payload)
+        payload['input'].insert(-1, {'type': 'function_call', 'call_id': 'c2', 'name': 'call_tool', 'arguments': '{}'})
+        payload['input'].insert(-1, {'type': 'function_call_output', 'call_id': 'c2', 'output': '{"verified":false}'})
+        payload['input'][-1]['content'][0]['text'] = 'CURRENT_STATE\n{"x":2}'
+        prepare_responses_cache_blocks(payload)
+        manifest = build_context_stack(payload, prior)
+        self.assertEqual(manifest['prefix']['entries'], 3)
+        add_cache_boundaries(payload, 'responses', manifest, config)
+        self.assertIn('prompt_cache_breakpoint', payload['input'][4]['output'][0])
+        self.assertNotIn('prompt_cache_breakpoint', payload['input'][-1]['content'][0])
+        self.assertEqual(payload['prompt_cache_options']['mode'], 'explicit')
+
+    def test_real_order_prefix_stops_at_state_and_all_values_resolve(self):
+        first = {'model': 'test', 'tools': [TOOL], 'system': [{'type': 'text', 'text': 'Permanent Harness instructions'}],
+                 'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 'Past evidence'}, {'type': 'text', 'text': 'CURRENT_STATE\n{"x":1}'}]}]}
+        old = build_context_stack(first)
+        second = deepcopy(first)
+        second['messages'][0]['content'][-1]['text'] = 'CURRENT_STATE\n{"x":2}'
+        current = build_context_stack(second, old)
+        self.assertEqual([e['region'] for e in current['entries']], ['tools', 'system', 'messages_heap', 'messages_suffix'])
+        self.assertEqual(current['prefix']['entries'], 3)
+        self.assertTrue(current['entries'][2]['unchanged'])
+        self.assertFalse(current['entries'][3]['unchanged'])
+        for entry in current['entries']:
+            self.assertIsNotNone(resolve_entry(second, entry))
+
+    def test_cache_markers_are_not_prompt_changes_but_model_settings_are(self):
+        payload = {'model': 'a', 'system': [{'type': 'text', 'text': 'same'}], 'messages': []}
+        first = build_context_stack(payload)
+        payload['system'][0]['cache_control'] = {'type': 'ephemeral'}
+        self.assertEqual(build_context_stack(payload, first)['prefix']['entries'], 1)
+        payload['model'] = 'b'
+        self.assertEqual(build_context_stack(payload, first)['prefix']['entries'], 0)
+
+    def test_discovery_result_is_schema_and_native_tool_pair_is_preserved(self):
+        payload = {'model': 'test', 'input': [{'type': 'function_call', 'name': 'search_tools', 'call_id': 'c1', 'arguments': '{}'},
+                   {'type': 'function_call_output', 'call_id': 'c1', 'output': json.dumps({'schemas': [TOOL]})}]}
+        manifest = build_context_stack(payload)
+        self.assertEqual([e['category'] for e in manifest['entries']], ['tool_call', 'tool_schema'])
+        self.assertEqual(resolve_entry(payload, manifest['entries'][1])['call_id'], 'c1')
+
+    def test_active_goal_is_a_replaceable_system_slot(self):
+        payload = {
+            'model': 'test',
+            'instructions': 'Permanent Harness instructions\n\n'
+                            'ACTIVE_GOAL (full objective and completion criteria):\nGoal A',
+            'input': [{'role': 'user', 'content': 'CURRENT_STATE\n{"x":1}'}],
+        }
+        manifest = build_context_stack(payload)
+        goals = [entry for entry in manifest['entries'] if entry['category'] == 'objective']
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0]['region'], 'system')
+        self.assertEqual(resolve_entry(payload, goals[0]).strip().endswith('Goal A'), True)
+
+        updated = deepcopy(payload)
+        updated['instructions'] = updated['instructions'].replace('Goal A', 'Goal B')
+        next_manifest = build_context_stack(updated, manifest)
+        self.assertGreaterEqual(next_manifest['prefix']['entries'], 1)
+        self.assertNotEqual(next_manifest['entries'][1]['hash'], manifest['entries'][1]['hash'])
+
+
+class HeapTests(unittest.TestCase):
+    def test_external_events_append_once_and_native_agent_results_do_not_duplicate(self):
+        session = HeapSession({'model': 'test'})
+        events = [{'type': 'agent_prompt', 'prompt': 'Start'},
+                  {'type': 'mcp_tool_result', 'via': 'ui', 'tool': 'verify_droplets', 'result': {'verified': False}}]
+        import_event_delta(session, events, 'responses', 'Start', initial=True)
+        self.assertEqual(len(session.entries), 1)
+        events.extend([{'type': 'mcp_tool_result', 'via': 'agent', 'result': {'native': 'already saved'}},
+                       {'type': 'goal_updated', 'objective': 'Keep C4 intact'},
+                       {'type': 'dashboard_event_wakeup_triggered', 'event': {'verified': None}}])
+        import_event_delta(session, events, 'responses', 'Continue')
+        self.assertEqual(len(session.entries), 3)
+        self.assertNotIn('already saved', json.dumps(session.entries))
+        import_event_delta(session, events, 'responses', 'Continue')
+        self.assertEqual(len(session.entries), 3)
+        self.assertEqual(session.event_cursor, len(events))
+        self.assertIn('Keep C4 intact', json.dumps(session.entries))
+
+    def test_checkpoint_omits_opaque_state_but_preserves_accessible_evidence(self):
+        original = {'summary': [{'text': 'Verification failed.'}], 'encrypted_content': 'opaque-encrypted',
+                    'blocks': [{'type': 'thinking', 'thinking': 'Inspect frame 2.', 'signature': 'opaque-signature'},
+                               {'type': 'redacted_thinking', 'data': 'opaque-redacted'}]}
+        evidence = checkpoint_evidence(original)
+        self.assertNotIn('opaque-', json.dumps(evidence))
+        self.assertIn('Verification failed', json.dumps(evidence))
+        self.assertIn('Inspect frame 2', json.dumps(evidence))
+        self.assertEqual(original['encrypted_content'], 'opaque-encrypted')
+
+    def test_repeat_discovery_keeps_one_schema_and_score_in_host(self):
+        session = HeapSession({'model': 'test'})
+        result, keys = session.search({'verify_droplets': TOOL}, {'query': 'verify'})
+        session.add('tool_schema', text_wire('responses', json.dumps(result)), resource='|'.join(keys))
+        again, repeated = session.search({'verify_droplets': TOOL}, {'query': 'verify'})
+        self.assertEqual(again['schemas'], [])
+        self.assertTrue(again['loaded'][0]['already_loaded'])
+        self.assertEqual(repeated, keys)
+        self.assertEqual(session.resources[keys[0]]['score'], 2)
+
+    def test_compaction_preserves_pairs_recent_evidence_and_stable_base(self):
+        session = HeapSession({'model': 'test'})
+        key, _ = session.register('harness_guide', 'guide.md', 'Important guide')
+        session.base = [key]
+        schema, _ = session.register('tool_schema', TOOL['name'], TOOL)
+        session.add('tool_schema', text_wire('responses', 'schema'), group='r0', resource=schema)
+        for i in range(10):
+            group = f'r{i}'
+            session.add('tool_call', [{'type': 'function_call', 'name': 'verify_droplets', 'call_id': f'c{i}', 'arguments': '{}'}], group=group)
+            session.add('tool_response', [{'type': 'function_call_output', 'call_id': f'c{i}', 'output': f'evidence-{i}'}], group=group, resource=schema)
+        candidate = session.compaction_candidate(recent_rounds=5)
+        self.assertEqual(candidate['base'], [key, schema])
+        session.commit_compaction(candidate, 'Earlier verification results are confirmed; preserve reference to the evidence log.')
+        self.assertEqual(session.base, [key, schema])
+        self.assertEqual(len(session.entries), 10)
+        for call, result in zip(session.entries[::2], session.entries[1::2]):
+            self.assertEqual(call['wire'][0]['call_id'], result['wire'][0]['call_id'])
+        self.assertIn('evidence-9', json.dumps(session.entries))
+        self.assertIn(schema, session.resources)
+        self.assertIn('Verify physical droplet positions.', json.dumps(session.context_items(lambda text: text_wire('responses', text))))
+
+    def test_required_guide_survives_budget_and_recent_definition_is_not_duplicated(self):
+        session = HeapSession({'model': 'test'})
+        required, _ = session.register('harness_guide', 'required.md', 'hardware constraint')
+        recent, _ = session.register('tool_schema', TOOL['name'], TOOL)
+        session.add('harness_guide', text_wire('responses', 'hardware constraint'), resource=required)
+        for i in range(8):
+            session.add('assistant_message', text_wire('responses', f'observation-{i}'), group=f'r{i}')
+        session.add('tool_schema', text_wire('responses', json.dumps(TOOL)), resource=recent, group='r7')
+        candidate = session.compaction_candidate(guide_budget=0, schema_budget=0, required_resources={required})
+        self.assertEqual(candidate['base'], [required])
+        session.commit_compaction(candidate, 'Confirmed previous observations.')
+        self.assertIn(recent, session.active_resource_keys())
+        self.assertNotIn(recent, session.base)
+
+    def test_oversized_checkpoint_evidence_is_covered_and_incomplete_response_rejected(self):
+        entry = {'entry_id': 'e1', 'wire': [{'output': '中文 evidence "quoted" \\path ' * 1600}]}
+        batches = checkpoint_batches([entry], 1200)
+        parts = [part for batch in batches for part in batch]
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(all(token_estimate(batch) <= 1200 for batch in batches))
+        self.assertEqual(''.join(part['serialized_entry_fragment'] for part in parts),
+                         json.dumps(entry, ensure_ascii=False, separators=(',', ':'), sort_keys=True))
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            validate_checkpoint_response({'status': 'incomplete'}, 'responses')
+
+    def test_pending_calls_stop_restart_and_failed_compaction_is_atomic(self):
+        session = HeapSession({'model': 'test'})
+        session.pending = ['hardware-c1']
+        with self.assertRaisesRegex(RuntimeError, 'pending'):
+            session.commit_compaction({'base': [], 'recent': []}, 'summary')
+        self.assertEqual(session.epoch, 0)
+
+    def test_resource_survivors_are_not_reordered_by_score(self):
+        session = HeapSession({'model': 'test'})
+        a, _ = session.register('harness_guide', 'a', 'A')
+        b, _ = session.register('harness_guide', 'b', 'B')
+        session.base = [a, b]
+        session.resources[b]['score'] = 100
+        for i in range(8):
+            session.add('assistant_message', text_wire('responses', f'observation-{i}'), group=f'r{i}')
+        candidate = session.compaction_candidate()
+        self.assertEqual(candidate['base'], [a, b])
+
+
+class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_replay_preserves_evidence_and_prefix_across_three_transports(self):
+        for transport in ('responses', 'anthropic_messages', 'chat_completions'):
+            with self.subTest(transport=transport):
+                await self.long_replay(transport)
+
+    async def long_replay(self, transport):
+        provider = AiProvider(AiConfig(context_engine='heap', model='replay-model', wire_api=transport,
+            api_key='test', base_url='https://example.invalid/v1', heap_compact_tokens=12000))
+        completed, captures, compacted = [], [], []
+        guide = 'Hardware constraint: never repeat an unconfirmed mutation. ' * 30
+        state = {'CURRENT_STATE_ESSENTIAL': {'frame_idx': -1}, 'PENDING_OBJECTIVE': {'status': 'request'}}
+
+        def result_data(text='', name=None, args=None, call_id=None):
+            if transport == 'responses':
+                output = [{'type': 'function_call', 'name': name, 'call_id': call_id, 'arguments': json.dumps(args)}] if name else [
+                    {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
+                return {'output': output, 'usage': {}}
+            if transport == 'anthropic_messages':
+                blocks = [{'type': 'thinking', 'thinking': 'Inspect actual evidence.', 'signature': 'valid-signature'},
+                          {'type': 'tool_use', 'id': call_id, 'name': name, 'input': args}] if name else [{'type': 'text', 'text': text}]
+                return {'content': blocks, 'usage': {}}
+            message = {'role': 'assistant', 'content': text, 'reasoning_content': 'Inspect actual evidence.'}
+            if name:
+                message['tool_calls'] = [{'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]
+            return {'choices': [{'message': message}], 'usage': {}}
+
+        async def fake_post(payload, **_):
+            serialized = json.dumps(payload)
+            key = 'input' if transport == 'responses' else 'messages'
+            first = payload[key][0]
+            content = first.get('content')
+            prompt_text = content if isinstance(content, str) else content[0]['text'] if isinstance(content, list) else ''
+            if prompt_text.startswith('Produce a factual checkpoint'):
+                evidence = json.loads(prompt_text.split('\n', 1)[1])
+                prior = json.loads(evidence['previous_checkpoint']) if evidence['previous_checkpoint'] else {'observed': {}, 'constraint': 'never repeat an unconfirmed mutation'}
+                for entry in evidence['history']:
+                    for item in entry['wire']:
+                        outputs = [item['output']] if item.get('type') == 'function_call_output' else [item['content']] if item.get('role') == 'tool' else [
+                            b['content'] for b in item.get('content', []) if isinstance(b, dict) and b.get('type') == 'tool_result'] if isinstance(item.get('content'), list) else []
+                        for output in outputs:
+                            result = json.loads(output)
+                            if 'frame_idx' in result:
+                                prior['observed'][str(result['frame_idx'])] = {'verified': result['verified'], 'evidence_ref': result['evidence_ref']}
+                return result_data(json.dumps(prior))
+            captures.append(deepcopy(payload))
+            # Every request must contain all outcomes: retired ones in the
+            # checkpoint and recent ones as full native responses.
+            observed = {}
+            for item in payload[key]:
+                content = item.get('content')
+                strings = [content] if isinstance(content, str) else [b.get('text') or b.get('content') for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                if item.get('type') == 'function_call_output':
+                    output = item['output']
+                    strings.extend([b.get('text') for b in output if isinstance(b, dict)] if isinstance(output, list) else [output])
+                for value in strings:
+                    if not isinstance(value, str):
+                        continue
+                    if value.startswith('HEAP_CHECKPOINT'):
+                        observed.update(json.loads(value.split('\n', 1)[1])['observed'])
+                    elif value.startswith('{'):
+                        result = json.loads(value)
+                        if 'frame_idx' in result:
+                            observed[str(result['frame_idx'])] = {'verified': result['verified'], 'evidence_ref': result['evidence_ref']}
+            for index in completed:
+                self.assertIn(f'frame-{index}.jpg', serialized)
+                self.assertEqual(observed[str(index)], {'verified': [True, False, None][index % 3], 'evidence_ref': f'frame-{index}.jpg'})
+            if completed:
+                last = completed[-1]
+                self.assertIn(f'"frame_idx": {last}', serialized.replace('\\"', '"').replace(':', ': ').replace(':  ', ': '))
+            if not completed and len(captures) == 1:
+                return result_data(name='search_tools', args={'query': TOOL['name']}, call_id='search')
+            if len(completed) == 120:
+                return result_data('All 120 actual results have been inspected, including failed and unchecked verifications.')
+            return result_data(name='call_tool', args={'name': TOOL['name'], 'arguments': {'frame_idx': len(completed)}}, call_id=f'call-{len(completed)}')
+
+        async def call(name, args):
+            index = args['frame_idx']
+            self.assertEqual(index, len(completed))
+            completed.append(index); state['CURRENT_STATE_ESSENTIAL']['frame_idx'] = index
+            return {'ok': True, 'frame_idx': index, 'verified': [True, False, None][index % 3],
+                    'attempts': [False, None, True], 'position': [index, 2], 'evidence_ref': f'frame-{index}.jpg',
+                    'detail': 'Observed geometry and measurement evidence. ' * 60}
+
+        async def compaction(details):
+            compacted.append(details)
+
+        async def stream(_provider, payload, on_retry=None):
+            return await fake_post(payload)
+
+        provider._post_response = fake_post
+        with tempfile.TemporaryDirectory() as directory, patch('backend.heap_provider.post_claude_stream', stream), patch('backend.heap_provider.post_chat_stream', stream):
+            path = Path(directory)/'session.json'
+            await provider.ask_with_tools('Inspect each verification without repeating actions.', [], [TOOL], call,
+                response_session_key='long-replay', response_session_path=path,
+                current_state_provider=lambda: deepcopy(state),
+                heap_resources_provider=lambda: {'revision': len(completed), 'guides': [{'path': 'agent-guide/safety.md', 'text': guide}], 'memory': 'Confirmed operator constraint.'},
+                on_context_compacted=compaction)
+            saved = json.loads(path.with_suffix('.heap.json').read_text())
+            self.assertGreaterEqual(saved['epoch'], 3)
+            self.assertGreaterEqual(len(compacted), 3)
+            self.assertEqual(saved['pending'], [])
+            self.assertEqual(len(completed), 120)
+            self.assertEqual(sum(1 for key in saved['base'] if key.startswith('harness_guide:')), 1)
+            self.assertEqual(sum(1 for key in saved['base'] if key.startswith('tool_schema:')), 1)
+            self.assertEqual(sum(1 for key in saved['base'] if key.startswith('memory:')), 1)
+            previous = None
+            resets = 0
+            for payload in captures:
+                manifest = build_context_stack(payload, previous)
+                self.assertEqual(manifest['entries'][-1]['category'], 'current_state')
+                if previous:
+                    self.assertGreater(manifest['prefix']['entries'], 0)
+                    if manifest['prefix']['tokens_estimate'] < previous['prefix']['tokens_estimate']:
+                        resets += 1
+                previous = manifest
+            self.assertGreaterEqual(resets, 3)
+
+    async def exercise(self, transport):
+        config = AiConfig(context_engine='heap', model='test-model', wire_api=transport, api_key='test', base_url='https://example.invalid/v1')
+        provider = AiProvider(config)
+        requests, captures = [], []
+        state = {'CURRENT_STATE_ESSENTIAL': {'position': [0, 0]}, 'PENDING_OBJECTIVE': {'status': 'request'}, 'ACTIVE_EVENT_WAITS': {'count': 0}}
+        responses = [
+            ('search_tools', {'query': 'verify_droplets'}, 'c1'),
+            ('call_tool', {'name': 'verify_droplets', 'arguments': {'frame_idx': 2}}, 'c2'),
+            (None, {}, None),
+        ]
+
+        async def fake_post(payload, **_options):
+            requests.append(deepcopy(payload))
+            name, args, call_id = responses.pop(0)
+            if transport == 'responses':
+                output = [{'type': 'function_call', 'name': name, 'call_id': call_id, 'arguments': json.dumps(args)}] if name else [
+                    {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Verified from the actual result.'}]}]
+                return {'output': output, 'usage': {'input_tokens': 2000, 'output_tokens': 20, 'input_tokens_details': {'cached_tokens': 1500}}}
+            if transport == 'chat_completions':
+                message = {'role': 'assistant', 'content': '' if name else 'Verified from the actual result.'}
+                if name:
+                    message['tool_calls'] = [{'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]
+                return {'choices': [{'message': message}], 'usage': {'prompt_tokens': 2000, 'completion_tokens': 20}}
+            return {'content': [{'type': 'tool_use', 'id': call_id, 'name': name, 'input': args}] if name else [{'type': 'text', 'text': 'Verified from the actual result.'}],
+                    'usage': {'input_tokens': 400, 'cache_read_input_tokens': 1500, 'output_tokens': 20}}
+
+        async def capture(payload, metadata):
+            captures.append((deepcopy(payload), deepcopy(metadata)))
+            return {'artifact_path': f'round-{len(captures)}.json'}
+
+        async def call(name, arguments):
+            self.assertEqual((name, arguments), ('verify_droplets', {'frame_idx': 2}))
+            state['CURRENT_STATE_ESSENTIAL']['position'] = [2, 3]
+            return {'ok': True, 'verified': None, 'attempts': [False, None, True], 'position': [2, 3], 'evidence_ref': 'frame-2.jpg',
+                    MODEL_ATTACHMENTS_KEY: [{'type': 'input_image', 'base64': 'AAAA', 'mime_type': 'image/png', 'artifact': {'path': 'frame-2.jpg'}}]}
+
+        provider._post_response = fake_post
+        provider._post_chat_completion = fake_post
+        async def fake_chat_stream(_provider, payload, on_retry=None):
+            return await fake_post(payload)
+        async def fake_claude_stream(_provider, payload, on_retry=None):
+            return await fake_post(payload)
+        with tempfile.TemporaryDirectory() as directory, patch('backend.heap_provider.post_claude_stream', fake_claude_stream), patch('backend.heap_provider.post_chat_stream', fake_chat_stream):
+            options = {'response_session_path': Path(directory)/'session.json', 'response_session_key': 'run:test',
+                       'current_state_provider': lambda: deepcopy(state), 'on_context_capture': capture}
+            result = await provider.ask_with_tools('Verify droplets.', [], [TOOL], call, **options)
+            self.assertEqual(result['tool_calls'][-1]['result']['attempts'], [False, None, True])
+            self.assertIn('actual result', result['text'])
+            self.assertEqual(len(requests), 3)
+            initial_tools = requests[0]['tools']
+            for request in requests:
+                self.assertEqual(without_controls(request['tools']), without_controls(initial_tools))
+                self.assertNotIn('verify_droplets', [t.get('name') or t.get('function', {}).get('name') for t in request['tools']])
+            request_text = json.dumps(requests[-1])
+            self.assertIn('frame-2.jpg', request_text)
+            self.assertEqual(count_input_images(requests[-1]), 1)
+            self.assertNotIn(MODEL_ATTACHMENTS_KEY, request_text)
+            manifest = build_context_stack(requests[-1], hints=captures[-1][1]['stack_hints'])
+            self.assertEqual(sum(e['category'] == 'image' for e in manifest['entries']), 1)
+            self.assertEqual(sum(e['category'] == 'artifact' for e in manifest['entries']), 1)
+            for entry in manifest['entries']:
+                if entry['category'] != 'image':
+                    self.assertNotIn('AAAA', json.dumps(resolve_entry(requests[-1], entry)))
+            self.assertIn('"category": "tool_schema"', json.dumps(captures[1][1]))
+            self.assertNotIn('_forced_compaction', request_text)
+            saved = json.loads((Path(directory)/'session.heap.json').read_text())
+            self.assertEqual(saved['pending'], [])
+            self.assertEqual(len([e for e in saved['entries'] if e['category'] == 'tool_schema']), 1)
+            # A later conversation turn reuses saved evidence and SYSTEM while
+            # appending the correction rather than editing the initial goal.
+            responses.append((None, {}, None))
+            await provider.ask_with_tools('Now inspect the evidence only.', [], [TOOL], call, **options)
+            self.assertIn('frame-2.jpg', json.dumps(requests[-1]))
+            self.assertIn('Now inspect the evidence only.', json.dumps(requests[-1]))
+
+    async def test_responses(self):
+        await self.exercise('responses')
+
+    async def test_chat_local(self):
+        await self.exercise('chat_completions')
+
+    async def test_anthropic(self):
+        await self.exercise('anthropic_messages')
+
+    async def test_guide_gate_bad_arguments_and_terminal_batch_do_not_execute_extra_actions(self):
+        read = {'name': 'read_context_file', 'inputSchema': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}
+        complete = {'name': 'dashboard_complete_goal', 'description': 'Complete the objective with evidence.', 'inputSchema': {'type': 'object'}}
+        provider = AiProvider(AiConfig(context_engine='heap', model='test', api_key='test'))
+        requests, executed = [], []
+        planned = [
+            [('call_tool', ['invalid'])],
+            [('search_tools', {'query': 'verify_droplets'})],
+            [('call_tool', {'name': 'verify_droplets', 'arguments': {'frame_idx': 2}})],
+            [('read_context_file', {'path': 'agent-guide/safety.md'})],
+            [('call_tool', {'name': 'verify_droplets', 'arguments': {'frame_idx': 2}})],
+            [('search_tools', {'query': 'dashboard_complete_goal'})],
+            [('call_tool', {'name': 'dashboard_complete_goal', 'arguments': {}}),
+             ('read_context_file', {'path': 'must-not-run.md'})],
+        ]
+        async def post(payload, **_):
+            index = len(requests)
+            requests.append(deepcopy(payload))
+            return {'output': [{'type': 'function_call', 'name': name, 'call_id': f'c{index}-{i}', 'arguments': json.dumps(args)}
+                               for i, (name, args) in enumerate(planned[index])], 'usage': {}}
+        async def call(name, args):
+            executed.append((name, args))
+            if name == 'read_context_file':
+                return {'ok': True, 'path': args['path'], 'content': 'Never move an unverified droplet.'}
+            if name == 'dashboard_complete_goal':
+                return {'ok': True, 'status': 'complete'}
+            return {'ok': True, 'verified': False, 'attempts': [False, None, True], 'position': [2, 3]}
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'session.json'
+            result = await provider.ask_with_tools('Verify, then finish.', [], [TOOL, read, complete], call,
+                response_session_path=path, current_state_provider=lambda: {'PENDING_OBJECTIVE': {'status': 'active'}},
+                heap_required_guides_provider=lambda name, args: ['agent-guide/safety.md'] if name == 'verify_droplets' else [])
+            self.assertEqual([name for name, _ in executed], ['read_context_file', 'verify_droplets', 'dashboard_complete_goal'])
+            self.assertIn('harness_guides_required', json.dumps(requests[3]))
+            self.assertIn('Never move an unverified droplet', json.dumps(requests[4]))
+            self.assertTrue(result['tool_calls'][0]['result']['not_executed'])
+            self.assertEqual(result['tool_calls'][-1]['result']['reason'], 'goal_completed')
+            self.assertEqual(json.loads(path.with_suffix('.heap.json').read_text())['pending'], [])
+
+    async def test_changed_catalog_schema_requires_discovery_before_reexecution(self):
+        provider = AiProvider(AiConfig(context_engine='heap', model='test', api_key='test'))
+        requests, executed = [], []
+        planned = [('search_tools', {'query': 'verify_droplets'}), (None, {}),
+                   ('call_tool', {'name': 'verify_droplets', 'arguments': {'frame_idx': 2}}),
+                   ('search_tools', {'query': 'verify_droplets'}),
+                   ('call_tool', {'name': 'verify_droplets', 'arguments': {'frame_idx': 2}}), (None, {})]
+        async def post(payload, **_):
+            name, args = planned[len(requests)]
+            requests.append(deepcopy(payload))
+            return {'output': [{'type': 'function_call', 'name': name, 'call_id': f'c{len(requests)}', 'arguments': json.dumps(args)}]
+                    if name else [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Done.'}]}], 'usage': {}}
+        async def call(name, args):
+            executed.append((name, args)); return {'ok': True}
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            options = {'response_session_path': Path(directory)/'session.json'}
+            await provider.ask_with_tools('Discover.', [], [TOOL], call, **options)
+            updated = deepcopy(TOOL)
+            updated['inputSchema']['properties']['frame_idx']['minimum'] = 0
+            result = await provider.ask_with_tools('Execute.', [], [updated], call, **options)
+            self.assertEqual(len(executed), 1)
+            self.assertIn('schema is not loaded', result['tool_calls'][0]['result']['error'])
+            self.assertIn('minimum', json.dumps(requests[4]))
+
+    async def test_anthropic_stream_keeps_signature_tool_args_and_usage(self):
+        events = [
+            {'type': 'message_start', 'message': {'usage': {'input_tokens': 10, 'cache_read_input_tokens': 30}}},
+            {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Check evidence'}},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'opaque-signature'}},
+            {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'tool_use', 'id': 'c1', 'name': 'stop_plan', 'input': {}}},
+            {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}},
+            {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 20}},
+            {'type': 'message_stop'},
+        ]
+        async def lines():
+            for event in events:
+                yield 'data: ' + json.dumps(event)
+        result = await decode_anthropic_stream(lines())
+        self.assertEqual(result['content'][0]['signature'], 'opaque-signature')
+        self.assertEqual(result['content'][1]['input'], {})
+        self.assertEqual(result['usage'], {'input_tokens': 10, 'cache_read_input_tokens': 30, 'output_tokens': 20})
+
+    async def test_local_stream_reassembles_tool_args_reasoning_and_cache_usage(self):
+        chunks = [
+            {'choices': [{'delta': {'reasoning_content': 'Check the result. '}}]},
+            {'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'function': {'name': 'call_tool', 'arguments': '{"name":"verify_droplets",'}}]}}]},
+            {'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '"arguments":{"frame_idx":2}}'}}]}, 'finish_reason': 'tool_calls'}]},
+            {'choices': [], 'usage': {'prompt_tokens': 100, 'prompt_tokens_details': {'cached_tokens': 80}}},
+        ]
+        async def lines():
+            for chunk in chunks:
+                yield 'data: ' + json.dumps(chunk)
+            yield 'data: [DONE]'
+        data = await decode_chat_stream(lines())
+        message = data['choices'][0]['message']
+        self.assertEqual(json.loads(message['tool_calls'][0]['function']['arguments'])['arguments'], {'frame_idx': 2})
+        self.assertIn('Check the result', message['reasoning_content'])
+        self.assertEqual(data['usage']['prompt_tokens_details']['cached_tokens'], 80)
+        self.assertEqual(data['choices'][0]['finish_reason'], 'tool_calls')
+
+    async def test_truncated_local_stream_remains_identifiable_to_checkpoint_validation(self):
+        async def lines():
+            yield 'data: ' + json.dumps({'choices': [{'delta': {'content': 'Partial evidence'}, 'finish_reason': 'length'}]})
+            yield 'data: [DONE]'
+        data = await decode_chat_stream(lines())
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            validate_checkpoint_response(data, 'chat_completions')
+
+
+def without_controls(value):
+    if isinstance(value, dict):
+        return {k: without_controls(v) for k, v in value.items() if k != 'cache_control'}
+    if isinstance(value, list):
+        return [without_controls(v) for v in value]
+    return value

@@ -159,6 +159,23 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertNotIn('test-only-key', json.dumps(self.sent[-1]))
 
+    async def test_explicit_cache_probe_uses_unsaved_profile_without_mutating_mode(self):
+        message = self.message('settings_test')
+        message.update(target='explicit_cache', profile_id='first')
+        message['config']['ai']['api_keys']['shared'] = 'test-only-key'
+        message['config']['ai']['profiles'][0]['responses_cache_mode'] = 'implicit'
+        before = self.path.read_bytes()
+        with patch('backend.prompt_cache.test_explicit_cache_support', new=AsyncMock(return_value={
+            'ok': False, 'supported': False, 'status': 'unsupported', 'message': 'Rejected.'})) as probe:
+            await self.app.handle_settings_message(None, message)
+        tested = probe.call_args.args[0]
+        self.assertEqual(tested.api_key, 'test-only-key')
+        self.assertEqual(tested.responses_cache_mode, 'implicit')
+        self.assertEqual(self.sent[-1]['status'], 'unsupported')
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertNotIn('test-only-key', json.dumps(self.sent))
+        self.app.mcp.call_tool.assert_not_awaited()
+
     async def test_webhook_test_uses_config_secret_without_saving(self):
         message = self.message('settings_test'); message['target'] = 'webhook'
         message['config']['protocol_webhook']['secret'] = 'test-hook-key'

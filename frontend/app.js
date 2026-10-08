@@ -443,6 +443,8 @@ const state = {
     request: true,
     cumulative: false,
     mean5: false,
+    prefixBars: true,
+    cacheRead: true,
   },
   lastRenderedConversationKey: "",
   conversationFilters: {
@@ -3148,7 +3150,11 @@ function tokenSamples() {
         contextCapture: event.context_capture && typeof event.context_capture === "object"
           ? event.context_capture
           : null,
-        isContextSummary: event.usage_purpose === "context_summary",
+        stablePrefix: event.context_capture?.stable_prefix || null,
+        cachedTokens: event.input_tokens_details?.cached_tokens ?? event.raw_usage?.input_tokens_details?.cached_tokens
+          ?? event.raw_usage?.prompt_tokens_details?.cached_tokens ?? event.prompt_tokens_details?.cached_tokens
+          ?? event.cached_input_tokens ?? event.cache_read_input_tokens ?? null,
+        isContextSummary: ["context_summary", "context_compaction"].includes(event.usage_purpose),
         summaryChunkIndex: Number.isFinite(Number(event.context_summary_chunk_index))
           ? Number(event.context_summary_chunk_index) : null,
         summaryChunkCount: Number.isFinite(Number(event.context_summary_chunk_count))
@@ -3174,9 +3180,22 @@ function renderTokenContextChart(samples, totalOutput) {
   const points = tokenChartPoints(samples);
   const series = tokenChartSeries(points);
   const visibleSeries = series.filter((item) => state.tokenChartLines[item.id] !== false);
-  const max = Math.max(...visibleSeries.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), 1);
+  const prefixValues = state.tokenChartLines.prefixBars !== false
+    ? points.filter((sample) => !sample.isContextSummary && sample.stablePrefix?.available)
+      .map((sample) => Number(sample.stablePrefix.tokens_estimate)).filter(Number.isFinite) : [];
+  const max = Math.max(...visibleSeries.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), ...prefixValues, 1);
   const plot = chartPlotArea(width, height);
   const drawnByIndex = new Map();
+  if (state.tokenChartLines.prefixBars !== false) {
+    const barWidth = Math.min(26, Math.max(3, plot.w / Math.max(points.length, 1) * .45));
+    points.forEach((sample, index) => {
+      const value = sample.stablePrefix?.available ? Number(sample.stablePrefix.tokens_estimate) : null;
+      if (sample.isContextSummary || !Number.isFinite(value)) return;
+      const h = Math.min(plot.h, Math.max(0, value / max * plot.h));
+      ctx.fillStyle = "rgba(105, 218, 177, .20)";
+      ctx.fillRect(tokenChartX(index, points.length, plot) - barWidth / 2, plot.y + plot.h - h, barWidth, h);
+    });
+  }
   for (const serie of visibleSeries) {
     ctx.strokeStyle = serie.color;
     ctx.lineWidth = serie.id === "request" ? 2.2 : 1.7;
@@ -3258,6 +3277,12 @@ function tokenChartX(index, count, plot) {
 
 function tokenChartSeries(points) {
   return [
+    {
+      id: "cacheRead",
+      label: "cache read (measured)",
+      color: "#f5c779",
+      points: points.map(sample => ({sample, value: sample.isContextSummary ? null : sample.cachedTokens})),
+    },
     {
       id: "request",
       label: "context/request",
@@ -3547,7 +3572,7 @@ function contextBreakdown(sample) {
   const systemTokens = Math.min(input - imageTokens - toolTokens, 5500);
   const eventTokens = Math.max(0, input - imageTokens - toolTokens - systemTokens);
   return [
-    { label: "Guide/system", value: systemTokens, color: "#bf5af2" },
+    { label: "Harness instructions", value: systemTokens, color: "#bf5af2" },
     { label: "Event log", value: eventTokens, color: "#64d2ff" },
     { label: "Tools", value: toolTokens, color: "#30d158" },
     { label: "Images", value: imageTokens, color: "#ff9f0a" },
@@ -3599,10 +3624,11 @@ function drawTokenTooltip(ctx, canvas, point, width, height) {
     : [
       `call ${sample.index + 1}${sample.round !== undefined ? ` / round ${sample.round}` : ""}`,
       ...point.values.map((item) => `${item.label}: ${formatTokenCount(item.value)} tk${sample.estimated && item.id === "request" ? "~" : ""}`),
+      ...(sample.stablePrefix?.available ? [`unchanged prefix: ~${formatTokenCount(sample.stablePrefix.tokens_estimate)} tk`] : []),
       `output: ${formatTokenCount(sample.outputTokens)} tk${sample.images ? ` / ${sample.images} img` : ""}`,
       ...(sample.guidePaths.length
-        ? sample.guidePaths.map((path) => `guide: ${String(path).split("/").pop()}`)
-        : ["guides: none"]),
+        ? sample.guidePaths.map((path) => `Harness guide: ${String(path).split("/").pop()}`)
+        : ["Harness guides: none"]),
     ];
   const capture = sample.contextCapture;
   if (capture?.artifact_path) {
@@ -3921,6 +3947,15 @@ function syncDerivedSettingsPaths() {
 function settingsTabButton(id, label, icon) {
   return `<button type="button" class="settings-tab ${state.settings.activeTab === id ? "active" : ""}" data-settings-tab="${id}" aria-selected="${state.settings.activeTab === id}"><span aria-hidden="true">${icon}</span>${label}</button>`;
 }
+function settingsCacheControls(profile, index) {
+  if (profile.wire_api !== "responses") return "";
+  const value = profile.responses_cache_mode || "explicit";
+  const path = escapeHtml(JSON.stringify(["ai", "profiles", index, "responses_cache_mode"]));
+  return `<div class="settings-grid"><label class="settings-field"><span>Prompt cache mode</span><select data-setting-path="${path}" data-setting-kind="string"><option value="implicit" ${value === "implicit" ? "selected" : ""}>Implicit</option><option value="explicit" ${value === "explicit" ? "selected" : ""}>Explicit</option></select></label></div><p class="settings-note">Development uses the explicit cache contract on RKAPI. Implicit remains available for a controlled comparison. The test makes up to two small, billable streaming requests without tools; it does not save settings.</p><div class="settings-actions"><button type="button" data-test-settings="explicit_cache" data-profile-id="${escapeHtml(profile.id)}">Test explicit support</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id + ":explicit_cache")}" role="status"></span></div>`;
+}
+function settingsTestResultKey(target, profileId = "") {
+  return target === "explicit_cache" ? `${profileId}:explicit_cache` : profileId || target;
+}
 function renderSettings() {
   const form = $("settingsForm");
   if (!form || !state.settings.config) return;
@@ -3959,10 +3994,10 @@ function renderSettings() {
         <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
-        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
+        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}${settingInput(["ai","goal_max_chars"], "Goal character limit")}${settingInput(["ai","system_token_limit"], "SYSTEM token limit")}</div>
           <details class="settings-collapsible"><summary>Shared API keys <span class="settings-summary-hint">${Object.keys(c.ai.api_keys || {}).length} configured</span></summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
-          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-profile-list">${profiles.map((p,i)=>`<details class="settings-profile"><summary><span>${escapeHtml(p.label||p.id)}</span><code>${escapeHtml(p.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${i}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i])}</div></div></details>`).join("")}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
-          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens"])}</div></details>
+          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-profile-list">${profiles.map((p,i)=>`<details class="settings-profile"><summary><span>${escapeHtml(p.label||p.id)}</span><code>${escapeHtml(p.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${i}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i], ["responses_cache_mode"])}</div>${settingsCacheControls(p, i)}</div></details>`).join("")}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
+          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens","goal_max_chars","system_token_limit","responses_cache_mode","responses_explicit_cache_enabled","heap_responses_explicit_cache"])}</div></details>
           <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
         </section>
       </section>
@@ -4045,7 +4080,7 @@ function revealSettingSecret(path) {
 function testSetting(target, profileId="") {
   try {
     settingsError(); send({type:"settings_test", revision:state.settings.revision, config:collectSettings(), target, profile_id:profileId});
-    const node = document.querySelector(`[data-test-result="${CSS.escape(profileId||target)}"]`);
+    const node = document.querySelector(`[data-test-result="${CSS.escape(settingsTestResultKey(target, profileId))}"]`);
     if (node) { node.textContent="Testing…"; node.style.color="var(--muted)"; }
   } catch (error) { settingsError(error.message); }
 }
@@ -4069,8 +4104,12 @@ function handleSettingsMessage(data) {
       if (input && !input.dataset.edited) { input.type="text"; input.value=data.value||""; input.dataset.revealed="true"; }
     }
   } else if (data.type === "settings_test_result") {
-    const node = document.querySelector(`[data-test-result="${CSS.escape(data.profile_id||data.target||"")}"]`);
-    if (node) { node.textContent=data.ok?"✓ Connected":`✕ ${data.error||data.message||"Failed"}`; node.style.color=data.ok?"var(--accent-2)":"var(--bad)"; }
+    const node = document.querySelector(`[data-test-result="${CSS.escape(settingsTestResultKey(data.target, data.profile_id))}"]`);
+    if (node) {
+      const samples = (data.samples || []).map((sample, i) => `#${i + 1}: ${Number(sample.cache_read_tokens || 0).toLocaleString()} read / ${Number(sample.cache_write_tokens || 0).toLocaleString()} written`).join("; " );
+      node.textContent = data.target === "explicit_cache" ? [(data.error || data.message || "Support test failed."), samples].filter(Boolean).join(" " ) : data.ok ? "✓ Connected" : `✕ ${data.error||data.message||"Failed"}`;
+      node.style.color = data.ok ? "var(--accent-2)" : data.target === "explicit_cache" && data.supported == null ? "var(--muted)" : "var(--bad)";
+    }
   }
   return true; // Settings responses never become conversation events.
 }
@@ -4313,13 +4352,16 @@ async function openContextViewer(sample) {
   const open = $("contextViewerOpen");
   if (!viewer || !content || !structured) return;
   state.contextViewer.sample = sample;
+  const requestId = state.contextViewer.requestId = (state.contextViewer.requestId || 0) + 1;
   title.textContent = `Round ${sample.round ?? "?"} · ${sample.contextCapture.transport || "model context"}`;
   meta.textContent = `${formatByteCount(sample.contextCapture.bytes)} · ${sample.contextCapture.artifact_path}`;
   content.textContent = "Loading full context…";
   structured.textContent = "Loading context inspector…";
   state.contextViewer.data = null;
-  state.contextViewer.view = "structured";
-  setContextViewerView("structured");
+  state.contextViewer.view = "stack";
+  setContextViewerView("stack");
+  const stackRoot = $("contextViewerStack");
+  if (stackRoot) stackRoot.textContent = "Loading context stack…";
   open.href = url;
   viewer.hidden = false;
   document.body.classList.add("context-viewer-open");
@@ -4327,21 +4369,52 @@ async function openContextViewer(sample) {
     const response = await fetch(url, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const raw = await response.text();
+    if (state.contextViewer.requestId !== requestId) return;
     try {
       const parsed = JSON.parse(raw);
       content.textContent = JSON.stringify(parsed, null, 2);
       state.contextViewer.data = parsed;
       renderContextInspector(parsed);
+      if (window.ContextStackViewer && stackRoot) {
+        let manifest = null;
+        const runId = state.selectedRunId || state.status?.run_id || "";
+        const capture = sample.contextCapture;
+        if (capture.stack_path) {
+          try {
+            const result = await fetch(`/run-artifact?${new URLSearchParams({run_id:runId, path:capture.stack_path})}`, {cache:"no-store"});
+            if (result.ok) manifest = await result.json();
+          } catch {}
+        }
+        if (!manifest) {
+          const samples = tokenSamples();
+          const sampleIndex = samples.findIndex(s => s.contextCapture?.artifact_path === capture.artifact_path);
+          const previous = samples.slice(0, Math.max(0, sampleIndex))
+            .reverse().find(s => !s.isContextSummary && s.contextCapture?.transport === capture.transport);
+          let previousPayload = null;
+          const previousPath = capture.previous_artifact_path || previous?.contextCapture?.artifact_path;
+          if (!sample.isContextSummary && previousPath) try {
+            const response = await fetch(`/run-artifact?${new URLSearchParams({run_id:runId, path:previousPath})}`, {cache:"no-store"});
+            if (response.ok) previousPayload = await response.json();
+          } catch {}
+          manifest = window.ContextStackViewer.fallback(parsed, previousPayload);
+        }
+        if (state.contextViewer.requestId !== requestId) return;
+        window.ContextStackViewer.render(stackRoot, parsed, manifest, sample);
+      }
     } catch {
+      if (state.contextViewer.requestId !== requestId) return;
       content.textContent = raw;
       state.contextViewer.data = raw;
       structured.textContent = "This artifact is not JSON; switch to Raw JSON to inspect it.";
+      if (stackRoot) stackRoot.textContent = structured.textContent;
     }
     if (summary) summary.textContent = contextViewerSummary(state.contextViewer.data);
     state.contextViewer.text = content.textContent;
   } catch (error) {
+    if (state.contextViewer.requestId !== requestId) return;
     content.textContent = `Could not load saved context: ${error.message}`;
     structured.textContent = content.textContent;
+    if (stackRoot) stackRoot.textContent = content.textContent;
     if (summary) summary.textContent = "Load failed";
   }
 }
@@ -4356,12 +4429,14 @@ function bindContextViewerControls() {
 }
 
 function setContextViewerView(view) {
-  const selected = view === "raw" ? "raw" : "structured";
+  const selected = ["raw", "stack"].includes(view) ? view : "structured";
   state.contextViewer.view = selected;
   const structured = $("contextViewerStructured");
   const raw = $("contextViewerContent");
+  const stack = $("contextViewerStack");
   if (structured) structured.hidden = selected !== "structured";
   if (raw) raw.hidden = selected !== "raw";
+  if (stack) stack.hidden = selected !== "stack";
   document.querySelectorAll(".context-view-tab[data-context-view]").forEach((button) => {
     const active = button.dataset.contextView === selected;
     button.classList.toggle("active", active);
@@ -4616,7 +4691,7 @@ function contextSequenceItemName(item, section) {
     : Array.isArray(content) ? content.filter((part) => part?.type === "text" || part?.type === "input_text")
       .map((part) => String(part.text || "")) : typeof item.text === "string" ? [item.text] : [];
   const prefixes = [
-    ["CURRENT_OPERATING_GUIDES", "Operating guides"],
+    ["CURRENT_OPERATING_GUIDES", "Harness guide"],
     ["ACTIVE_GOAL", "Active goal"],
     ["CURRENT_USER_REQUEST", "User request"],
     ["CONVERSATION_UPDATE", "Conversation update"],
@@ -6999,7 +7074,7 @@ function extractContextGuideText(value) {
 function contextDisplayLabel(key) {
   return {
     tools: "Tools / MCP schemas",
-    instructions: "Instructions",
+    instructions: "Harness instructions",
     system: "System blocks",
     input: "Input sequence",
     messages: "Messages sequence",

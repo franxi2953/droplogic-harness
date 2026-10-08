@@ -5,7 +5,20 @@ from typing import Any
 GOAL_MAX_CHARS = 6000
 
 
-def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = False) -> dict[str, Any]:
+def normalize_goal_max_chars(value: Any = GOAL_MAX_CHARS) -> int:
+    """Return a safe, positive character limit for dashboard goals."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = GOAL_MAX_CHARS
+    return max(1, parsed)
+
+
+def goal_status_from_events(
+    events: list[dict[str, Any]],
+    agent_busy: bool = False,
+    max_chars: int = GOAL_MAX_CHARS,
+) -> dict[str, Any]:
     objective = ""
     status = "none"
     created_at = None
@@ -68,5 +81,5 @@ def goal_status_from_events(events: list[dict[str, Any]], agent_busy: bool = Fal
         "revision": revision,
         "latest_user_instruction": latest_user_instruction,
         "latest_user_instruction_at": latest_user_instruction_at,
-        "max_chars": GOAL_MAX_CHARS,
+        "max_chars": normalize_goal_max_chars(max_chars),
     }

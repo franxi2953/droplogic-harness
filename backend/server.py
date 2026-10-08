@@ -30,6 +30,7 @@ AGENT_VISUALIZER_JPEG_QUALITY = 82
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from backend.context_stack import build_context_stack
     from backend.agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
         DASHBOARD_EVENT_CATALOG,
@@ -45,6 +46,7 @@ if __package__ in {None, ""}:
         protocol_notify_tool,
         visualizer_capture_tool,
         filter_agent_tools,
+        annotate_tool_catalog,
         parse_optional_float,
     )
     from backend.audio_handlers import AudioHandlersMixin
@@ -56,6 +58,7 @@ if __package__ in {None, ""}:
     from backend.goals import (
         GOAL_MAX_CHARS,
         goal_status_from_events,
+        normalize_goal_max_chars,
     )
     from backend.live_snapshot import LiveSnapshotMixin
     from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
@@ -75,6 +78,9 @@ if __package__ in {None, ""}:
     from backend.researcher import ResearcherBridge, tools as researcher_tools
     from backend.run_notes import execute as execute_run_note, tools as run_note_tools
     from backend.tool_payloads import (
+        canonical_tool_payload,
+        mcp_content_blocks,
+        image_payload_for_ui,
         compact_tool_payload,
         mark_failed_mcp_payload,
         mcp_tool_call_succeeded,
@@ -85,6 +91,7 @@ if __package__ in {None, ""}:
     )
 else:
     from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from .context_stack import build_context_stack
     from .agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
         DASHBOARD_EVENT_CATALOG,
@@ -100,6 +107,7 @@ else:
         protocol_notify_tool,
         visualizer_capture_tool,
         filter_agent_tools,
+        annotate_tool_catalog,
         parse_optional_float,
     )
     from .audio_handlers import AudioHandlersMixin
@@ -111,6 +119,7 @@ else:
     from .goals import (
         GOAL_MAX_CHARS,
         goal_status_from_events,
+        normalize_goal_max_chars,
     )
     from .live_snapshot import LiveSnapshotMixin
     from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
@@ -131,6 +140,9 @@ else:
     from .researcher import ResearcherBridge, tools as researcher_tools
     from .run_notes import execute as execute_run_note, tools as run_note_tools
     from .tool_payloads import (
+        canonical_tool_payload,
+        mcp_content_blocks,
+        image_payload_for_ui,
         compact_tool_payload,
         mark_failed_mcp_payload,
         mcp_tool_call_succeeded,
@@ -274,6 +286,17 @@ def saved_model_context_captures(run_dir: Path) -> list[dict[str, Any]]:
                 "captured_at": captured_at,
             }
         )
+        sidecar = path.with_suffix(".stack.json")
+        if sidecar.is_file():
+            try:
+                stack = json.loads(sidecar.read_text(encoding="utf-8"))
+                captures[-1].update({"stack_path": sidecar.relative_to(run_dir).as_posix(),
+                                    "previous_artifact_path": stack.get("previous_artifact_path"),
+                                    "stable_prefix": stack.get("prefix"),
+                                    "stack_tokens_estimate": stack.get("total_tokens_estimate"),
+                                    "usage_purpose": stack.get("purpose", "agent_turn")})
+            except (OSError, ValueError):
+                pass  # The original payload remains inspectable without metadata.
     return sorted(captures, key=lambda item: (item["captured_at"], item["artifact_path"]))
 
 
@@ -844,6 +867,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         missing: list[str] = []
         for relative_path in self.config.ai.pinned_context_files:
             clean_path = str(relative_path).strip().replace("\\", "/")
+            if clean_path == "cockpit-mode.md":
+                clean_path = "harness-mode.md"
             if not clean_path:
                 continue
             found = None
@@ -871,7 +896,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     **context_metadata,
                 }
             )
-            sections.append(f"### {clean_path} ({source})\n{context_text.strip()}")
+            label = "Harness guide" if Path(clean_path).name == "agent-guide.md" else "Harness mode" if Path(clean_path).name == "harness-mode.md" else clean_path
+            sections.append(f"### {label} ({source})\n{context_text.strip()}")
 
         metadata = {
             "files": loaded,
@@ -991,6 +1017,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         round_index: int,
         source: str,
     ) -> bool:
+        prior_declaration = (declaration_state.get("round"), declaration_state.get("status"),
+                             declaration_state.get("ranked_paths"))
         allowed_paths = [
             str(item.get("path") or "")
             for item in self.available_guide_shards()
@@ -1018,12 +1046,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
         ranked_paths = list(declaration["paths"])
         if (
-            declaration_state.get("round") == round_index
-            and declaration_state.get("status") == "valid"
-            and declaration_state.get("ranked_paths") == ranked_paths
+            prior_declaration == (round_index, "valid", ranked_paths)
         ):
             return True
-        _, guide_metadata = self.load_turn_guide_expansions(ranked_paths)
+        if getattr(getattr(self.config, "ai", None), "context_engine", "legacy") == "heap":
+            guide_metadata = {"files": [], "missing": []}
+            for selected in ranked_paths:
+                path = self.resolve_context_file_path(selected)
+                if path and path.is_file():
+                    guide_metadata["files"].append({"path": selected, "chars": len(path.read_text(encoding="utf-8"))})
+                else:
+                    guide_metadata["missing"].append(selected)
+        else:
+            _, guide_metadata = self.load_turn_guide_expansions(ranked_paths)
         effective_paths = self.effective_guide_paths_or_previous(
             guide_metadata,
             list(guide_context_state.get("paths") or []),
@@ -1968,6 +2003,47 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         temporary.write_text(encoded, encoding="utf-8")
         temporary.replace(path)
         relative = path.relative_to(self.recorder.run_dir).as_posix()
+        purpose = str(metadata.get("purpose") or "agent_turn")
+        stack_key = (str(self.recorder.run_dir), transport, str(payload.get("model") or ""), purpose,
+                     str(metadata.get("context_session_key") or ""), str(metadata.get("context_profile") or ""),
+                     str(metadata.get("provider_base_url") or ""))
+        stacks = getattr(self, "_context_capture_stacks", None)
+        if stacks is None:
+            stacks = self._context_capture_stacks = {}
+        previous_stack = stacks.get(stack_key)
+        if previous_stack is None:
+            # Restore continuity after a Dashboard restart, keeping compactor
+            # calls and different models/transports out of the comparison.
+            for candidate in sorted(rounds_dir.glob("*.stack.json"), reverse=True):
+                try:
+                    saved = json.loads(candidate.read_text(encoding="utf-8"))
+                    if saved.get("capture_key") == list(stack_key):
+                        previous_stack = saved
+                        break
+                except (OSError, ValueError):
+                    continue
+        stack = await asyncio.to_thread(build_context_stack, payload, previous_stack, metadata.get("stack_hints"))
+        stack.update({"capture_key": list(stack_key), "artifact_path": relative,
+                      "previous_artifact_path": previous_stack.get("artifact_path") if previous_stack else None,
+                      "purpose": purpose, "engine": metadata.get("context_engine", "legacy")})
+        system_budget = metadata.get("system_budget")
+        if isinstance(system_budget, dict):
+            system_entries = [entry for entry in stack.get("entries", []) if entry.get("region") == "system"]
+            stack["budgets"] = {
+                "system": {
+                    **system_budget,
+                    "tokens_estimate": sum(int(entry.get("tokens") or 0) for entry in system_entries),
+                    "within_limit": sum(int(entry.get("tokens") or 0) for entry in system_entries)
+                    <= int(system_budget.get("token_limit") or 0),
+                }
+            }
+        stack_path = path.with_suffix(".stack.json")
+        stack_temp = stack_path.with_suffix(".tmp")
+        stack_temp.write_text(json.dumps(stack, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        stack_temp.replace(stack_path)
+        if len(stacks) >= 64 and stack_key not in stacks:
+            stacks.pop(next(iter(stacks)))
+        stacks[stack_key] = stack
         # Keep the event lightweight: the complete payload is in the artifact;
         # only a small hover preview belongs in events.jsonl/context analysis.
         preview_limit = 360
@@ -1981,6 +2057,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "transport": transport,
             "preview": preview,
             "usage_purpose": metadata.get("purpose") or "agent_turn",
+            "stack_path": stack_path.relative_to(self.recorder.run_dir).as_posix(),
+            "previous_artifact_path": stack["previous_artifact_path"],
+            "stable_prefix": stack["prefix"],
+            "stack_tokens_estimate": stack["total_tokens_estimate"],
         }
 
     def maybe_start_melting_curve_monitor(
@@ -2138,7 +2218,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> None:
         results = status.get("results")
         if not isinstance(results, list):
-            return
+            last = status.get("last_result")
+            results = [last] if isinstance(last, dict) else []
         for step in results:
             if not isinstance(step, dict):
                 continue
@@ -2334,6 +2415,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         frame_files: dict[str, Any] = {}
         stage_movements: list[dict[str, Any]] = []
         sub_results: list[dict[str, Any]] = []
+        attempts: dict[str, Any] = {}
+        attempt_frame_files: dict[str, Any] = {}
+        checked_droplets: list[dict[str, Any]] = []
         timings: list[dict[str, float]] = []
         overall_ok = True
 
@@ -2380,13 +2464,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 for movement in sub_payload.get("stage_movements") or []:
                     if isinstance(movement, dict):
                         stage_movements.append(movement)
+                attempts.update(sub_payload.get("attempts") or {})
+                attempt_frame_files.update(sub_payload.get("attempt_frame_files") or {})
+                checked_droplets.extend((sub_payload.get("droplets") or {}).get("droplets") or [])
 
             sub_results.append(
                 {
                     "droplet_id": droplet_id,
                     "ok": sub_ok,
-                    "payload": compact_tool_payload(sub_result),
-                    "timing": sub_timing,
+                    **({"error": sub_payload.get("error")} if isinstance(sub_payload, dict) and sub_payload.get("error") else {}),
                 }
             )
 
@@ -2405,7 +2491,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "save_frames_path": arguments.get("save_frames_path"),
             "dashboard_auto_save_frames_path": auto_save_path,
             "stage_movements": stage_movements,
-            "result": [validation_results, frame_files],
+            "attempts": attempts,
+            "attempt_frame_files": attempt_frame_files,
+            "droplets": {"droplets": checked_droplets, "checked_count": len(checked_droplets)},
             "split_by_dashboard": True,
             "sub_results": sub_results,
         }
@@ -3185,8 +3273,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             objective = str(message.get("objective", "")).strip()
             if not objective:
                 raise ValueError("Goal objective cannot be empty.")
-            if len(objective) > GOAL_MAX_CHARS:
-                raise ValueError(f"Goal objective is too long ({len(objective)} > {GOAL_MAX_CHARS} characters).")
+            goal_max_chars = self.configured_goal_max_chars()
+            if len(objective) > goal_max_chars:
+                raise ValueError(f"Goal objective is too long ({len(objective)} > {goal_max_chars} characters).")
             previous = self.goal_status()
             event_type = "goal_updated" if previous.get("objective") else "goal_set"
             self.now = "Goal active"
@@ -3195,7 +3284,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 objective=objective,
                 previous_status=previous.get("status"),
             )
-            await self.cancel_superseded_thermal_work(objective, persist_goal_correction=False)
+            # A goal describes the protocol; words such as "incubate at 35 C"
+            # are planned work, not an operator correction. Thermal probing and
+            # cancellation belongs to ask_agent/steer_agent, where the prompt
+            # is an explicit intervention.
             # Publish the authoritative goal state before starting model work.
             # Agent startup can take several seconds (or fail), and the UI
             # should not remain in the grey "No goal" state while that happens.
@@ -3565,7 +3657,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "include_base64": True,
                 },
             )
-            payload = compact_tool_payload(result)
+            payload = image_payload_for_ui(result)
             frame_meta = payload if isinstance(payload, dict) else {}
             await self.record(
                 "visualizer_frame_downloaded",
@@ -4857,6 +4949,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self._agent_task is not None
             and not self._agent_task.done()
             and (self._agent_run_id is None or self._agent_run_id == target_run_id),
+            max_chars=self.configured_goal_max_chars(),
+        )
+
+    def configured_goal_max_chars(self) -> int:
+        """Return the configured goal limit, with a safe test/legacy fallback."""
+        ai_config = getattr(getattr(self, "config", None), "ai", None)
+        return normalize_goal_max_chars(
+            getattr(ai_config, "goal_max_chars", GOAL_MAX_CHARS)
         )
 
     @staticmethod
@@ -5239,7 +5339,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "missing_guide_paths": missing,
             }
 
-        _, guide_metadata = self.load_turn_guide_expansions(selected)
+        if getattr(getattr(self.config, "ai", None), "context_engine", "legacy") == "heap":
+            guide_metadata = {"files": [{"path": path} for path in selected
+                                         if (resolved := self.resolve_context_file_path(path)) and resolved.is_file()]}
+        else:
+            _, guide_metadata = self.load_turn_guide_expansions(selected)
         effective_paths = self.effective_guide_paths_or_previous(guide_metadata, previous)
         missing_effective = [path for path in required if path not in effective_paths]
         if missing_effective:
@@ -5503,6 +5607,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 tools_result = await self.mcp.list_tools()
                 await self.record_mcp_connection_event(via="agent", tool="list_tools")
                 tools = tools_result.get("tools", []) if isinstance(tools_result, dict) else []
+                tools = annotate_tool_catalog(tools)
                 tools = filter_agent_tools(tools)
             except Exception as exc:
                 # A report-only turn must remain useful when the physical MCP
@@ -5528,6 +5633,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             tools = [*tools, *dashboard_event_wakeup_tools()]
             tools.append(protocol_notify_tool())
             tools.append(visualizer_capture_tool())
+            tools = annotate_tool_catalog(tools)
             restored_guide_paths = self.continuation_guide_paths(event_type)
             guide_context_state: dict[str, Any] = {
                 "paths": restored_guide_paths,
@@ -6160,26 +6266,32 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
 
             active_run_id = self.recorder.run_id
             all_events = self.recorder.events_for_run(active_run_id)
-            checkpoint = await self.ensure_context_checkpoint(
-                all_events,
-                logged_provider_retry,
-                logged_context_compaction,
-            )
-            model_events, checkpoint_details = self.events_for_model_from_checkpoint(all_events, checkpoint)
-            model_context = build_model_context(
-                model_events,
-                run_dir=self.recorder.run_dir,
-                max_chars=turn_ai_config.max_context_chars,
-                target_chars=turn_ai_config.target_context_chars,
-                recent_event_target=min(turn_ai_config.recent_event_target, 80),
-                large_event_chars=turn_ai_config.large_event_chars,
-                protect_latest_tool_result=True,
-            )
-            if checkpoint_details is not None:
-                await self.record("context_checkpoint_used", **checkpoint_details)
-            if model_context.compacted:
-                await self.record("context_compacted", **model_context.details)
-
+            use_heap = turn_ai_config.context_engine == "heap"
+            if use_heap:
+                # Preserve the event source for one-time HEAP migration. Legacy
+                # timeline/output/checkpoint compaction never runs on this path.
+                from types import SimpleNamespace
+                model_context = SimpleNamespace(events=all_events)
+            else:
+                checkpoint = await self.ensure_context_checkpoint(
+                    all_events,
+                    logged_provider_retry,
+                    logged_context_compaction,
+                )
+                model_events, checkpoint_details = self.events_for_model_from_checkpoint(all_events, checkpoint)
+                model_context = build_model_context(
+                    model_events,
+                    run_dir=self.recorder.run_dir,
+                    max_chars=turn_ai_config.max_context_chars,
+                    target_chars=turn_ai_config.target_context_chars,
+                    recent_event_target=min(turn_ai_config.recent_event_target, 80),
+                    large_event_chars=turn_ai_config.large_event_chars,
+                    protect_latest_tool_result=True,
+                )
+                if checkpoint_details is not None:
+                    await self.record("context_checkpoint_used", **checkpoint_details)
+                if model_context.compacted:
+                    await self.record("context_compacted", **model_context.details)
             goal = self.goal_status()
             active_objective = (
                 str(goal.get("objective") or "").strip()
@@ -6187,11 +6299,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 else str(prompt or "").strip()
             )
             objective_source = "active_goal" if goal.get("status") == "active" else "current_user_request"
-            pinned_context, pinned_context_metadata = self.load_pinned_context()
+            if use_heap:
+                from backend.harness_context import load_harness_context
+                pinned_context, pinned_context_metadata = load_harness_context(
+                    self.config.ai.pinned_context_files, self.pinned_context_roots(), COCKPIT_ROOT)
+            else:
+                pinned_context, pinned_context_metadata = self.load_pinned_context()
             goal_context = self.goal_pinned_context(goal, prompt)
             if goal_context:
                 tools = [*tools, *self.goal_completion_tool(goal), goal_user_input_tool()]
-                pinned_context = f"{goal_context}\n\n{pinned_context}" if pinned_context else goal_context
+                if not use_heap:
+                    pinned_context = f"{goal_context}\n\n{pinned_context}" if pinned_context else goal_context
                 await self.record(
                     "goal_context_used",
                     status=goal.get("status"),
@@ -6235,6 +6353,35 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if section
                 )
 
+            def heap_resources() -> dict[str, Any]:
+                # Read full selected resources, never the legacy per-turn char
+                # projection. Paths come from the host's known shard catalog.
+                known = {item["path"] for item in self.available_guide_shards()}
+                guides = []
+                for selected in guide_context_state["paths"]:
+                    if selected not in known:
+                        continue
+                    for _source, root in self.pinned_context_roots():
+                        candidate = (root / selected).resolve()
+                        if candidate.is_relative_to(root.resolve()) and candidate.is_file():
+                            guides.append({"path": selected, "text": candidate.read_text(encoding="utf-8")})
+                            break
+                guide_context_state["last_request_paths"] = [item["path"] for item in guides]
+                return {"revision": guide_context_state["revision"], "guides": guides,
+                        "memory": self.long_term_memory.context_text()[0]}
+
+            def fresh_current_state() -> dict[str, Any]:
+                latest_goal = self.goal_status()
+                is_active = latest_goal.get("status") == "active" and latest_goal.get("objective")
+                state = build_authoritative_current_state(
+                    self.recorder.events_for_run(active_run_id),
+                    self.live if isinstance(self.live, dict) else None,
+                    objective=str(latest_goal["objective"]) if is_active else str(prompt or ""),
+                    objective_source="active_goal" if is_active else "current_user_request",
+                )
+                state["PENDING_OBJECTIVE"]["revision"] = latest_goal.get("revision")
+                return state
+
             active_profile = turn_ai.status().get("profile")
             profile_id = str(
                 active_profile.get("id") if isinstance(active_profile, dict) else turn_ai_config.active_profile or "responses"
@@ -6251,17 +6398,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 model_context.events,
                 tools,
                 logged_tool_call,
-                pinned_context=current_pinned_context,
+                pinned_context=pinned_context if use_heap else current_pinned_context,
+                heap_resources_provider=heap_resources if use_heap else None,
+                heap_required_guides_provider=self.required_guide_context_paths if use_heap else None,
+                heap_events_provider=lambda: self.recorder.events_for_run(active_run_id),
                 response_session_key=f"{self.recorder.run_id}:{profile_id}",
                 response_session_path=response_context_path,
                 response_session_profile_id=profile_id,
                 response_context_max_chars=turn_ai_config.max_context_chars,
-                current_state_provider=lambda: build_authoritative_current_state(
-                    self.recorder.events_for_run(active_run_id),
-                    self.live if isinstance(self.live, dict) else None,
-                    objective=active_objective,
-                    objective_source=objective_source,
-                ),
+                current_state_provider=fresh_current_state,
                 on_reasoning=logged_reasoning,
                 on_text=logged_text,
                 on_model_response=logged_model_response,
@@ -7038,54 +7183,67 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         result: Any,
         attach_for_model: bool = True,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
-        if tool != "visualizer_frame":
-            return result, result, []
-        frame = compact_tool_payload(result)
-        if not isinstance(frame, dict):
-            return result, result, []
-        if frame.get("ok") is False or frame.get("frame_available") is False:
-            return result, result, []
-        if not frame.get("base64") and not frame.get("path"):
-            return result, result, []
+        payload = canonical_tool_payload(result)
+        native_images = [block for block in mcp_content_blocks(result) if block.get("type") == "image"]
+        frames = []
+        for index, block in enumerate(native_images):
+            mime = block.get("mimeType") or "image/png"
+            frames.append({
+                "base64": block.get("data"), "mime_type": mime,
+                "format": "jpg" if mime == "image/jpeg" else "png",
+                "visualizer": arguments.get("visualizer") or tool,
+                "frame_source": f"result_{index + 1}",
+                "shape": payload.get("shape") if isinstance(payload, dict) else None,
+            })
+        if not frames and isinstance(payload, dict) and payload.get("ok") is not False:
+            if tool == "visualizer_frame" and payload.get("frame_available") is not False:
+                if payload.get("base64") or payload.get("path"):
+                    frames.append(payload)
+            elif tool == "detect_condensates" and payload.get("save_image_path"):
+                frames.append({"path": payload["save_image_path"], "visualizer": "condensates",
+                               "frame_source": "annotated", "mime_type": "image/png", "format": "png"})
+            elif tool == "capture_droplet_images" and arguments.get("include_images"):
+                for droplet in payload.get("captures") or []:
+                    for capture in droplet.get("captures") or []:
+                        if capture.get("path"):
+                            frames.append({**capture, "visualizer": "microscope",
+                                           "frame_source": str(capture.get("channel") or "capture"),
+                                           "format": Path(capture["path"]).suffix.lstrip("."),
+                                           "mime_type": "image/jpeg" if Path(capture["path"]).suffix.lower() in {".jpg", ".jpeg"} else "image/png"})
+        if not frames:
+            return payload, payload, []
 
-        artifact, image_bytes = self.write_visualizer_artifact(frame, arguments)
-        event_frame = dict(frame)
-        event_frame.pop("base64", None)
-        event_frame["artifact"] = artifact
-        event_frame["available_as_artifact"] = True
-        if attach_for_model:
-            event_frame["sent_to_model_as_image"] = True
-        event_result = replace_mcp_text_payload(result, event_frame)
-
-        model_frame = dict(event_frame)
-        model_frame["model_image_attachment"] = {
-            "type": "input_image",
-            "delivery": "one_shot_data_url",
-            "artifact": artifact,
-            "mime_type": frame.get("mime_type") or "image/png",
-            "bytes": len(image_bytes),
-        }
-        model_result = replace_mcp_text_payload(result, model_frame)
+        event_result = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        event_result.pop("base64", None)
+        artifacts = []
+        attachments = []
         attachment_details = []
-        if attach_for_model:
-            model_result[MODEL_ATTACHMENTS_KEY] = [
-                {
-                    "type": "input_image",
-                    "label": visualizer_attachment_label(frame, artifact),
-                    "mime_type": frame.get("mime_type") or "image/png",
-                    "base64": base64.b64encode(image_bytes).decode("ascii"),
-                    "artifact": artifact,
-                }
-            ]
-            attachment_details = [
-                {
-                    "type": "input_image",
-                    "delivery": "one_shot_data_url",
-                    "artifact": artifact,
-                    "mime_type": frame.get("mime_type") or "image/png",
-                    "bytes": len(image_bytes),
-                }
-            ]
+        for frame in frames:
+            try:
+                artifact, image_bytes = self.write_visualizer_artifact(frame, arguments)
+            except (ValueError, OSError) as exc:
+                event_result.setdefault("image_delivery_errors", []).append({"error": str(exc)})
+                continue
+            artifacts.append(artifact)
+            if attach_for_model:
+                attachments.append({
+                    "type": "input_image", "label": visualizer_attachment_label(frame, artifact),
+                    "mime_type": artifact["mime_type"],
+                    "base64": base64.b64encode(image_bytes).decode("ascii"), "artifact": artifact,
+                })
+                attachment_details.append({
+                    "type": "input_image", "delivery": "one_shot_data_url", "artifact": artifact,
+                    "mime_type": artifact["mime_type"], "bytes": len(image_bytes),
+                })
+        event_result["image_artifacts"] = artifacts
+        if len(artifacts) == 1:
+            event_result["artifact"] = artifacts[0]
+        event_result["available_as_artifact"] = bool(artifacts)
+        if attachments:
+            event_result["sent_to_model_as_image"] = True
+        model_result = dict(event_result)
+        if attachments:
+            model_result[MODEL_ATTACHMENTS_KEY] = attachments
         return event_result, model_result, attachment_details
 
     def write_visualizer_artifact(self, frame: dict[str, Any], arguments: dict[str, Any]) -> tuple[dict[str, Any], bytes]:

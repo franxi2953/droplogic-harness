@@ -15,7 +15,7 @@ from backend.context_builder import build_authoritative_current_state
 
 class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_without_goal_does_not_require_goal_completion(self) -> None:
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         attempts = []
         events = [{"type": "agent_prompt", "prompt": "Validate droplet 24"}]
 
@@ -66,7 +66,7 @@ class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_handoff_stops_before_later_physical_calls_in_every_transport(self) -> None:
         for transport in ("responses", "chat_completions", "anthropic_messages"):
             with self.subTest(transport=transport):
-                provider = AiProvider(AiConfig(enabled=True, api_key="test", model="test",
+                provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", model="test",
                                                base_url="https://example.invalid/v1", wire_api=transport))
                 calls = []
                 requests = []
@@ -116,7 +116,7 @@ class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["text"], "¿Qué reservorio?")
 
     async def test_missing_output_recovery_uses_recorded_result_without_replaying_tool(self) -> None:
-        provider = AiProvider(AiConfig(enabled=True, api_key="test", model="test",
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", model="test",
                                        base_url="https://example.invalid/v1", wire_api="responses"))
         requests = []
         calls = []
@@ -144,7 +144,7 @@ class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("frame", str(requests[2]["input"]))
 
     async def test_second_missing_output_error_propagates(self) -> None:
-        provider = AiProvider(AiConfig(enabled=True, api_key="test", wire_api="responses"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test", wire_api="responses"))
         requests = []
 
         async def post(payload, **kwargs):
@@ -164,7 +164,7 @@ class GoalHandoffRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 2)
 
     async def test_rejected_handoff_does_not_end_active_goal(self) -> None:
-        provider = AiProvider(AiConfig(enabled=True, api_key="test"))
+        provider = AiProvider(AiConfig(context_engine="legacy", enabled=True, api_key="test"))
         attempts = []
 
         async def one(prompt, events, tools, call_tool, **kwargs):

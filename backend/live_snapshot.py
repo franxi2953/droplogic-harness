@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DROPLOGIC_ROOT
-from .tool_payloads import compact_tool_payload
+from .tool_payloads import compact_tool_payload, image_payload_for_ui
 from .tool_origin import tool_provenance
 
 
@@ -1042,7 +1042,7 @@ class LiveSnapshotMixin:
         )
         if not result.get("ok"):
             return result
-        payload = compact_tool_payload(result)
+        payload = image_payload_for_ui(result)
         if isinstance(payload, dict) and result.get("dashboard_timing"):
             payload = dict(payload)
             payload["dashboard_live_tool_timing"] = result["dashboard_timing"]

@@ -6,26 +6,83 @@ from typing import Any
 from .ai_provider import MODEL_ATTACHMENTS_KEY
 
 
-def compact_tool_payload(result: Any) -> Any:
+def mcp_content_blocks(result: Any) -> list[dict[str, Any]]:
+    if not isinstance(result, dict):
+        return []
+    content = result.get("content")
+    nested = result.get("result")
+    if content is None and isinstance(nested, dict):
+        content = nested.get("content")
+    return [item for item in content if isinstance(item, dict)] if isinstance(content, list) else []
+
+
+def canonical_tool_payload(result: Any) -> Any:
+    """Read the MCP envelope once, preserving application ``result`` fields.
+
+    Extra text/resource blocks remain visible; image bytes are handled separately
+    by the Dashboard image path and never become text in this projection.
+    """
     if not isinstance(result, dict):
         return result
-    if not result.get("ok", True) and "result" not in result:
+    def has_mcp_envelope(value):
+        content = value.get("content")
+        return "structuredContent" in value or isinstance(content, list) and all(
+            isinstance(block, dict) and block.get("type") in {"text", "image", "audio", "resource", "resource_link"}
+            for block in content)
+    outer = result
+    nested = result.get("result")
+    safe_wrapper = "ok" in result and set(result) <= {
+        "ok", "result", "error", "dashboard_timing", "provenance", "isError",
+    }
+    if isinstance(nested, dict) and (safe_wrapper or has_mcp_envelope(nested)):
+        outer = canonical_tool_payload(nested)
+        if result.get("ok") is False or result.get("isError"):
+            outer = outer if isinstance(outer, dict) else {"value": outer}
+            return {**outer, "isError": True, **({"error": result["error"]} if "error" in result else {})}
+        return outer
+    if not has_mcp_envelope(outer):
         return result
-    payload = result.get("result", result)
-    if not isinstance(payload, dict):
-        return payload
-    content = payload.get("content")
-    if isinstance(content, list) and content:
-        first = content[0]
-        text = first.get("text") if isinstance(first, dict) else None
-        if isinstance(text, str):
+    payload = outer.get("structuredContent")
+    extras = []
+    for item in mcp_content_blocks(outer):
+        if item.get("type") == "image":
+            continue
+        if item.get("type") == "text" and isinstance(item.get("text"), str):
             try:
-                return json.loads(text)
+                value = json.loads(item["text"])
             except json.JSONDecodeError:
-                return {"text": text}
-    structured = payload.get("structuredContent")
-    if structured is not None:
-        return structured
+                value = {"text": item["text"]}
+            if payload is None:
+                payload = value
+            elif value != payload:
+                extras.append(value)
+        else:
+            extras.append(item)
+    if payload is None:
+        payload = {}
+    if extras:
+        payload = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        payload["_mcp_additional_content"] = extras
+    if result.get("isError") or outer.get("isError") or result.get("ok") is False:
+        payload = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        payload["isError"] = True
+    return payload
+
+
+def compact_tool_payload(result: Any) -> Any:
+    return canonical_tool_payload(result)
+
+
+def image_payload_for_ui(result: Any) -> Any:
+    """Adapt native MCP images to the browser's existing live-frame transport.
+
+    This is only for UI rendering/downloads, never for model text or events.
+    """
+    payload = canonical_tool_payload(result)
+    if isinstance(payload, dict):
+        for block in mcp_content_blocks(result):
+            if block.get("type") == "image":
+                return {**payload, "base64": block.get("data"), "mime_type": block.get("mimeType")}
     return payload
 
 
@@ -75,16 +132,21 @@ def replace_mcp_text_payload(result: Any, payload: dict[str, Any]) -> Any:
     if not isinstance(result, dict):
         return payload
     copy = dict(result)
+    nested = copy.get("result")
+    if isinstance(nested, dict) and ("content" in nested or "structuredContent" in nested):
+        copy["result"] = replace_mcp_text_payload(nested, payload)
+        if payload.get("isError"):
+            copy["isError"] = True
+        return copy
+    if payload.get("isError"):
+        copy["isError"] = True
     if "structuredContent" in copy:
         copy["structuredContent"] = payload
     content = copy.get("content")
-    if isinstance(content, list) and content:
-        first = content[0]
-        if isinstance(first, dict) and "text" in first:
-            new_first = dict(first)
-            new_first["text"] = encoded
-            copy["content"] = [new_first, *content[1:]]
-            return copy
+    if isinstance(content, list):
+        copy["content"] = [{"type": "text", "text": encoded},
+                           *[item for item in content if isinstance(item, dict) and item.get("type") != "text"]]
+        return copy
     if "structuredContent" in copy:
         return copy
     return payload

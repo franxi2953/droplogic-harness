@@ -54,7 +54,7 @@ class AgentInstructionContractTests(unittest.TestCase):
     def test_dashboard_guide_matches_exceptional_notes_policy(self) -> None:
         from pathlib import Path
 
-        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("notes are **exceptional**", guide)
         self.assertIn("Default to no note calls", guide)
         self.assertIn("user explicitly asks", guide)
@@ -66,7 +66,7 @@ class AgentInstructionContractTests(unittest.TestCase):
 
         from pathlib import Path
 
-        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("including matrix voltage", guide)
         self.assertIn("do not ask for them again", guide)
 
@@ -77,18 +77,18 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("never store live state, plans", instructions)
         from pathlib import Path
 
-        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("persistent scratchpad shared by every Dashboard run", guide)
         self.assertIn("6,000 bytes total", guide)
 
     def test_droplet_identity_and_active_goal_continuation_are_pinned(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
-        self.assertIn("update_droplet_metadata", instructions)
+        self.assertIn("set_droplet_metadata", instructions)
         self.assertIn("droplets_summary(droplet_ids=[...])", instructions)
         self.assertIn("never stop silently", instructions)
         from pathlib import Path
 
-        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/cockpit-mode.md").read_text(encoding="utf-8")
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("indicative short one-word", guide)
         self.assertIn("continue from `CURRENT_STATE`", guide)
 

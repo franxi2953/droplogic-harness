@@ -17,15 +17,15 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from backend.config import load_config
     from backend.server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
-    from backend.tool_payloads import mcp_tool_call_succeeded
-    from backend.agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from backend.tool_payloads import mcp_tool_call_succeeded, canonical_tool_payload, mcp_content_blocks
+    from backend.agent_tools import REPORT_GENERATE_TOOL, report_tools, annotate_tool_catalog, filter_agent_tools
     from backend.long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.reporting import generate_run_report
 else:
     from .config import load_config
     from .server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
-    from .tool_payloads import mcp_tool_call_succeeded
-    from .agent_tools import REPORT_GENERATE_TOOL, report_tools
+    from .tool_payloads import mcp_tool_call_succeeded, canonical_tool_payload, mcp_content_blocks
+    from .agent_tools import REPORT_GENERATE_TOOL, report_tools, annotate_tool_catalog, filter_agent_tools
     from .long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .reporting import generate_run_report
 
@@ -36,7 +36,7 @@ DropLogic Dashboard MCP proxy.
 Use the exposed DropLogic tools normally. This proxy forwards calls to the real
 DropLogic MCP server, records the run, and renders the matrix/streamer visualizers
 in the dashboard browser. In dashboard mode, OpenCV visualizer windows are disabled;
-use visualizer_status and visualizer_frame for visual feedback. A bounded
+use execution_status_summary and visualizer_frame for visual feedback. A bounded
 LONG_TERM_MEMORY scratchpad is available through the long_term_memory_* tools;
 use it only for durable, high-value facts and keep notes very short.
 """.strip()
@@ -54,15 +54,13 @@ async def ensure_mcp_started(app: CockpitApp) -> bool:
 
 
 def as_call_tool_result(result: Any) -> types.CallToolResult:
-    if isinstance(result, dict):
-        try:
-            return types.CallToolResult.model_validate(result)
-        except Exception:
-            pass
+    payload = canonical_tool_payload(result)
+    content = mcp_content_blocks(result)
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=True, indent=2))],
-        structuredContent=result if isinstance(result, dict) else None,
-        isError=bool(result.get("isError")) if isinstance(result, dict) else False,
+        content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=True, separators=(",", ":"))),
+                 *[block for block in content if block.get("type") == "image"]],
+        structuredContent=payload if isinstance(payload, dict) else None,
+        isError=not mcp_tool_call_succeeded(result),
     )
 
 
@@ -90,7 +88,8 @@ async def run_proxy(config_path: str | None = None) -> None:
         await ensure_mcp_started(app)
         result = await app.mcp.list_tools()
         await app.record_mcp_connection_event(via="cockpit_proxy", tool="list_tools")
-        tools = [types.Tool.model_validate(item) for item in result.get("tools", [])]
+        tools = [types.Tool.model_validate(item) for item in
+                 filter_agent_tools(annotate_tool_catalog(result.get("tools", [])))]
         tools.extend(types.Tool.model_validate(item) for item in report_tools())
         tools.extend(types.Tool.model_validate(item) for item in long_term_memory_tools())
         return tools
@@ -165,11 +164,14 @@ async def run_proxy(config_path: str | None = None) -> None:
             if routed_tool:
                 result = app.annotate_routed_tool_result(result, name, actual_name)
             ok = mcp_tool_call_succeeded(result)
+            event_result, _, _ = app.prepare_visual_tool_result_for_model(
+                actual_name, actual_arguments, result, attach_for_model=False,
+            )
             await app.record(
                 "mcp_tool_result",
                 tool=name,
                 ok=ok,
-                result=result,
+                result=event_result,
                 call_event_id=call_event.get("t"),
                 via="cockpit_proxy",
                 **(

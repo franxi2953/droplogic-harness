@@ -68,14 +68,13 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         goal = "Finish the active protocol"
         state = {"PENDING_OBJECTIVE": {"status": "active", "objective": goal}}
         messages, reference = objective_context_messages(state, goal)
-        self.assertEqual(reference, "ACTIVE_GOAL")
-        self.assertEqual(len(messages), 1)
-        self.assertTrue(messages[0]["content"].endswith(goal))
+        self.assertEqual(reference, "SYSTEM_ACTIVE_GOAL")
+        self.assertEqual(messages, [])
 
         messages, reference = objective_context_messages(state, "Check the latest image")
-        self.assertEqual(reference, "ACTIVE_GOAL")
-        self.assertEqual(len(messages), 2)
-        self.assertTrue(messages[1]["content"].endswith("Check the latest image"))
+        self.assertEqual(reference, "SYSTEM_ACTIVE_GOAL")
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0]["content"].endswith("Check the latest image"))
 
         messages, reference = objective_context_messages({}, "Check the latest image")
         self.assertIsNone(reference)
@@ -101,10 +100,13 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             "status": "active", "objective": goal,
         }})
         encoded = json.dumps(messages)
-        self.assertEqual(encoded.count(goal), 1)
-        self.assertTrue(messages[0]["content"][0]["text"].startswith("ACTIVE_GOAL ("))
+        self.assertEqual(encoded.count(goal), 0)
+        self.assertFalse(any(
+            str(block.get("text") or "").startswith("ACTIVE_GOAL (")
+            for block in messages[0]["content"]
+        ))
         self.assertIn("keep evidence", encoded)
-        self.assertIn("See ACTIVE_GOAL above.", encoded)
+        self.assertIn("See SYSTEM goal above.", encoded)
 
     async def test_distinct_request_keeps_one_active_goal_on_all_transports(self) -> None:
         goal = "Finish the active protocol and verify each stage"
@@ -116,7 +118,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             ("anthropic_messages", True),
         ):
             with self.subTest(transport=transport, cache_enabled=cache_enabled):
-                provider = AiProvider(AiConfig(
+                provider = AiProvider(AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1", model="test", api_key="test",
                     wire_api=transport, anthropic_prompt_cache_enabled=cache_enabled,
                 ))
@@ -159,7 +161,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
                 state = next(text.split("CURRENT_STATE (authoritative, replaceable):\n", 1)[1]
                     for text in texts if "CURRENT_STATE (authoritative, replaceable):\n" in text)
                 pending = json.loads(state)["PENDING_OBJECTIVE"]
-                self.assertEqual(pending["objective_reference"], "ACTIVE_GOAL")
+                self.assertEqual(pending["objective_reference"], "SYSTEM_ACTIVE_GOAL")
                 self.assertNotIn("objective", pending)
 
     def test_responses_conversation_update_contains_only_changed_sections(self) -> None:
@@ -186,7 +188,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_responses_refreshes_replaceable_state_after_each_mcp_round(self) -> None:
         provider = AiProvider(
-            AiConfig(
+            AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="gpt-test",
                 api_key="test",
@@ -298,7 +300,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
                 "response_session_profile_id": "codex",
             }
             first = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-test",
                     api_key="test",
@@ -332,7 +334,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("A persisted tool call must not be replayed")
 
             second = AiProvider(
-                AiConfig(
+                AiConfig(context_engine="legacy",
                     base_url="https://example.invalid/v1",
                     model="gpt-test",
                     api_key="test",
@@ -363,7 +365,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_claude_uses_same_turn_contract_with_uncached_state_suffix(self) -> None:
         provider = AiProvider(
-            AiConfig(
+            AiConfig(context_engine="legacy",
                 base_url="https://example.invalid/v1",
                 model="claude-test",
                 api_key="test",

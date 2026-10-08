@@ -42,7 +42,7 @@ class TerminalHistoryTests(unittest.IsolatedAsyncioTestCase):
             ])
 
     async def test_opaque_rk_rejection_recovers_inference_without_repeating_actions(self):
-        provider = AiProvider(AiConfig(base_url='https://example.invalid', api_key='test', model='test'))
+        provider = AiProvider(AiConfig(context_engine='legacy', base_url='https://example.invalid', api_key='test', model='test'))
         requests = []
         notices = []
         items = [
@@ -98,7 +98,7 @@ class TerminalHistoryTests(unittest.IsolatedAsyncioTestCase):
                 requests = []
                 state = {'PENDING_OBJECTIVE': {'status': 'active', 'objective': 'Test protocol'}}
                 for turn in range(3):
-                    provider = AiProvider(AiConfig(base_url='https://example.invalid',
+                    provider = AiProvider(AiConfig(context_engine='legacy', base_url='https://example.invalid',
                         api_key='test', model='test', wire_api='responses'))
                     async def post(payload, **kwargs):
                         requests.append(deepcopy(payload))

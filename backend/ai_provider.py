@@ -151,7 +151,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "as authoritative when it conflicts with memory. "
     "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
     "Provide both at creation or derivation; if either is missing or becomes clearer later, call "
-    "update_droplet_metadata immediately. Derived droplets need their own name and description. "
+    "set_droplet_metadata immediately. Derived droplets need their own name and description. "
     "Names, parent IDs, and verified status are compact CURRENT_STATE fields; retrieve descriptions only "
     "with droplets_summary(droplet_ids=[...]) when a specific droplet needs analysis. "
     "An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
@@ -766,6 +766,7 @@ class AiProvider:
             "anthropic_prompt_cache_enabled": self.config.anthropic_prompt_cache_enabled,
             "anthropic_cache_ttl": self.config.anthropic_cache_ttl,
             "anthropic_cache_mode": self.config.anthropic_cache_mode,
+            "responses_cache_mode": self.config.responses_cache_mode,
             "responses_prompt_cache_key_enabled": bool(
                 self.config.responses_prompt_cache_key_enabled
             ),
@@ -1046,6 +1047,13 @@ class AiProvider:
         The retry asks the model to choose; it neither invents a hardware call
         nor replays an earlier one. All transports use the same bounded policy.
         """
+        if getattr(self.config, "context_engine", "legacy") == "heap":
+            from .heap_provider import ask_heap
+            return await ask_heap(self, prompt, events, tools, call_tool, **options)
+        # Legacy is kept independently selectable during HEAP replay validation.
+        options.pop("heap_resources_provider", None)
+        options.pop("heap_required_guides_provider", None)
+        options.pop("heap_events_provider", None)
         retry_events = list(events)
         all_calls: list[dict[str, Any]] = []
         all_reasoning: list[str] = []
@@ -1235,7 +1243,9 @@ class AiProvider:
             initial_guides,
             initial_guide_feedback,
         )
-        effective_instructions = instructions_with_pinned_context(instructions, initial_stable_context)
+        effective_instructions = instructions_with_active_goal(
+            instructions_with_pinned_context(instructions, initial_stable_context), current
+        )
         volatile_message = current_state_message(
             current, conversation_turn=conversation_turn, objective_reference=objective_reference,
         )
@@ -1275,11 +1285,10 @@ class AiProvider:
             "preflight_compacted_tool_outputs": 0,
         }
         input_list: list[dict[str, Any]] = deepcopy(deduplicate_response_items(response_session.items)) if response_session else []
-        if objective_reference == "ACTIVE_GOAL":
-            active_goal = objective_input[0]["content"][len(DASHBOARD_ACTIVE_GOAL_PREFIX):]
-            input_list = [item for item in input_list if not (
-                item.get("role") == "user" and item.get("content") == active_goal
-            )]
+        # Older persisted sessions may still contain the pre-SYSTEM goal
+        # message. Remove it before rebuilding the request so a goal update
+        # has one canonical representation.
+        input_list = [item for item in input_list if not is_dashboard_active_goal_message(item)]
         if response_session and response_context_meta["prior_chars"] > response_context_limit:
             input_list = []
             response_session.items = []
@@ -1428,7 +1437,9 @@ class AiProvider:
             # CURRENT_STATE is a replaceable suffix. Refresh it after every
             # MCP round so changed droplet positions and statuses are visible
             # without asking the model to rediscover them with another summary.
-            effective_instructions = instructions_with_pinned_context(instructions, initial_stable_context)
+            effective_instructions = instructions_with_active_goal(
+                instructions_with_pinned_context(instructions, initial_stable_context), current
+            )
             objective_reference = replace_objective_context_messages(input_list, current, prompt)
             refreshed_volatile_message = current_state_message(
                 current,
@@ -1442,7 +1453,9 @@ class AiProvider:
             next_turn_context = turn_scoped_context(pinned_context)
             stable_context, selected_guides, guide_feedback = next_turn_context
             if stable_context != last_turn_context[0]:
-                effective_instructions = instructions_with_pinned_context(instructions, stable_context)
+                effective_instructions = instructions_with_active_goal(
+                    instructions_with_pinned_context(instructions, stable_context), current
+                )
             input_list[0] = response_guide_message(selected_guides, guide_feedback)
             last_turn_context = next_turn_context
             input_list.append(refreshed_volatile_message)
@@ -1581,7 +1594,9 @@ class AiProvider:
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
-        effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+        effective_instructions = instructions_with_active_goal(
+            instructions_with_pinned_context(instructions, stable_pinned), current
+        )
         objective_input, objective_reference = objective_context_messages(current, prompt)
         active_goal = active_goal_text(current)
         volatile_message = current_state_message(current, objective_reference=objective_reference)
@@ -1703,7 +1718,9 @@ class AiProvider:
                 break
             compacted_tool_history = compacted_tools = 0
             stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
-            effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+            effective_instructions = instructions_with_active_goal(
+                instructions_with_pinned_context(instructions, stable_pinned), current
+            )
             objective_reference = replace_objective_context_messages(messages, current, prompt)
             volatile_message = current_state_message(current, objective_reference=objective_reference)
             messages[0] = {"role": "system", "content": effective_instructions}
@@ -1824,7 +1841,9 @@ class AiProvider:
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
-        effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+        effective_instructions = instructions_with_active_goal(
+            instructions_with_pinned_context(instructions, stable_pinned), current
+        )
         objective_input, objective_reference = objective_context_messages(current, prompt)
         active_goal = active_goal_text(current)
         volatile_message = current_state_message(current, objective_reference=objective_reference)
@@ -1935,7 +1954,9 @@ class AiProvider:
                 break
             compacted_tool_history = compacted_tools = 0
             stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
-            effective_instructions = instructions_with_pinned_context(instructions, stable_pinned)
+            effective_instructions = instructions_with_active_goal(
+                instructions_with_pinned_context(instructions, stable_pinned), current
+            )
             objective_reference = replace_objective_context_messages(messages, current, prompt)
             volatile_message = current_state_message(current, objective_reference=objective_reference)
             messages = [item for item in messages if not is_dashboard_current_state_message(item)]
@@ -2131,7 +2152,9 @@ class AiProvider:
             pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
             stable_pinned, turn_guides = split_pinned_context(pinned)
             selected_guides, guide_feedback = split_turn_guides(turn_guides)
-            system = instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned)
+            system = instructions_with_active_goal(
+                instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned), current
+            )
             system += (
                 "\n\nClaude context layout: only the final user-message text block contains the "
                 "authoritative CURRENT_STATE. Its "
@@ -2391,9 +2414,39 @@ class AiProvider:
         on_retry_compact: Callable[[int], Awaitable[None]] | None = None,
         max_attempts: int | None = None,
     ) -> dict[str, Any]:
+        # HEAP owns the Responses transcript contract and replay policy. Keep
+        # the pre-existing legacy path independent so its established
+        # compaction/recovery callbacks are not run twice.
+        if getattr(self.config, "context_engine", "legacy") != "heap":
+            return await self._post_response_native(
+                payload,
+                on_retry=on_retry,
+                on_retry_compact=on_retry_compact,
+                max_attempts=max_attempts,
+            )
+        from .responses_contract import post_with_history_recovery
+
+        async def post(request):
+            return await self._post_response_native(
+                request, on_retry=on_retry, on_retry_compact=on_retry_compact,
+                max_attempts=max_attempts,
+            )
+
+        return await post_with_history_recovery(payload, post, on_retry)
+
+    async def _post_response_native(
+        self,
+        payload: dict[str, Any],
+        on_retry: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_retry_compact: Callable[[int], Awaitable[None]] | None = None,
+        max_attempts: int | None = None,
+    ) -> dict[str, Any]:
+        from .prompt_cache import responses_session_headers
+
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
+            **responses_session_headers(payload),
         }
         url = f"{self.config.base_url}/responses"
         attempt_limit = normalized_provider_attempt_limit(max_attempts)
@@ -3196,6 +3249,8 @@ def is_retryable_provider_stream_error(error: Any) -> bool:
 
 async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, Any]:
     """Return the canonical Response object from an OpenAI Responses SSE stream."""
+    from .responses_contract import ResponsesTranscriptError, validate_streamed_calls
+    streamed_calls = []
     latest_response: dict[str, Any] | None = None
     async for raw_line in lines:
         line = str(raw_line or "").strip()
@@ -3213,16 +3268,28 @@ async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, A
         if not isinstance(event, dict):
             continue
         event_type = str(event.get("type") or "")
+        if event_type in {"response.output_item.added", "response.output_item.done"}:
+            item = event.get("item") or {}
+            if item.get("type") in {"function_call", "tool_call"}:
+                streamed_calls.append((deepcopy(item), event_type.endswith(".done")))
         response = event.get("response")
         if isinstance(response, dict):
             latest_response = response
         if event_type == "response.completed":
             if not isinstance(response, dict):
                 raise RetryableProviderStreamError("Responses stream completed without a response object")
+            try:
+                validate_streamed_calls(streamed_calls, response)
+            except ResponsesTranscriptError as exc:
+                raise RetryableProviderStreamError(str(exc)) from exc
             return response
         if event_type == "response.incomplete":
             if not isinstance(response, dict):
                 raise RetryableProviderStreamError("Responses stream ended incomplete without a response object")
+            try:
+                validate_streamed_calls(streamed_calls, response)
+            except ResponsesTranscriptError as exc:
+                raise RetryableProviderStreamError(str(exc)) from exc
             return response
         if event_type in {"response.failed", "error"}:
             error = event.get("error")
@@ -3236,6 +3303,10 @@ async def decode_response_event_stream(lines: AsyncIterable[str]) -> dict[str, A
                 raise RetryableProviderStreamError(f"Provider Responses stream failed: {message}")
             raise RuntimeError(f"Provider Responses stream failed: {message}")
     if isinstance(latest_response, dict) and latest_response.get("status") in {"completed", "incomplete"}:
+        try:
+            validate_streamed_calls(streamed_calls, latest_response)
+        except ResponsesTranscriptError as exc:
+            raise RetryableProviderStreamError(str(exc)) from exc
         return latest_response
     raise RetryableProviderStreamError("Provider Responses stream ended before a completion event")
 
@@ -3326,6 +3397,18 @@ def apply_response_context_options(payload: dict[str, Any], config: AiConfig) ->
 
     if uses_chat_completions(config) or uses_anthropic_messages(config):
         return
+    from .prompt_cache import prompt_cache_mode
+    if (prompt_cache_mode(config) == "explicit"
+            and any(is_dashboard_current_state_message(item) for item in payload.get("input", []) if isinstance(item, dict))
+            and re.match(r"^gpt-(?:5\.6(?:[-.]|$)|6(?:[-.]|$))", str(config.model or ""))):
+        payload["prompt_cache_options"] = {"mode": "explicit", "ttl": "30m"}
+        # The default HEAP engine applies these boundaries while it builds the
+        # request. Keep the legacy engine on the same wire contract so an
+        # explicit comparison does not silently become an options-only probe.
+        from .context_stack import build_context_stack
+        from .heap_provider import add_cache_boundaries, prepare_responses_cache_blocks
+        prepare_responses_cache_blocks(payload)
+        add_cache_boundaries(payload, "responses", build_context_stack(payload), config)
     if not bool(getattr(config, "native_response_compaction_enabled", False)):
         return
     threshold = max(1, int(getattr(config, "native_response_compaction_threshold", 200_000) or 0))
@@ -3350,6 +3433,14 @@ def instructions_with_pinned_context(
     if not pinned:
         return instructions
     return f"{instructions}\n\n{pinned}"
+
+
+def instructions_with_active_goal(instructions: str, current: dict[str, Any]) -> str:
+    """Put the run's canonical goal in SYSTEM, replacing the prior revision."""
+    goal = active_goal_text(current)
+    if not goal:
+        return instructions
+    return f"{instructions}\n\n{DASHBOARD_ACTIVE_GOAL_PREFIX}{goal}"
 
 
 def stable_instructions_and_volatile_message(
@@ -3462,7 +3553,7 @@ def active_goal_text(current: dict[str, Any]) -> str:
 
 
 def objective_context_messages(current: dict[str, Any], prompt: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Put the full active goal once before the historical transcript."""
+    """Keep the full goal in SYSTEM and retain only a distinct user request."""
     goal = active_goal_text(current)
     if not goal:
         pending = current.get("PENDING_OBJECTIVE") or {}
@@ -3472,17 +3563,14 @@ def objective_context_messages(current: dict[str, Any], prompt: str) -> tuple[li
             else None
         )
         return [request_context_message(prompt)], request_reference
-    messages = [{"role": "user", "content": DASHBOARD_ACTIVE_GOAL_PREFIX + goal}]
-    if prompt.strip() != goal:
-        messages.append(request_context_message(prompt))
-    return messages, "ACTIVE_GOAL"
+    if prompt.strip() == goal:
+        return [], "SYSTEM_ACTIVE_GOAL"
+    return [request_context_message(prompt)], "SYSTEM_ACTIVE_GOAL"
 
 
 def refresh_cached_active_goal(messages: list[dict[str, Any]], current: dict[str, Any]) -> None:
-    """Keep one full goal at the front of the reusable Claude transcript."""
+    """Remove legacy transcript copies; the canonical goal now lives in SYSTEM."""
     goal = active_goal_text(current)
-    first_user = next((item for item in messages if item.get("role") == "user"
-                       and isinstance(item.get("content"), list)), None)
     for message in messages:
         if message.get("role") != "user" or not isinstance(message.get("content"), list):
             continue
@@ -3491,30 +3579,36 @@ def refresh_cached_active_goal(messages: list[dict[str, Any]], current: dict[str
             if not (block.get("type") == "text" and
                     str(block.get("text") or "").startswith(DASHBOARD_ACTIVE_GOAL_PREFIX))
         ]
+        if not goal:
+            continue
         for block in message["content"]:
-            if block.get("type") != "text" or not goal:
+            if block.get("type") != "text":
                 continue
-            if block.get("text") == DASHBOARD_REQUEST_PREFIX + goal:
-                block["text"] = "PRIOR_USER_REQUEST: See ACTIVE_GOAL above."
-            elif str(block.get("text") or "").startswith(DASHBOARD_HISTORICAL_PREFIX) and goal in block["text"]:
+            text = str(block.get("text") or "")
+            if text == DASHBOARD_REQUEST_PREFIX + goal:
+                block["text"] = "PRIOR_USER_REQUEST: See SYSTEM goal above."
+            elif text.startswith(DASHBOARD_HISTORICAL_PREFIX) and goal in text:
                 try:
-                    history = json.loads(block["text"][len(DASHBOARD_HISTORICAL_PREFIX):])
+                    history = json.loads(text[len(DASHBOARD_HISTORICAL_PREFIX):])
                 except (TypeError, ValueError):
                     continue
                 block["text"] = historical_context_message(history, redact_text=goal)["content"]
-    if goal and first_user is not None:
-        first_user["content"].insert(0, {"type": "text", "text": DASHBOARD_ACTIVE_GOAL_PREFIX + goal})
 
 
 def replace_objective_context_messages(
     messages: list[dict[str, Any]], current: dict[str, Any], prompt: str,
 ) -> str | None:
-    """Refresh the leading objective and request if a tool changes the goal."""
+    """Remove legacy goal/request blocks and retain the current request only."""
     updated, reference = objective_context_messages(current, prompt)
+    default_first = 0
+    if messages and messages[0].get("role") == "system":
+        default_first = 2
+    elif messages and messages[0].get("role") == "developer":
+        default_first = 1
     first = next(
         (index for index, item in enumerate(messages)
          if is_dashboard_active_goal_message(item) or is_dashboard_request_message(item)),
-        2 if messages and messages[0].get("role") == "system" else 0,
+        default_first,
     )
     messages[:] = [
         item for item in messages
