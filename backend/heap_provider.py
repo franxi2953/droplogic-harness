@@ -406,7 +406,23 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 'provider_base_url': identity['base_url'], **(details or {})})
         started = time.monotonic()
         if transport == 'responses':
-            data = await provider._post_response(payload, on_retry=options.get('on_retry'))
+            # HEAP owns the canonical transcript.  Responses providers can
+            # reject a replayed function-call transcript even though the
+            # recorded tool result is present (for example after a provider
+            # session/cache boundary).  Use the provider's read-only history
+            # recovery here as well as in the archived legacy path.  The
+            # recovery rewrites only this request into evidence and retries
+            # inference; it never re-executes a physical tool.
+            data, recovered_capture = await provider._post_response_with_tool_history_recovery(
+                payload,
+                on_retry=options.get('on_retry'),
+                on_retry_compact=None,
+                on_context_compacted=options.get('on_context_compacted'),
+                on_context_capture=options.get('on_context_capture'),
+                round_index=round_index,
+            )
+            if recovered_capture is not None:
+                capture = recovered_capture
             metrics = ap.model_response_metrics(data, round_index, time.monotonic() - started, payload)
         elif transport == 'chat_completions':
             data = await post_chat_stream(provider, payload, options.get('on_retry'))
