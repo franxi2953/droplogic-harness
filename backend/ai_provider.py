@@ -1307,6 +1307,8 @@ class AiProvider:
         options.pop("heap_resources_provider", None)
         options.pop("heap_required_guides_provider", None)
         options.pop("heap_events_provider", None)
+        options.pop("heap_run_memory_path", None)
+        options.pop("heap_run_id", None)
         retry_events = list(events)
         all_calls: list[dict[str, Any]] = []
         all_reasoning: list[str] = []

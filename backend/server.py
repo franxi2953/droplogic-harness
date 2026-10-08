@@ -6388,6 +6388,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 heap_resources_provider=heap_resources if use_heap else None,
                 heap_required_guides_provider=self.required_guide_context_paths if use_heap else None,
                 heap_events_provider=lambda: self.recorder.events_for_run(active_run_id),
+                heap_run_memory_path=response_context_path.parent / "run-memory.json" if use_heap else None,
+                heap_run_id=active_run_id if use_heap else None,
                 response_session_key=f"{self.recorder.run_id}:{profile_id}",
                 response_session_path=response_context_path,
                 response_session_profile_id=profile_id,

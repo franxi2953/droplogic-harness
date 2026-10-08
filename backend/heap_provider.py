@@ -32,7 +32,7 @@ def checkpoint_evidence(value):
 
 def import_event_delta(session, events, transport, prompt, *, initial=False):
     """Append outside observations once; native tool results already live here."""
-    from .ai_provider import MODEL_ATTACHMENTS_KEY, redact_image_wire_payload
+    from .context_events import project_external_event
     kinds = {'agent_prompt', 'agent_steer', 'goal_updated', 'goal_set', 'mcp_tool_result',
              'dashboard_tool_result', 'dashboard_event_wakeup_triggered'}
     if initial:
@@ -45,10 +45,9 @@ def import_event_delta(session, events, transport, prompt, *, initial=False):
             continue
         if not initial and kind in {'mcp_tool_result', 'dashboard_tool_result'} and event.get('via') == 'agent':
             continue
-        evidence = {key: value for key, value in event.items() if key not in {'_model_attachments', MODEL_ATTACHMENTS_KEY, 'context_capture'}}
-        # Historical/manual images refer to their recorded artifacts. Image
-        # bytes never become prose through the event-log import path.
-        evidence = redact_image_wire_payload(evidence)
+        evidence = project_external_event(event)
+        if evidence is None:
+            continue
         session.add('history', text_wire(transport, 'IMPORTED_HISTORICAL_EVIDENCE:\n' + compact_json(evidence)), label='External event evidence')
     session.event_cursor = len(events)
 
@@ -326,9 +325,12 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 'base_url': config.base_url, 'profile': options.get('response_session_profile_id') or config.active_profile,
                 'transport': transport, 'engine': 'heap-v1'}
     path = Path(options['response_session_path']).with_suffix('.heap.json') if options.get('response_session_path') else None
-    session = HeapSession(identity, path)
+    from .context_transfer import load_heap_session
+    from .context_events import clean_imported_history
+    session = load_heap_session(identity, path, options.get('heap_run_memory_path'), options.get('heap_run_id'))
     if session.pending:
         raise RuntimeError('The saved HEAP has unresolved tool calls. Inspect their event-log results before resuming; the Harness will not replay physical actions automatically.')
+    clean_imported_history(session, lambda text: text_wire(transport, text))
     catalog = {t['name']: t for t in filter_agent_tools(tools)}
     # Goal orchestration definitions are host tools, supplied after the MCP
     # exposure filter; their old "internal" label does not mean UI-only.
