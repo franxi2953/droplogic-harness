@@ -51,12 +51,12 @@ class CachePolicyTests(unittest.TestCase):
             select_ai_profile(config.ai, 'claude')
             self.assertTrue(config.ai.anthropic_prompt_cache_enabled)
 
-    def test_56_default_migration_preserves_other_models(self):
+    def test_development_defaults_to_explicit_for_all_responses_models(self):
         raw = {'researcher': {'enabled': False}, 'ai': {'active_profile': 'sol', 'profiles': [
             {'id': 'sol', 'model': 'gpt-5.6-sol', 'wire_api': 'responses'},
             {'id': 'other', 'model': 'gpt-6', 'wire_api': 'responses'}]}}
         cfg = load_config(raw_config=raw, apply_environment=False)
-        self.assertEqual(cfg.ai.profiles[0].responses_cache_mode, 'implicit')
+        self.assertEqual(cfg.ai.profiles[0].responses_cache_mode, 'explicit')
         self.assertEqual(cfg.ai.profiles[1].responses_cache_mode, 'explicit')
 
 

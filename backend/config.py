@@ -758,11 +758,11 @@ def resolve_ai_profile(profile: AiProfile, fallback: AiConfig) -> None:
     fill_profile_field(profile, "reasoning_summary", fallback.reasoning_summary)
     fill_profile_field(profile, "reasoning_context", fallback.reasoning_context)
     if profile.responses_cache_mode is None:
-        # Preserve older explicit settings on other models. GPT-5.6 defaults
-        # to implicit; a per-profile selection always takes precedence.
+        # HEAP uses one explicit Responses contract for every development
+        # profile. A per-profile selection still takes precedence for a
+        # deliberate compatibility comparison.
         legacy = "explicit" if (fallback.responses_explicit_cache_enabled or fallback.heap_responses_explicit_cache) else "implicit"
-        default = "implicit" if (profile.model or "").startswith("gpt-5.6") else legacy
-        profile.responses_cache_mode = fallback.responses_cache_mode or default
+        profile.responses_cache_mode = fallback.responses_cache_mode or legacy
     if profile.responses_cache_mode not in {"implicit", "explicit"}:
         raise ValueError("Responses cache mode must be implicit or explicit.")
     if not profile.chat_template_kwargs and fallback.chat_template_kwargs:

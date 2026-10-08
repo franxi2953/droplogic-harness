@@ -3905,9 +3905,9 @@ function settingsTabButton(id, label, icon) {
 }
 function settingsCacheControls(profile, index) {
   if (profile.wire_api !== "responses") return "";
-  const value = profile.responses_cache_mode || "implicit";
+  const value = profile.responses_cache_mode || "explicit";
   const path = escapeHtml(JSON.stringify(["ai", "profiles", index, "responses_cache_mode"]));
-  return `<div class="settings-grid"><label class="settings-field"><span>Prompt cache mode</span><select data-setting-path="${path}" data-setting-kind="string"><option value="implicit" ${value === "implicit" ? "selected" : ""}>Implicit</option><option value="explicit" ${value === "explicit" ? "selected" : ""}>Explicit</option></select></label></div><p class="settings-note">Implicit lets the provider choose cache boundaries. Explicit marks the reusable Harness prefix. Test support before selecting explicit. The test makes up to two small, billable streaming requests without tools; it does not save settings.</p><div class="settings-actions"><button type="button" data-test-settings="explicit_cache" data-profile-id="${escapeHtml(profile.id)}">Test explicit support</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id + ":explicit_cache")}" role="status"></span></div>`;
+  return `<div class="settings-grid"><label class="settings-field"><span>Prompt cache mode</span><select data-setting-path="${path}" data-setting-kind="string"><option value="implicit" ${value === "implicit" ? "selected" : ""}>Implicit</option><option value="explicit" ${value === "explicit" ? "selected" : ""}>Explicit</option></select></label></div><p class="settings-note">Development uses the explicit cache contract through RKAPI. Implicit remains available for a controlled comparison. The test makes up to two small, billable streaming requests without tools; it does not save settings.</p><div class="settings-actions"><button type="button" data-test-settings="explicit_cache" data-profile-id="${escapeHtml(profile.id)}">Test explicit support</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id + ":explicit_cache")}" role="status"></span></div>`;
 }
 function settingsTestResultKey(target, profileId = "") {
   return target === "explicit_cache" ? `${profileId}:explicit_cache` : profileId || target;
