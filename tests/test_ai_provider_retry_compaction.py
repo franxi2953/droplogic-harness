@@ -25,6 +25,7 @@ from backend.ai_provider import (
     response_context_items,
     save_response_context_session,
     apply_response_context_options,
+    apply_chat_options,
     chat_assistant_message,
     chat_model_response_metrics,
     context_compaction_strategy,
@@ -51,6 +52,34 @@ from backend.config import AiConfig
 
 
 class RetryPayloadCompactionTests(unittest.TestCase):
+    def test_dgx_payload_uses_gateway_reasoning_and_single_tool_controls(self) -> None:
+        config = AiConfig(
+            provider_name="dgx",
+            reasoning_effort="high",
+            reasoning_summary="full",
+        )
+        payload: dict = {}
+        apply_chat_options(payload, config)
+        self.assertEqual(payload["reasoning_effort"], "high")
+        self.assertEqual(payload["x_dgx_reasoning_visibility"], "full")
+        self.assertFalse(payload["parallel_tool_calls"])
+
+        payload = {}
+        config.reasoning_summary = "detailed"
+        apply_chat_options(payload, config)
+        self.assertEqual(payload["x_dgx_reasoning_visibility"], "summary")
+
+        payload = {}
+        config.reasoning_summary = "none"
+        apply_chat_options(payload, config)
+        self.assertEqual(payload["x_dgx_reasoning_visibility"], "hidden")
+
+        payload = {}
+        config.provider_name = "openai"
+        apply_chat_options(payload, config)
+        self.assertNotIn("x_dgx_reasoning_visibility", payload)
+        self.assertNotIn("parallel_tool_calls", payload)
+
     def test_ask_with_tools_redacts_next_guides_from_final_text(self) -> None:
         async def exercise() -> dict:
             provider = AiProvider(
