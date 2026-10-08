@@ -380,6 +380,55 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses(self):
         await self.exercise('responses')
 
+    async def test_heap_responses_history_recovery_retries_without_replaying_tools(self):
+        """A Responses history 400 is recovered inside HEAP, once, read-only."""
+        provider = AiProvider(AiConfig(
+            context_engine='heap', model='test-model', wire_api='responses',
+            api_key='test', base_url='https://example.invalid/v1',
+        ))
+        requests, executed, recovery_events = [], [], []
+        failure_once = True
+
+        async def post(payload, **_options):
+            nonlocal failure_once
+            requests.append(deepcopy(payload))
+            if len(requests) == 1:
+                return {'output': [{'type': 'function_call', 'name': 'search_tools',
+                                    'call_id': 'search-1', 'arguments': '{"query":"verify"}'}], 'usage': {}}
+            if len(requests) == 2:
+                return {'output': [{'type': 'function_call', 'name': 'call_tool',
+                                    'call_id': 'verify-1', 'arguments': json.dumps({
+                                        'name': 'verify_droplets', 'arguments': {'frame_idx': 3},
+                                    })}], 'usage': {}}
+            if failure_once:
+                failure_once = False
+                raise RuntimeError('400 Bad Request: No tool output found for function call verify-1')
+            self.assertIn('PROVIDER TOOL HISTORY RECOVERY', json.dumps(payload))
+            return {'output': [{'type': 'message', 'role': 'assistant',
+                                'content': [{'type': 'output_text', 'text': 'Recovered and continued.'}]}], 'usage': {}}
+
+        async def call(name, args):
+            executed.append((name, args))
+            if name == 'verify_droplets':
+                return {'ok': True, 'verified': True, 'frame_idx': args['frame_idx']}
+            raise AssertionError(f'unexpected tool: {name}')
+
+        async def compacted(details):
+            recovery_events.append(details)
+
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            result = await provider.ask_with_tools(
+                'Verify the droplets.', [], [TOOL], call,
+                response_session_path=Path(directory) / 'session.json',
+                on_context_compacted=compacted,
+            )
+
+        self.assertEqual(executed, [('verify_droplets', {'frame_idx': 3})])
+        self.assertIn('Recovered and continued.', result['text'])
+        self.assertEqual(len(requests), 4)
+        self.assertTrue(any(item.get('scope') == 'provider_tool_history_recovery' for item in recovery_events))
+
     async def test_chat_local(self):
         await self.exercise('chat_completions')
 
