@@ -11,8 +11,8 @@ previous/current HEAP boundaries, with a requested TTL of 30 minutes. Content
 after those boundaries remains outside those explicit cache writes. Exact
 prefix matching is still required; choosing a mode does not guarantee a hit.
 
-GPT-5.6 profiles default to implicit. Other existing profiles retain their
-legacy explicit policy unless a profile mode is chosen. Claude retains its
+Development profiles default to explicit Responses caching through RKAPI.
+Implicit remains available only for a controlled comparison. Claude retains its
 separate `cache_control` policy and configured TTL, currently one hour.
 
 **Test explicit support** tests the selected endpoint and model using the
@@ -38,12 +38,11 @@ support never changes the selected mode. Save & apply persists the choice;
 future calls use it, and any call already running finishes with its original
 provider settings.
 
-On 2026-10-08 the live lab probe confirmed implicit caching: the second
-streaming control request reused 6,232 of 6,235 input tokens. Explicit controls
-were rejected in an earlier probe; the later endpoint accepted them but wrote
-additional tokens in the changing suffix. Acceptance alone does not establish
-that the requested explicit boundaries were applied. Growing HEAP prefix
-estimates and provider measured cache reads remain different measurements.
+The live probes record provider behavior separately from the requested policy.
+RKAPI may reject or intermittently mishandle explicit fields; the development
+request shape remains explicit so a later endpoint change does not require a
+different Harness implementation. Growing HEAP prefix estimates and provider
+measured cache reads remain different measurements.
 
 API references:
 

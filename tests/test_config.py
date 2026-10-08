@@ -112,7 +112,7 @@ external_files_enabled = false
             cfg = load_config("config.example.toml")
         self.assertFalse(cfg.ai.external_files_enabled)
         self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
-        self.assertEqual(cfg.ai.active_profile, "gpt-5-6-sol")
+        self.assertEqual(cfg.ai.active_profile, "gpt-6-sol")
 
     def test_legacy_filesystem_settings_cannot_enable_servers(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
@@ -247,7 +247,7 @@ external_files_enabled = false
         example_path = Path(__file__).resolve().parents[1] / "config.example.toml"
         example = tomllib.loads(example_path.read_text(encoding="utf-8"))["ai"]
 
-        self.assertEqual(example["active_profile"], "gpt-5-6-sol")
+        self.assertEqual(example["active_profile"], "gpt-6-sol")
         self.assertGreaterEqual(len(example["profiles"]), 1)
         profile = next(item for item in example["profiles"] if item["id"] == "dgx-gateway")
         self.assertEqual(profile["id"], "dgx-gateway")
@@ -280,12 +280,12 @@ external_files_enabled = false
 
         self.assertEqual(
             [profile.model for profile in cloud_profiles],
-            ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol"],
+            ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-terra", "gpt-6-sol"],
         )
         self.assertTrue(all(profile.reasoning_effort == "xhigh" for profile in cloud_profiles))
         self.assertEqual(
             [profile.wire_api for profile in cloud_profiles],
-            ["anthropic_messages", "anthropic_messages", "responses", "responses"],
+            ["anthropic_messages", "anthropic_messages", "responses", "responses", "responses", "responses"],
         )
 
     def test_native_response_compaction_defaults_are_explicitly_disabled(self) -> None:
