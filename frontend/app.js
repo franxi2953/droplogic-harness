@@ -2317,6 +2317,49 @@ function formatAiState(ai) {
   return parts.join(" / ");
 }
 
+function updatePromptPresetUi() {
+  const select = $("promptPreset");
+  const button = $("loadPromptPreset");
+  if (!select && !button) return;
+  const historical = state.viewingHistorical === true || state.runHistoryLoading;
+  if (select) select.disabled = historical;
+  if (button) button.disabled = historical || select?.value === "custom";
+}
+
+async function loadPromptPreset() {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
+  const select = $("promptPreset");
+  const input = $("agentPrompt");
+  const key = select?.value || "custom";
+  if (key === "custom" || !input) return;
+  const files = {
+    ivt_reuse_cartridge: "/prompt_presets/ivt_reuse_cartridge.md",
+  };
+  const path = files[key];
+  if (!path) return;
+  const button = $("loadPromptPreset");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading…";
+  }
+  try {
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    input.value = await response.text();
+    input.focus();
+  } catch (error) {
+    appendEvent({
+      ts: new Date().toISOString(),
+      type: "ui_error",
+      level: "error",
+      message: `Could not load prompt preset: ${error.message}`,
+    });
+  } finally {
+    if (button) button.textContent = "Load";
+    updatePromptPresetUi();
+  }
+}
+
 function renderGoalStrip() {
   const strip = $("goalStrip");
   if (!strip) return;
@@ -2347,6 +2390,7 @@ function renderGoalStrip() {
     toggleButton.disabled = historical || !hasGoal || complete;
   }
   if (clearButton) clearButton.disabled = historical || !hasGoal;
+  updatePromptPresetUi();
 }
 
 function setGoalFromPrompt() {
@@ -5130,6 +5174,8 @@ window.addEventListener("DOMContentLoaded", () => {
   $("settingsClose")?.addEventListener("click", closeSettings);
   $("settingsReload")?.addEventListener("click", requestSettings);
   $("settingsSave")?.addEventListener("click", saveSettings);
+  $("promptPreset")?.addEventListener("change", updatePromptPresetUi);
+  $("loadPromptPreset")?.addEventListener("click", loadPromptPreset);
   $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
   $("settingsForm")?.addEventListener("click", (event) => {
     const tab = event.target.closest("[data-settings-tab]");
