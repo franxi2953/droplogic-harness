@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .atomic_state import write_atomic_text
-from .config import COCKPIT_ROOT, CockpitConfig, AiProfile, load_config, load_json
+from .config import HARNESS_ROOT, CockpitConfig, AiProfile, load_config, load_json
 
 WEBHOOK_URL = "https://example.invalid/webhooks/protocol-progress"
 
@@ -90,7 +90,7 @@ def toml_document(raw: dict) -> str:
             return "{ " + ", ".join(f"{json.dumps(str(k))} = {encode(v)}" for k, v in value.items() if v is not None) + " }"
         raise ValueError("Settings must contain JSON values and finite numbers.")
 
-    lines = ["# Saved by DropLogic Dashboard Settings. Private credentials: do not commit this file."]
+    lines = ["# Saved by DropLogic Harness Settings. Private credentials: do not commit this file."]
     def table(values, path=()):
         if path:
             lines.extend(["", "[" + ".".join(json.dumps(k) for k in path) + "]"])
@@ -105,7 +105,7 @@ def toml_document(raw: dict) -> str:
 
 
 def effective_document(config: CockpitConfig) -> dict:
-    path = Path(config.config_path or COCKPIT_ROOT / "config.example.toml")
+    path = Path(config.config_path or HARNESS_ROOT / "config.example.toml")
     raw = load_json(path)
     result = copy.deepcopy(raw)
     effective = asdict(config)
@@ -180,7 +180,7 @@ def validate_settings(raw: dict, path: Path) -> CockpitConfig:
     cfg = load_config(str(path), raw_config=raw, apply_environment=False)
     for name in ("live_frame_interval_seconds", "live_scene_interval_seconds", "live_streamer_interval_seconds", "live_state_interval_seconds"):
         if getattr(cfg, name) <= 0: raise ValueError(f"{name} must be greater than zero.")
-    if not 1024 <= cfg.port <= 65533: raise ValueError("Dashboard port must be between 1024 and 65533.")
+    if not 1024 <= cfg.port <= 65533: raise ValueError("Harness port must be between 1024 and 65533.")
     if cfg.ai.max_context_tokens is not None and cfg.ai.max_context_tokens < 1000:
         raise ValueError("Context budget must be at least 1000 tokens.")
     if cfg.ai.goal_max_chars <= 0:
@@ -201,7 +201,7 @@ def validate_settings(raw: dict, path: Path) -> CockpitConfig:
 class SettingsMixin:
     def settings_state(self) -> dict:
         document = effective_document(self.config)
-        path = Path(self.config.config_path or COCKPIT_ROOT / "config.example.toml")
+        path = Path(self.config.config_path or HARNESS_ROOT / "config.example.toml")
         masked, secrets = mask_secrets(document)
         return {"config": masked, "secret_paths": secrets,
                 "configured_secret_paths": [p for p in secrets if at_path(document, p)],
@@ -212,7 +212,7 @@ class SettingsMixin:
 
     def settings_candidate(self, message: dict) -> tuple[dict, CockpitConfig, Path]:
         old = effective_document(self.config)
-        path = Path(self.config.config_path or COCKPIT_ROOT / "config.example.toml")
+        path = Path(self.config.config_path or HARNESS_ROOT / "config.example.toml")
         if message.get("revision") != revision_for(path, old):
             raise ValueError("Configuration changed since this page loaded. Reload Settings before saving.")
         raw = restore_unchanged_secrets(message.get("config", {}), old)
@@ -285,7 +285,7 @@ class SettingsMixin:
                                        timeout_seconds=hook.timeout_seconds)
             return await notifier.send(protocol="DropLogic notification test", run_id="settings-test",
                                        status="running", step=0, total_steps=0,
-                                       detail="Test notification sent from Dashboard Settings.")
+                                       detail="Test notification sent from Harness Settings.")
         if target not in {"api", "explicit_cache"}: raise ValueError("Unknown connection test.")
         from .config import select_ai_profile
         select_ai_profile(candidate.ai, str(message.get("profile_id") or ""))
@@ -331,7 +331,7 @@ class SettingsMixin:
             setattr(self.ai, name, getattr(old_ai, name, {}))
         hook = candidate.protocol_webhook
         roots = tuple(Path(p) for p in [candidate.runs_dir, candidate.captures_dir,
-                                      str(self.recorder.runs_dir), COCKPIT_ROOT])
+                                      str(self.recorder.runs_dir), HARNESS_ROOT])
         self.protocol_webhook = ProtocolWebhook(url=hook.url if hook.enabled else "", secret=hook.secret,
             secret_env=hook.secret_env, timeout_seconds=hook.timeout_seconds,
             max_image_bytes=hook.max_image_bytes, allowed_roots=roots)
@@ -361,7 +361,7 @@ class SettingsMixin:
             self._audio_transcriber = None
         deferred = []
         if (previous.host, previous.port) != (candidate.host, candidate.port):
-            deferred.append("Dashboard listen address/port: next dashboard start")
+            deferred.append("Harness listen address/port: next dashboard start")
         if asdict(previous.mcp) != asdict(candidate.mcp):
             deferred.append("MCP launch command/environment: next explicit MCP start; output destinations apply now")
         if any(previous.researcher.get(k) != candidate.researcher.get(k) for k in ("port", "private_dir")):

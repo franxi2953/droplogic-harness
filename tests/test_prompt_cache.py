@@ -18,20 +18,6 @@ from backend.settings import effective_document, toml_document
 
 
 class CachePolicyTests(unittest.TestCase):
-    def test_explicit_legacy_responses_adds_breakpoint_to_reusable_prefix(self):
-        config = AiConfig(model='gpt-6.1-sol', wire_api='responses', context_engine='legacy',
-                          responses_cache_mode='explicit')
-        payload = {'input': [
-            {'role': 'developer', 'content': 'Stable Harness instructions'},
-            {'type': 'function_call_output', 'call_id': 'c1', 'output': 'Physical evidence'},
-            {'role': 'user', 'content': 'CURRENT_STATE (authoritative, replaceable):\n{}'},
-        ]}
-        apply_response_context_options(payload, config)
-        self.assertEqual(payload['prompt_cache_options'], {'mode': 'explicit', 'ttl': '30m'})
-        self.assertEqual(payload['input'][0]['content'][0]['prompt_cache_breakpoint'], {'mode': 'explicit'})
-        self.assertEqual(payload['input'][1]['output'][0]['prompt_cache_breakpoint'], {'mode': 'explicit'})
-        self.assertNotIn('prompt_cache_breakpoint', payload['input'][2]['content'])
-
     def test_implicit_overrides_both_old_explicit_flags_on_wire(self):
         config = AiConfig(model='gpt-5.6-sol', responses_cache_mode='implicit',
                           responses_explicit_cache_enabled=True, heap_responses_explicit_cache=True)
@@ -65,7 +51,7 @@ class CachePolicyTests(unittest.TestCase):
             select_ai_profile(config.ai, 'claude')
             self.assertTrue(config.ai.anthropic_prompt_cache_enabled)
 
-    def test_default_development_policy_is_explicit_for_all_responses_models(self):
+    def test_development_defaults_to_explicit_for_all_responses_models(self):
         raw = {'researcher': {'enabled': False}, 'ai': {'active_profile': 'sol', 'profiles': [
             {'id': 'sol', 'model': 'gpt-5.6-sol', 'wire_api': 'responses'},
             {'id': 'other', 'model': 'gpt-6', 'wire_api': 'responses'}]}}

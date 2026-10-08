@@ -1,1 +1,1 @@
-"""DropLogic Dashboard backend."""
+"""DropLogic Harness backend."""

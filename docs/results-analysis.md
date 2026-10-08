@@ -1,6 +1,6 @@
 # Results Analysis
 
-Results Analysis is part of Dashboard. Its scientific agent runs in a detached
+Results Analysis is part of Harness. Its scientific agent runs in a detached
 Linux Docker container; the host backend only sends messages, observes completion
 and serves files. There is no host shell tool for this agent.
 
@@ -11,9 +11,9 @@ and serves files. There is no host shell tool for this agent.
    The new `[researcher]` settings are optional: defaults enable the integration.
 3. Run `./start.ps1 -Open`. The first launch builds the scientific image and may
    take several minutes. Later launches reuse the container when code and
-   configuration match. If Docker is unavailable, Dashboard still opens and the
+   configuration match. If Docker is unavailable, Harness still opens and the
    analysis panel explains that the researcher is offline.
-4. Select a Dashboard run and open **Results Analysis**. Choose the model and
+4. Select a Harness run and open **Results Analysis**. Choose the model and
    permissions, then send a message. Create additional conversations with `+`.
 
 The model selector uses the existing `[[ai.profiles]]`, including custom URLs,
@@ -23,12 +23,12 @@ inline keys, `[ai.api_keys]`, and `api_key_env` resolved on the host. Supported
 available to the hardware agent but are excluded from Results Analysis.
 The API endpoint must support the corresponding CLI's native protocol, including
 streaming and tool calls. API keys and reasoning effort come from the selected
-profile; arbitrary Dashboard adapter kwargs are not forwarded to the CLIs.
+profile; arbitrary Harness adapter kwargs are not forwarded to the CLIs.
 Custom gateway compatibility must be tested with that gateway.
 
 The launcher writes a private, AI-only TOML under `researcher.private_dir` and
 mounts that file at `/config/config.toml`. It contains resolved profiles/keys and
-a generated local service token. The full Dashboard configuration, hardware
+a generated local service token. The full Harness configuration, hardware
 settings, repositories, home directories and Docker socket are not mounted.
 Never commit the generated private directory. With `[paths].root`, it defaults
 to `Documents/DropLogic/.runtime/researcher`; legacy installations keep their
@@ -40,13 +40,13 @@ the container: these permissions do not provide secret isolation from agent code
 
 | Container path | Host source | Access |
 | --- | --- | --- |
-| `/sources/dashboard` | Resolved Dashboard runs directory | Read-only |
+| `/sources/dashboard` | Resolved Harness runs directory | Read-only |
 | `/sources/captures` | Legacy separate DropLogic captures directory, when configured | Read-only |
 | `/sources/<id>` | Explicit additional results directory | Read-only |
 | `/runs` | `researcher.runs_dir` | Read/write, shared across analysis sessions |
 | `/config/config.toml` | Generated private AI configuration | Read-only |
 
-The Dashboard control agent can create and revise Markdown notes with
+The Harness control agent can create and revise Markdown notes with
 `run_note_list`, `run_note_read`, and `run_note_write`. Notes are scoped to the
 current experiment at `runs/<run_id>/notes/` on the host and available to the
 researcher at `/sources/dashboard/<run_id>/notes/`. Updates require the revision
@@ -60,8 +60,8 @@ Each analysis session has `session.json`, `workspace/`, and `artifacts/` beneath
 and credentials remain outside the experiment folder. Conversations, tool
 events, model metadata and accepted
 requests live in `/runs/.researcher.sqlite3` with SQLite WAL persistence. These
-files survive Dashboard/container restarts. Sessions are associated with the
-originating Dashboard run. The agent may inspect and modify other analysis
+files survive Harness/container restarts. Sessions are associated with the
+originating Harness run. The agent may inspect and modify other analysis
 sessions as requested; session directories are organizational, not isolation
 boundaries. Original source mounts are read-only even in full mode.
 
@@ -82,7 +82,7 @@ Network access is enabled for model APIs/package installation. This is filesyste
 isolation, not isolation from the laboratory network.
 
 Tools, retries and context management belong to the official harness, not a
-second Dashboard agent loop. The bridge records native JSON events and renders
+second Harness agent loop. The bridge records native JSON events and renders
 messages, exposed reasoning, tools and usage. It never requests hidden reasoning
 or invents usage from displayed text. Claude partial text/thinking streams into
 the conversation; Codex is rendered at the granularity exposed by `exec --json`.
@@ -111,12 +111,12 @@ path = 'D:\Experiments\exports'
 ```
 
 Paths resolve beside the main config. Built-in source paths come from the existing
-Dashboard output settings. The writable runs directory must not overlap sources;
+Harness output settings. The writable runs directory must not overlap sources;
 the private control directory must sit outside every data mount. Drive roots,
 the current home and the repository root are rejected as sources. The researcher
-port is bound to loopback only. HTTP between Dashboard and the container uses a
-generated token; browser requests go through Dashboard on its existing port.
-Keep Dashboard itself local or behind its existing trusted access boundary.
+port is bound to loopback only. HTTP between Harness and the container uses a
+generated token; browser requests go through Harness on its existing port.
+Keep Harness itself local or behind its existing trusted access boundary.
 
 ## Using the workspace
 
@@ -154,16 +154,16 @@ Switching back also starts fresh with that portable history. Files remain shared
 Completion requires a successful native terminal event, nonempty final response
 and successful process exit; text alone never marks a failed request complete.
 
-The Dashboard control agent can call `researcher_submit(prompt, session_id?)`.
+The Harness control agent can call `researcher_submit(prompt, session_id?)`.
 It returns `dashboard_operation` with a `researcher_task_finished` event filter.
 The agent arms the existing `dashboard_wait_for_event` and ends its turn. On the
 event, it can notify the user or continue the experiment according to its goal.
 Default model/permissions for these delegated requests come from `[researcher]`.
-The analysis UI always displays terminal status and Dashboard shows a notification
+The analysis UI always displays terminal status and Harness shows a notification
 even when a different run is selected. Finishing analysis does not complete the
 experiment's goal automatically.
 
-Closing a browser or Dashboard leaves Docker jobs running. Dashboard reconciles
+Closing a browser or Harness leaves Docker jobs running. Harness reconciles
 terminal results from persistent task records after reconnecting and records them
 in the originating run. Restarting the container marks previously running jobs
 `interrupted` and preserves queued messages; it does not replay uncertain commands.
@@ -176,7 +176,7 @@ container and shared session files.
 
 Each analysis conversation can store one persistent goal. Its text and status
 (`active`, `paused` or `completed`) live in the Researcher SQLite database and
-survive browser, Dashboard and container restarts. An active goal is added to the
+survive browser, Harness and container restarts. An active goal is added to the
 system instructions for every native turn; a paused goal is supplied only as
 context. Setting a goal does not silently start a model request.
 
@@ -194,7 +194,7 @@ event log identifies the interrupted and steering task IDs.
 ## Verification
 
 `python -m unittest discover -s tests -v` covers acceptance/recovery, permissions,
-CLI configuration, session continuity, mount configuration, file traversal, and existing Dashboard
+CLI configuration, session continuity, mount configuration, file traversal, and existing Harness
 behavior. `python scripts/test_results_analysis_ui.py` exercises the browser
 against a local synthetic service without credentials or hardware. It requires
 Playwright and Chromium. `python -m unittest researcher.test_container -v` is an

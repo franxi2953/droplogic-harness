@@ -7,6 +7,7 @@ from typing import Any
 from .context_builder import (
     STATE_SNAPSHOT_TOOLS,
     bounded_projection,
+    build_model_context,
     confirmed_progress_event,
     encoded_json_length,
     project_tool_result,
@@ -14,15 +15,13 @@ from .context_builder import (
 )
 
 
-CHECKPOINT_NEW_EVENT_TRIGGER = 40
-CHECKPOINT_NEW_CHARS_TRIGGER = 40_000
 CHECKPOINT_SUMMARY_REQUEST_CHARS = 24_000
 CHECKPOINT_MEMORY_CHARS = 8_000
 CHECKPOINT_REPEATABLE_TOOL_RESULTS = {
     "calibration_stage_jog", "dashboard_list_events", "read_context_file",
     "droplet_info", "visualizer_frame", "planning_job_status",
 }
-CONTEXT_MEMORY_SECTIONS = (
+LEGACY_CONTEXT_MEMORY_SECTIONS = (
     "Objective and success criteria",
     "Confirmed progress and decisions",
     "Blockers and unresolved questions",
@@ -30,13 +29,15 @@ CONTEXT_MEMORY_SECTIONS = (
     "Artifacts and locations",
     "User preferences and constraints",
 )
+CONTEXT_MEMORY_SECTIONS = ("Historical memory",)
 
 
 def parse_context_memory_summary(text: str) -> list[str] | None:
-    """Accept only the stable six-section memory contract."""
+    """Read historical memory, including valid six-section legacy files."""
     value = str(text or "").strip()
     headings = list(re.finditer(r"(?m)^## (.+?)\s*$", value))
-    if [match.group(1).strip() for match in headings] != list(CONTEXT_MEMORY_SECTIONS):
+    names = [match.group(1).strip() for match in headings]
+    if names not in (list(CONTEXT_MEMORY_SECTIONS), list(LEGACY_CONTEXT_MEMORY_SECTIONS)):
         return None
     if value[:headings[0].start()].strip():
         return None
@@ -46,30 +47,14 @@ def parse_context_memory_summary(text: str) -> list[str] | None:
 
 
 def fit_context_memory_summary(text: str, max_chars: int) -> str:
-    """Shorten valid sections independently so no heading is lost at the cap."""
+    """Validate the bounded memory; never silently cut decisions or constraints."""
     bodies = parse_context_memory_summary(text)
     if bodies is None:
-        raise ValueError("Context memory must contain the six required sections in order")
-    headings = [f"## {name}\n" for name in CONTEXT_MEMORY_SECTIONS]
-    overhead = sum(len(heading) for heading in headings) + 2 * (len(headings) - 1)
-    if overhead + 2 * len(bodies) > max_chars:
-        raise ValueError("Context memory limit is too small for the required sections")
-    remaining = max(0, int(max_chars) - overhead - len(bodies))
-    allowances = [0] * len(bodies)
-    unfinished = set(range(len(bodies)))
-    while remaining and unfinished:
-        share = max(1, remaining // len(unfinished))
-        for index in tuple(unfinished):
-            allocated = min(share, len(bodies[index]) - allowances[index], remaining)
-            allowances[index] += allocated
-            remaining -= allocated
-            if allowances[index] >= len(bodies[index]):
-                unfinished.remove(index)
-    result = "\n\n".join(
-        heading + (body[:allowance].rstrip() + "…" if allowance < len(body) else body)
-        for heading, body, allowance in zip(headings, bodies, allowances)
-    )
-    return result
+        raise ValueError("Context memory must contain a Historical memory section")
+    value = str(text).strip()
+    if len(value) > max_chars:
+        raise ValueError("Context memory exceeds the requested length; summarize it again")
+    return value
 
 
 def checkpoint_evidence_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -77,7 +62,6 @@ def checkpoint_evidence_events(events: list[dict[str, Any]]) -> list[dict[str, A
     calls = tool_call_arguments_by_event_id(events)
     calls.update({str(event.get("t")): event.get("arguments") or {} for event in events
                   if event.get("type") == "dashboard_tool_call" and event.get("t") is not None})
-    messages = [index for index, event in enumerate(events) if event.get("type") == "agent_message"][-4:]
     evidence = []
     omitted_tools: dict[str, dict[str, Any]] = {}
     for index, event in enumerate(events):
@@ -88,11 +72,13 @@ def checkpoint_evidence_events(events: list[dict[str, Any]]) -> list[dict[str, A
             if text:
                 if kind == "agent_event_wakeup" and "WAKEUP INSTRUCTION:" in str(text):
                     text = str(text).split("WAKEUP INSTRUCTION:", 1)[1].split("TRIGGER EVENT:", 1)[0].strip()
-                evidence.append({**base, "text": str(text)[:600 if kind == "agent_event_wakeup" else 1600]})
-        elif kind == "agent_message" and index in messages:
+                # Operator instructions must reach the summarizer in full. Large
+                # messages are uploaded in ordered fragments below, not truncated.
+                evidence.append({**base, "text": str(text)})
+        elif kind == "agent_message":
             text = str(event.get("text") or "").strip()
             if text and not text.startswith("NEXT_GUIDES:"):
-                evidence.append({**base, "text": text[:900]})
+                evidence.append({**base, "text": text})
         elif kind in {"mcp_tool_result", "dashboard_tool_result"}:
             tool = str(event.get("tool") or "")
             failed = event.get("ok") is False or bool(event.get("error")) or not confirmed_progress_event(event)
@@ -119,18 +105,40 @@ def checkpoint_evidence_events(events: list[dict[str, Any]]) -> list[dict[str, A
     return evidence
 
 
-def checkpoint_summary_chunks(evidence: list[dict[str, Any]], previous_summary: str) -> list[list[dict[str, Any]]]:
+def checkpoint_summary_chunks(
+    evidence: list[dict[str, Any]], previous_summary: str, *,
+    request_chars: int = CHECKPOINT_SUMMARY_REQUEST_CHARS,
+    memory_chars: int = CHECKPOINT_MEMORY_CHARS,
+) -> list[list[dict[str, Any]]]:
     """Bound each upload, leaving room for the structured summary carried forward."""
-    carried = max(len(previous_summary), CHECKPOINT_MEMORY_CHARS)
+    carried = max(len(previous_summary), memory_chars)
     # Keep the complete request (carried memory, evidence, framing, and JSON
     # overhead) well below the provider context limit. A later block receives
-    # the previous block's six-section memory, never the entire event log.
-    budget = CHECKPOINT_SUMMARY_REQUEST_CHARS - carried - 1_800
+    # the previous block's historical memory, never the entire event log.
+    budget = request_chars - carried - 1_800
     if budget < 2_000:
         raise ValueError("Previous context memory leaves too little room for evidence")
     chunks = []
     current = []
+    expanded = []
     for event in evidence:
+        if encoded_json_length([event]) > budget and isinstance(event.get("text"), str):
+            # JSON escaping can expand text; measure the actual upload size.
+            text = event["text"]
+            offset = 0
+            fragments = []
+            while offset < len(text):
+                end = min(len(text), offset + max(1, budget // 6 - 200))
+                fragments.append({**event, "text": text[offset:end], "fragment": len(fragments) + 1})
+                offset = end
+            for fragment in fragments:
+                fragment["fragment_count"] = len(fragments)
+            expanded.extend(fragments)
+        else:
+            expanded.append(event)
+    for event in expanded:
+        if encoded_json_length([event]) > budget:
+            raise ValueError("A historical evidence item exceeds the summary upload budget")
         if current and encoded_json_length([*current, event]) > budget:
             chunks.append(current)
             current = []
@@ -176,7 +184,7 @@ class ContextMemoryMixin:
         if not self.config.ai.ai_context_summary_enabled or not self.ai.configured:
             return checkpoint
 
-        target_count = self.context_checkpoint_target_count(events)
+        target_count = self.context_checkpoint_target_count(events, checkpoint)
         if target_count <= 0:
             return checkpoint
 
@@ -232,14 +240,14 @@ class ContextMemoryMixin:
                             on_context_capture=self.capture_model_context,
                         )
                         if parse_context_memory_summary(candidate) is None:
-                            raise ValueError("omitted or reordered required sections")
-                        summary = candidate
+                            raise ValueError("missing historical memory")
+                        summary = fit_context_memory_summary(candidate, CHECKPOINT_MEMORY_CHARS)
                         break
                     except ValueError:
                         if attempt:
                             raise ValueError(
                                 f"Context memory response for block {index + 1}/{len(chunks)} "
-                                "omitted or reordered required sections"
+                                "invalid or oversized historical memory"
                             ) from None
                 summary = fit_context_memory_summary(summary, CHECKPOINT_MEMORY_CHARS)
         except Exception as exc:
@@ -252,7 +260,7 @@ class ContextMemoryMixin:
             return checkpoint
 
         new_checkpoint = {
-            "version": 1,
+            "version": 2,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "run_id": self.recorder.run_id,
             "covered_event_count": target_count,
@@ -300,6 +308,8 @@ class ContextMemoryMixin:
                 or len(summary) > CHECKPOINT_MEMORY_CHARS
                 or checkpoint.get("run_id", self.recorder.run_id) != self.recorder.run_id):
             return None
+        if checkpoint.get("covered_until_t") is not None and checkpoint["covered_until_t"] != events[covered - 1].get("t"):
+            return None
         return checkpoint
 
     def should_update_context_checkpoint(
@@ -309,22 +319,48 @@ class ContextMemoryMixin:
     ) -> bool:
         if not events:
             return False
-        total_chars = encoded_json_length(events)
-        if checkpoint is None:
-            return total_chars >= self.config.ai.ai_context_summary_trigger_chars
-        covered = int(checkpoint.get("covered_event_count") or 0)
-        tail = events[covered:]
-        if len(tail) >= CHECKPOINT_NEW_EVENT_TRIGGER:
-            return True
-        if encoded_json_length(tail) >= CHECKPOINT_NEW_CHARS_TRIGGER:
-            return True
-        return False
+        covered = int((checkpoint or {}).get("covered_event_count") or 0)
+        projected = self.project_uncovered_history(events[covered:])
+        # Refresh only when the history actually needs space. Raw image/guide
+        # payloads and a count of telemetry events are not compaction pressure.
+        return encoded_json_length(projected) >= self.config.ai.ai_context_summary_trigger_chars
 
-    def context_checkpoint_target_count(self, events: list[dict[str, Any]]) -> int:
+    def project_uncovered_history(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        config = self.config.ai
+        return build_model_context(
+            events,
+            large_event_chars=getattr(config, "large_event_chars", 8_000),
+            retain_uncovered_history=True,
+        ).events
+
+    def context_checkpoint_target_count(
+        self, events: list[dict[str, Any]], checkpoint: dict[str, Any] | None = None,
+    ) -> int:
         if len(events) < 2:
             return 0
-        # Leave the current prompt/agent_started and immediate fresh context outside the checkpoint.
-        return max(0, len(events) - 2)
+        covered = int((checkpoint or {}).get("covered_event_count") or 0)
+        projected = self.project_uncovered_history(events[covered:])
+        budget = max(2_000, getattr(self.config.ai, "target_context_chars", 40_000) - CHECKPOINT_MEMORY_CHARS)
+        tail_chars = 0
+        earliest_t = None
+        for event in reversed(projected):
+            size = encoded_json_length(event) + 2
+            if earliest_t is not None and tail_chars + size > budget:
+                break
+            tail_chars += size
+            earliest_t = event.get("t")
+        boundary = next((index for index in range(covered, len(events))
+                         if events[index].get("t") == earliest_t), covered)
+        # Keep the latest operator request and at least the immediate fresh tail.
+        boundary = min(boundary, len(events) - 2)
+        calls = {str(event.get("t")): index for index, event in enumerate(events)
+                 if event.get("type") in {"mcp_tool_call", "dashboard_tool_call"}}
+        # A result kept in the tail must retain its call, including its arguments.
+        for event in events[boundary:]:
+            call_index = calls.get(str(event.get("call_event_id")))
+            if call_index is not None and call_index < boundary:
+                boundary = call_index
+        return max(covered, boundary)
 
     def checkpoint_summary_events(self, events: list[dict[str, Any]], previous_summary: str) -> list[dict[str, Any]]:
         events = [

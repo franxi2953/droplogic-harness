@@ -64,7 +64,7 @@
       || models.find(p => p.configured)?.id
       || defaultProfile;
   }
-  function setDashboardModel(id) {
+  function setHarnessModel(id) {
     if (id === dashboardModel) return;
     dashboardModel = id || '';
     modelOverridden = false;
@@ -379,6 +379,6 @@
   document.addEventListener('click', e => document.querySelectorAll('.menu-category[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('button')) d.open = false; }));
   document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('.menu-category[open]').forEach(d => d.open = false); });
   setInterval(() => { if (active && !document.hidden) poll(); }, 2000);
-  window.ResultsAnalysis = {setRun, setActive, setDashboardModel, notification};
+  window.ResultsAnalysis = {setRun, setActive, setHarnessModel, setDashboardModel: setHarnessModel, notification};
   renderGoal(); controls();
 })();

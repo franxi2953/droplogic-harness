@@ -1,13 +1,13 @@
-# DropLogic Dashboard Benchmarks
+# DropLogic Harness Benchmarks
 
 Use two layers:
 
 - Library tests live in the repo that owns the Python code. `DropLogic/tests/` is the right place for deterministic `AdvancedDrop`, SIPP, merge, extraction, and executor unit/regression tests.
-- Dashboard/system benchmarks live here because they orchestrate browser UI, dashboard backend, MCP, and sometimes hardware. Long-running result sets should go under `benchmarks/results/`, and local smoke outputs may use `runtime/`; both paths are intentionally ignored by git.
+- Harness/system benchmarks live here because they orchestrate browser UI, harness backend, MCP, and sometimes hardware. Long-running result sets should go under `benchmarks/results/`, and local smoke outputs may use `runtime/`; both paths are intentionally ignored by git.
 
 ## 1. UI stress benchmark
 
-This benchmark replays every event from a recorded or generated run through fixture WebSockets, together with its temperature history and saved matrix scene. The stress-run generator creates a synthetic heavy run with many plan events, temperature samples, stage/photo markers, and chat events. Neither path starts the Dashboard backend or touches hardware.
+This benchmark replays every event from a recorded or generated run through fixture WebSockets, together with its temperature history and saved matrix scene. The stress-run generator creates a synthetic heavy run with many plan events, temperature samples, stage/photo markers, and chat events. Neither path starts the Harness backend or touches hardware.
 
 ```powershell
 py -3 scripts\generate_ui_stress_run.py --activate
@@ -24,9 +24,9 @@ The Playwright benchmark reports fixture load time; conversation, timeline, matr
 
 ## 2. Live WebSocket feed benchmark
 
-This samples the dashboard live channel. It is useful for checking that streamer frames and matrix scenes keep arriving independently from the main control WebSocket.
+This samples the harness live channel. It is useful for checking that streamer frames and matrix scenes keep arriving independently from the main control WebSocket.
 
-Start the dashboard, then run:
+Start the harness, then run:
 
 ```powershell
 npm run bench:live
@@ -59,7 +59,7 @@ The default output folder is `runtime/perf-bench-motion`; it contains JSON metri
 
 ## 4. Agent matrix motion benchmark
 
-This asks the dashboard agent to run the reservoir extraction and matrix motion workflow through MCP tools while Playwright records matrix renders, main/live WebSocket traffic, long tasks, run events, a screenshot, and a video.
+This asks the harness agent to run the reservoir extraction and matrix motion workflow through MCP tools while Playwright records matrix renders, main/live WebSocket traffic, long tasks, run events, a screenshot, and a video.
 
 The script may change MCP state, so it requires an explicit acknowledgement. It defaults to the simulator:
 
@@ -107,9 +107,9 @@ The output JSON includes:
 
 Real hardware should be added behind an explicit flag only. Do not make `npm test` or `pytest` move electrodes by default.
 
-## 6. Real dashboard-to-hardware move benchmark
+## 6. Real harness-to-hardware move benchmark
 
-This opens the dashboard with Playwright, creates a new run, optionally restarts BoxMini with a clean matrix/plan, sends MCP tool calls through the dashboard WebSocket as `dashboard_user`, records a browser video, executes the matrix plan at `frame_delay=1`, and then reads compact per-frame executor timing from MCP.
+This opens the harness with Playwright, creates a new run, optionally restarts BoxMini with a clean matrix/plan, sends MCP tool calls through the harness WebSocket as `dashboard_user`, records a browser video, executes the matrix plan at `frame_delay=1`, and then reads compact per-frame executor timing from MCP.
 
 Default safe-ish long pattern: five 2x2 droplets, well spaced, moving left-to-right across the cartridge.
 
@@ -128,4 +128,4 @@ npm run bench:move:real -- --i-understand-this-moves-hardware --no-reset-system 
 
 `reservoir_extract_15` creates a 15x30 reservoir droplet, linearly extracts fifteen 2x2 droplets with 4-electrode row/column spacing and staggered offset, clears the reservoir, then moves the extracted droplets across the cartridge in small SIPP batches. It is intentionally much heavier than the default five-droplet movement test.
 
-The result folder contains `summary.json`, `final-dashboard.png`, and a Playwright `.webm` video. The summary reports planned frames, executed frames, actual executor seconds, nominal error against `frames * frame_delay`, period error against frame start cadence, per-frame duration summaries, matrix command latency summaries, slowest frames, dashboard/MCP tool timings, and the `run_id` to reopen in the dashboard.
+The result folder contains `summary.json`, `final-dashboard.png`, and a Playwright `.webm` video. The summary reports planned frames, executed frames, actual executor seconds, nominal error against `frames * frame_delay`, period error against frame start cadence, per-frame duration summaries, matrix command latency summaries, slowest frames, harness/MCP tool timings, and the `run_id` to reopen in the harness.

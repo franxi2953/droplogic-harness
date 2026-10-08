@@ -1,7 +1,7 @@
 # Claude prompt caching
 
 Implemented 2026-09-16 for the `anthropic_messages` adapter. It is enabled by
-default after restarting the dashboard. Responses and DGX retain their wire APIs;
+default after restarting the harness. Responses and DGX retain their wire APIs;
 all transports share causal compaction boundaries and bounded metadata-only
 response recovery. Summary-call accounting applies to all transports.
 
@@ -29,16 +29,17 @@ It does not prove RKAPI honors the TTL or guarantee a cache hit: assess actual
 usage on subsequent runs. Misses observed after 35–125 seconds with `1h` in
 every request cannot be explained simply by a five-minute expiry.
 
-Policy `stable_transcript_suffix_v3` replaces `bounded_state_suffix_v2`.
+Policy `stable_transcript_suffix_v4` moves selected guides out of `system` and
+into the replaceable message suffix.
 The transcript layout is unchanged by marker policy (TTL stays 1 hour):
 
 1. Stable, deterministically ordered tools and static operating instructions.
 2. Initial historical memory, user requests and append-only assistant/tool
    exchanges, including unchanged thinking signatures.
-3. One replaceable suffix: authoritative current state, guide-declaration feedback,
-   and currently selected detailed operating guides.
+3. One replaceable suffix: currently selected detailed operating guides and
+   guide-declaration feedback, followed by authoritative current state.
 
-Only conversation evidence is retained across rounds. Dashboard-injected state
+Only conversation evidence is retained across rounds. Harness-injected state
 and guide copies are not part of the persisted transcript. Fresh state always
 contains the active objective, pending event waits and the compact confirmed-step
 ledger. This is a complete current snapshot, not a patch the model must reconstruct.
@@ -62,9 +63,10 @@ bound state to one copy and apply the same full-request context ceiling.
 ## Compaction and continuations
 
 The full serialized request remains subject to the common calibrated token
-ceiling. At a boundary, old conversation is replaced with deterministic run
-memory, while retaining the current request and up to five complete recent
-assistant/tool exchanges. The latest exchange, fresh state, active objective,
+ceiling. At a boundary, old conversation is summarized as historical memory
+before removal, while retaining the current request and as many complete recent
+assistant/tool exchanges as fit the compaction target. It uses the same semantic
+compactor as Responses and Chat Completions, including when caching is disabled. The latest exchange, fresh state, active objective,
 guides, instructions and schemas must fit; otherwise the request fails before
 network submission. Retained thinking blocks are not shortened or edited.
 
@@ -84,7 +86,7 @@ transcripts once; original run logs and context captures are never edited.
 
 The identity includes run/session key, profile, model, endpoint and cache mode.
 Another run or incompatible identity cannot reuse the transcript. Restarting the
-dashboard reloads complete sessions; missing, corrupt or interrupted-tool records
+harness reloads complete sessions; missing, corrupt or interrupted-tool records
 fall back to the normal run/checkpoint context. Before hardware calls, the session
 is marked incomplete; only completed call/result batches become reusable. Calls
 are never replayed to reconstruct a session. Extra calls following successful goal
@@ -99,7 +101,7 @@ Only the provider's usage fields establish cache reuse. Existing runs acquire a
 transcript on their next Claude turn; earlier signed reasoning cannot be recovered.
 
 If three consecutive eligible warm responses report less than 10% cache reads,
-the dashboard records `cache_low_reuse_warning` and `cache_warning`, but does NOT
+the harness records `cache_low_reuse_warning` and `cache_warning`, but does NOT
 compact earlier. The v2 cost guard was causing repeated prefix invalidation.
 Eligibility requires unchanged static instructions/cache epoch, reported usage,
 and at least 4,096 input tokens. The normal full-request ceiling remains enforced.
@@ -125,7 +127,8 @@ Modes are `static_prefix` (default), `automatic` or `explicit`; TTLs are `5m` or
 Existing explicit/automatic configuration overrides remain honored. The selected
 mode is visible in status and per-request metrics. Start a fresh run when changing
 mode: persisted sessions currently include marker mode in their identity.
-Setting enabled to false restores the previous Claude request layout.
+Setting enabled to false removes all protocol cache markers. The conversation
+layout, persistence, external-evidence cursor and semantic compaction stay the same.
 
 The default is now 1 hour to cover event-driven hardware holds. It refreshes on
 reuse, measured from request start (generation time counts). Writes cost more
@@ -141,7 +144,7 @@ For Anthropic, total input is the sum of three disjoint fields:
 total_input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens
 ```
 
-The dashboard preserves those fields, `raw_usage`, total input,
+The harness preserves those fields, `raw_usage`, total input,
 `cache_read_fraction`, and the provider's 5-minute/1-hour creation breakdown when
 exposed. The TTL breakdown subdivides cache creation; it is not added again.
 Missing fields remain unknown. Output tokens are not discounted by prompt caching.
@@ -219,7 +222,7 @@ fixing prompt ordering alone cannot guarantee equal costs between models.
   — preserving returned thinking blocks during tool continuations.
 
 The primary caching guidance was retrieved on 2026-09-16 and rechecked 2026-09-17.
-The early-compaction cost guard was dashboard policy, not an Anthropic requirement,
+The early-compaction cost guard was harness policy, not an Anthropic requirement,
 and is removed in v3. `scripts/benchmark_context_cache.py` performs hardware-free
 live replays of saved real-run prompts with raw usage and full request/response
 artifacts. Each experiment uses its own static namespace to distinguish cold

@@ -32,7 +32,7 @@ assert.equal(fov.center.x, 1175);
 assert.equal(fov.center.y, 205);
 
 // BoxMini's real microscope frame is reported as [height, width, channels].
-// Keep the dashboard mapping tied to the physical pitch rather than a square
+// Keep the harness mapping tied to the physical pitch rather than a square
 // approximation, which is where zoom made the old circular marker misleading.
 context.streamer = { ...streamer, frame_shape: [2048, 2448, 3] };
 const boxMiniFov = vm.runInContext("microscopeFoVGeometry(geom, center, streamer)", context);

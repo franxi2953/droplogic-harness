@@ -12,7 +12,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend.config import COCKPIT_ROOT, load_config
+from backend.config import HARNESS_ROOT, load_config
 from backend.researcher import ResearcherBridge
 from researcher.profiles import supported_profiles
 
@@ -145,14 +145,14 @@ def main():
         token_path.chmod(0o600)
     token = token_path.read_text().strip()
     content = exported_config(config, token)
-    context = COCKPIT_ROOT / "researcher"
+    context = HARNESS_ROOT / "researcher"
     digest = hashlib.sha256(content.encode() + json.dumps(settings, sort_keys=True).encode())
     for path in sorted(context.rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
             digest.update(path.relative_to(context).as_posix().encode())
             digest.update(path.read_bytes())
     revision = digest.hexdigest()
-    name = "droplogic-researcher-" + hashlib.sha256(str(COCKPIT_ROOT).encode()).hexdigest()[:10]
+    name = "droplogic-researcher-" + hashlib.sha256(str(HARNESS_ROOT).encode()).hexdigest()[:10]
     docker_executable = resolve_docker_executable()
     if docker_executable is None:
         raise SystemExit(
@@ -189,7 +189,7 @@ def main():
     existing = docker("inspect", "--format", '{{index .Config.Labels "droplogic.revision"}}', name, capture=True, check=False)
     bridge = ResearcherBridge(config, Path(config.runs_dir))
     if existing.returncode == 0 and existing.stdout.strip() != revision:
-        # Do not terminate accepted work just because Dashboard is relaunched.
+        # Do not terminate accepted work just because Harness is relaunched.
         try:
             tasks = bridge.request("GET", "/tasks")["items"]
         except ValueError:

@@ -1,6 +1,6 @@
 """Persistent local session API and a single scientific agent worker.
 
-This module is launched by Docker only. Dashboard never imports it to execute tools.
+This module is launched by Docker only. Harness never imports it to execute tools.
 """
 import hmac
 import hashlib
@@ -303,10 +303,10 @@ class Runtime:
             elif goal["status"] == "paused":
                 goal_context = f"\nPaused analysis goal (context only; do not advance unless asked): {goal['text']}"
             instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
-Dashboard experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
+Harness experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
 Publish reports, figures, CSV and reproducible analysis code in {folder / 'artifacts'}.
 Original experiment data is read-only under /sources/dashboard/{task['run_id']} and /sources/captures, plus configured extra sources.
-Dashboard agent protocol notes and corrections, when present, are under /sources/dashboard/{task['run_id']}/notes/. Read relevant notes as context, distinguish planned from actual values, and verify measurements against original data.
+Harness agent protocol notes and corrections, when present, are under /sources/dashboard/{task['run_id']}/notes/. Read relevant notes as context, distinguish planned from actual values, and verify measurements against original data.
 Analysis sessions and outputs are under /runs. Label the originating experiment when consulting another session.
 Use the built-in tools of your harness for shell execution, file editing and analysis. Permissions for this request: {body['permission']}.
 Never invent measurements. Source folders are live: distinguish incomplete experiments and report limitations.

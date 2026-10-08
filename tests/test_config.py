@@ -39,7 +39,7 @@ class CockpitConfigTests(unittest.TestCase):
             self.assertNotIn("chat_template_kwargs", saved["ai"])
             self.assertNotIn("api_key", saved["ai"])
             self.assertNotIn("auxiliary_servers", saved["mcp"])
-            self.assertLess(text.index("[paths.dashboard]"), text.index("\n[ai]"))
+            self.assertLess(text.index("[paths.harness]"), text.index("\n[ai]"))
             self.assertIn("chat_template_kwargs = { enable_thinking = true }", text)
             self.assertNotIn('["ai"', text)
             select_ai_profile(cfg.ai, "second")
@@ -83,7 +83,7 @@ captures = "images"
 [ai]
 external_files_enabled = false
 ''')
-            with patch.dict("os.environ", {}, clear=True), patch("backend.config.COCKPIT_ROOT", root):
+            with patch.dict("os.environ", {}, clear=True), patch("backend.config.HARNESS_ROOT", root):
                 cfg = load_config()
             self.assertEqual(Path(cfg.runs_dir), root / "data/dashboard/runs")
             self.assertEqual(Path(cfg.logs_dir), root / "data/dashboard/logs")
@@ -102,7 +102,7 @@ external_files_enabled = false
             self.assertTrue(cfg.unified_output)
             self.assertEqual(Path(cfg.data_root), root / "lab-data")
             self.assertEqual(Path(cfg.runs_dir), root / "lab-data/Experiments")
-            self.assertEqual(Path(cfg.logs_dir), root / "lab-data/Logs/Dashboard")
+            self.assertEqual(Path(cfg.logs_dir), root / "lab-data/Logs/Harness")
             self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "lab-data/Runtime/DropLogic")
             self.assertEqual(Path(cfg.researcher["runs_dir"]), root / "lab-data/.researcher/runs")
             self.assertEqual(Path(cfg.researcher["private_dir"]), root / "lab-data/.runtime/researcher")
@@ -112,7 +112,7 @@ external_files_enabled = false
             cfg = load_config("config.example.toml")
         self.assertFalse(cfg.ai.external_files_enabled)
         self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
-        self.assertEqual(cfg.ai.active_profile, "gpt-6-1-sol")
+        self.assertEqual(cfg.ai.active_profile, "gpt-6-sol")
 
     def test_legacy_filesystem_settings_cannot_enable_servers(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
@@ -133,7 +133,7 @@ external_files_enabled = false
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
             root = Path(temp)
             (root / "config.example.toml").write_text('port = 9124\n[ai]\nexternal_files_enabled = false\n')
-            with patch("backend.config.COCKPIT_ROOT", root):
+            with patch("backend.config.HARNESS_ROOT", root):
                 self.assertEqual(load_config().port, 9124)
 
     def test_config_local_is_preferred_when_no_config_path_is_given(self) -> None:
@@ -141,7 +141,7 @@ external_files_enabled = false
             local_root = Path(temp_dir)
             local_config = local_root / "config.local.json"
             local_config.write_text(json.dumps({"port": 9123}), encoding="utf-8")
-            with patch("backend.config.COCKPIT_ROOT", local_root), patch.dict(
+            with patch("backend.config.HARNESS_ROOT", local_root), patch.dict(
                 "os.environ",
                 {
                     "COCKPIT_CONFIG": "",
@@ -247,7 +247,7 @@ external_files_enabled = false
         example_path = Path(__file__).resolve().parents[1] / "config.example.toml"
         example = tomllib.loads(example_path.read_text(encoding="utf-8"))["ai"]
 
-        self.assertEqual(example["active_profile"], "gpt-6-1-sol")
+        self.assertEqual(example["active_profile"], "gpt-6-sol")
         self.assertGreaterEqual(len(example["profiles"]), 1)
         profile = next(item for item in example["profiles"] if item["id"] == "dgx-gateway")
         self.assertEqual(profile["id"], "dgx-gateway")
@@ -280,12 +280,12 @@ external_files_enabled = false
 
         self.assertEqual(
             [profile.model for profile in cloud_profiles],
-            ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6.1-sol"],
+            ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-terra", "gpt-6-sol"],
         )
         self.assertTrue(all(profile.reasoning_effort == "xhigh" for profile in cloud_profiles))
         self.assertEqual(
             [profile.wire_api for profile in cloud_profiles],
-            ["anthropic_messages", "anthropic_messages", "responses", "responses", "responses"],
+            ["anthropic_messages", "anthropic_messages", "responses", "responses", "responses", "responses"],
         )
 
     def test_native_response_compaction_defaults_are_explicitly_disabled(self) -> None:

@@ -53,6 +53,15 @@ def test_legacy_safe_status_wrapper_remains_readable():
     assert canonical_tool_payload({"ok": True, "result": {"running": True, "routine_id": "old"}})["running"] is True
 
 
+def test_fastmcp_structured_result_wrapper_is_one_copy_and_keeps_failure():
+    payload = {"ok": False, "system_loaded": False, "error": "stage offline"}
+    wire = {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": {"result": payload}}
+    assert canonical_tool_payload(wire) == payload
+    assert not mcp_tool_call_succeeded(wire)
+    application = {"result": {"7": True}}
+    assert canonical_tool_payload({"content": [{"type": "text", "text": json.dumps(application)}], "structuredContent": application}) == application
+
+
 def test_nested_mcp_failure_keeps_outer_error_flag_and_payload():
     result = {"ok": True, "result": {"content": [{"type": "text", "text": '{"ok":false,"error":"serial timeout"}'}]}}
     marked = mark_failed_mcp_payload(result)

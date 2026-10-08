@@ -1,4 +1,4 @@
-"""Small persistent memory shared by Dashboard runs."""
+"""Small persistent memory shared by Harness runs."""
 
 from __future__ import annotations
 
@@ -127,8 +127,8 @@ class LongTermMemoryStore:
         """Render the bounded memory block sent on every model turn."""
         with self._lock:
             sections = [
-                "LONG_TERM_MEMORY (persistent across Dashboard runs; concise facts only):",
-                "Budget: at most 12 notes, 800 bytes per note, 6,000 bytes total (roughly 3,000 tokens under the Dashboard's conservative estimate). Use this only for durable, high-value information that is expensive to recover, such as a confirmed calculation or operator decision. Do not store plans, live state, routine observations, transcripts, or debug logs. Keep each note to a few factual lines and verify live state before hardware actions.",
+                "LONG_TERM_MEMORY (persistent across Harness runs; concise facts only):",
+                "Budget: at most 12 notes, 800 bytes per note, 6,000 bytes total (roughly 3,000 tokens under the Harness's conservative estimate). Use this only for durable, high-value information that is expensive to recover, such as a confirmed calculation or operator decision. Do not store plans, live state, routine observations, transcripts, or debug logs. Keep each note to a few factual lines and verify live state before hardware actions.",
             ]
             notes = []
             for path in self._note_paths():
@@ -200,7 +200,7 @@ def tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "long_term_memory_list",
-            "description": "List the tiny persistent memory notes shared by all Dashboard runs. Do not call routinely; the bounded memory block is already included in context.",
+            "description": "List the tiny persistent memory notes shared by all Harness runs. Do not call routinely; the bounded memory block is already included in context.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
@@ -210,7 +210,7 @@ def tools() -> list[dict[str, Any]]:
         },
         {
             "name": "long_term_memory_write",
-            "description": "Write one very small durable fact for future Dashboard runs. Use sparingly, keep it to a few factual lines, and read an existing note before updating it.",
+            "description": "Write one very small durable fact for future Harness runs. Use sparingly, keep it to a few factual lines, and read an existing note before updating it.",
             "inputSchema": {"type": "object", "properties": {"name": name, "content": content, "expected_revision": {"type": "string"}}, "required": ["name", "content"], "additionalProperties": False},
         },
         {

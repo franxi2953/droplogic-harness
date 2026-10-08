@@ -11,10 +11,9 @@ previous/current HEAP boundaries, with a requested TTL of 30 minutes. Content
 after those boundaries remains outside those explicit cache writes. Exact
 prefix matching is still required; choosing a mode does not guarantee a hit.
 
-Development profiles default to explicit Responses caching at the RKAPI
-endpoint. A profile can still select implicit mode for a controlled comparison.
-Claude retains its separate `cache_control` policy and configured TTL,
-currently one hour.
+Development profiles default to explicit Responses caching through RKAPI.
+Implicit remains available only for a controlled comparison. Claude retains its
+separate `cache_control` policy and configured TTL, currently one hour.
 
 **Test explicit support** tests the selected endpoint and model using the
 unsaved profile settings. It makes up to two small, billable streaming
@@ -39,12 +38,11 @@ support never changes the selected mode. Save & apply persists the choice;
 future calls use it, and any call already running finishes with its original
 provider settings.
 
-RKAPI may reject or intermittently mishandle the explicit fields; development
-still sends the explicit contract so the request shape remains compatible with
-the endpoint where the explicit replay was validated. A rejection is surfaced
-as provider telemetry rather than silently switching to implicit mode. Growing
-HEAP prefix estimates and provider measured cache reads remain different
-measurements.
+The live probes record provider behavior separately from the requested policy.
+RKAPI may reject or intermittently mishandle explicit fields; the development
+request shape remains explicit so a later endpoint change does not require a
+different Harness implementation. Growing HEAP prefix estimates and provider
+measured cache reads remain different measurements.
 
 API references:
 

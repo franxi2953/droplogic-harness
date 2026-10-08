@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<h1 align="center">DropLogic Dashboard</h1>
+<h1 align="center">DropLogic Harness</h1>
 
 <p align="center">
   <strong>A local AI control surface for DropLogic MCP runs and BoxMini experiments.</strong>
@@ -20,9 +20,9 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-d29922?style=flat-square&amp;labelColor=111111"></a>
 </p>
 
-DropLogic Dashboard is a browser-based companion for live DropLogic sessions. It owns one local MCP server process, renders the BoxMini streamer and matrix visualizers headlessly, records every tool call into append-only run logs, and can route an OpenAI-compatible agent through the same tools the normal MCP workflow uses.
+DropLogic Harness is a browser-based companion for live DropLogic sessions. It owns one local MCP server process, renders the BoxMini streamer and matrix visualizers headlessly, records every tool call into append-only run logs, and can route an OpenAI-compatible agent through the same tools the normal MCP workflow uses.
 
-It is intentionally separate from the `droplogic` Python package: DropLogic remains the hardware/control library; Dashboard is the operator-facing lab console.
+It is intentionally separate from the `droplogic` Python package: DropLogic remains the hardware/control library; Harness is the operator-facing lab console.
 
 ## What It Provides
 
@@ -33,7 +33,7 @@ It is intentionally separate from the `droplogic` Python package: DropLogic rema
 - **Local Audio Input**: browser microphone capture sent to a local speech-to-text model before text is placed into the agent prompt.
 - **Context Analysis**: per-request token charts, context breakdown histograms, compaction events, retry diagnostics, and tool-output size badges. The **Save full context** control is enabled by default; each model round is stored as a JSON artifact and can be previewed from the chart or opened in full by clicking its point.
 - **Run Records**: append-only `events.jsonl` histories, model-context JSON artifacts, visualizer frames, and persistent context checkpoints.
-- **MCP Proxy Mode**: agents can keep using the DropLogic MCP tool surface while Dashboard observes, records, and displays the same session.
+- **MCP Proxy Mode**: agents can keep using the DropLogic MCP tool surface while Harness observes, records, and displays the same session.
 
 ## Quick Start
 
@@ -42,13 +42,13 @@ Place this repository next to DropLogic:
 ```text
 GitHub/
   DropLogic/
-  droplogic-dashboard/
+  droplogic-harness/
 ```
 
-Then launch the local dashboard:
+Then launch the local Harness:
 
 ```powershell
-cd C:\Users\example\Documents\GitHub\droplogic-dashboard
+cd C:\Users\example\Documents\GitHub\droplogic-harness
 .\start.ps1 -Open
 ```
 
@@ -60,11 +60,11 @@ http://127.0.0.1:8787
 
 The main WebSocket API runs on `8788`. Live frame and scene updates use a dedicated WebSocket on `8789` so matrix and streamer rendering can keep moving while the main socket is busy with agent or tool traffic.
 
-By default the Dashboard does not load real hardware until you press **Start MCP** and explicitly call tools such as `load_system`.
+By default the Harness does not load real hardware until you press **Start MCP** and explicitly call tools such as `load_system`.
 
 ## MCP Proxy Mode
 
-To let another agent use the normal DropLogic tools while Dashboard records and displays the run, point that agent's MCP entry at the proxy:
+To let another agent use the normal DropLogic tools while Harness records and displays the run, point that agent's MCP entry at the proxy:
 
 ```json
 {
@@ -73,18 +73,18 @@ To let another agent use the normal DropLogic tools while Dashboard records and 
       "command": "py",
       "args": [
         "-3.13",
-        "C:\\Users\\example\\Documents\\GitHub\\droplogic-dashboard\\backend\\mcp_proxy.py"
+        "C:\\Users\\example\\Documents\\GitHub\\droplogic-harness\\backend\\mcp_proxy.py"
       ]
     }
   }
 }
 ```
 
-The proxy starts the real DropLogic MCP server as a child process, forwards tool discovery and tool calls, records calls/results into `runs/`, and serves the Dashboard UI.
+The proxy starts the real DropLogic MCP server as a child process, forwards tool discovery and tool calls, records calls/results into `runs/`, and serves the Harness UI.
 
 ## Headless Visualizers
 
-When Dashboard starts DropLogic MCP it sets:
+When Harness starts DropLogic MCP it sets:
 
 ```text
 DROPLOGIC_COCKPIT_MODE=1
@@ -92,9 +92,9 @@ DROPLOGIC_VISUALIZER_HEADLESS=1
 DROPLOGIC_MCP_CONTEXT_DIR=<this repo>\context\boxmini
 ```
 
-The `COCKPIT_*` names are kept for compatibility with the current DropLogic MCP integration. In practice this is Dashboard mode: OpenCV windows stay headless, and the browser renders frames through `visualizer_frame`.
+The `COCKPIT_*` names are kept for compatibility with the current DropLogic MCP integration. In practice this is Harness mode: OpenCV windows stay headless, and the browser renders frames through `visualizer_frame`.
 
-Dashboard contributes only the extra `cockpit-mode.md`/dashboard-mode context. Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
+Harness contributes only the extra `harness-mode.md` context (with `cockpit-mode.md` retained as a compatibility alias). Base agent guidance and cartridge geometry, including `cartridge.default.json`, live in the DropLogic MCP context folder:
 
 ```text
 DropLogic/droplogic/mcp/context/boxmini/
@@ -111,11 +111,11 @@ Live polling is split by cadence so state refreshes, matrix scene snapshots, and
 }
 ```
 
-Large live matrix scenes are compacted before broadcast. When a plan timeline is heavy, Dashboard sends sampled compact frames around the first frames, final frames, and current execution focus; the full run record remains on disk.
+Large live matrix scenes are compacted before broadcast. When a plan timeline is heavy, Harness sends sampled compact frames around the first frames, final frames, and current execution focus; the full run record remains on disk.
 
-Live frame and scene payloads carry dashboard sequence metadata. The browser keeps the newest payload per channel, resets freshness on live WebSocket reconnect, and ignores older matrix scenes from stale sessions. Backend scene-file fallback also rejects stale `dashboard_scene.json` snapshots after the greater of 10 seconds or six live poll intervals.
+Live frame and scene payloads carry harness sequence metadata. The browser keeps the newest payload per channel, resets freshness on live WebSocket reconnect, and ignores older matrix scenes from stale sessions. Backend scene-file fallback also rejects stale `dashboard_scene.json` snapshots after the greater of 10 seconds or six live poll intervals.
 
-The Streamer state card switches between microscope and camera sources. The streamer panel can toggle the electrode overlay and apply persistent, browser-local black/white display levels manually, once from the current histogram, or continuously with **Auto live**. Level adjustments affect only the browser display; **Download** still saves the raw camera frame. When a direct stream is available, Dashboard requests snapshot frames only while histogram or level processing needs them.
+The Streamer state card switches between microscope and camera sources. The streamer panel can toggle the electrode overlay and apply persistent, browser-local black/white display levels manually, once from the current histogram, or continuously with **Auto live**. Level adjustments affect only the browser display; **Download** still saves the raw camera frame. When a direct stream is available, Harness requests snapshot frames only while histogram or level processing needs them.
 
 The BoxMini state grid also shows pending commands from compact `runtime_status` data, split into `CRITICAL`, `HIGH`, `MEDIUM`, and `LOW` queues.
 
@@ -147,7 +147,7 @@ Each `[[ai.profiles]]` starts another profile. Inline
 `chat_template_kwargs = { enable_thinking = true }` belongs to the profile
 containing that line.
 
-When no `COCKPIT_CONFIG` is supplied, Dashboard uses `config.toml`, then an
+When no `COCKPIT_CONFIG` is supplied, Harness uses `config.toml`, then an
 existing legacy `config.local.json`, then `config.example.toml`.
 Only the primary `config.toml` is read; separate API/key files are no longer supported.
 The primary `config.toml` is self-contained; API credentials and model endpoints stay in that file.
@@ -156,12 +156,12 @@ The filesystem MCP integration has been removed. Output folders, artifact
 downloads and the constrained [run report generator](docs/reporting.md)
 remain available.
 
-Profiles may use different RKAPI wire formats. Codex-style profiles can use `wire_api: "responses"`; Claude profiles currently use `wire_api: "anthropic_messages"` so Dashboard can read returned `thinking`, `text`, and `tool_use` blocks.
+Profiles may use different RKAPI wire formats. Codex-style profiles can use `wire_api: "responses"`; Claude profiles currently use `wire_api: "anthropic_messages"` so Harness can read returned `thinking`, `text`, and `tool_use` blocks.
 
 ### DGX local gateway
 
 For a DGX deployment, put a single OpenAI-compatible gateway in front of the
-resident model servers. The Dashboard then has one URL and one active profile;
+resident model servers. The Harness then has one URL and one active profile;
 the gateway owns backend URLs and model aliases. A LiteLLM configuration
 template is provided at
 [`deploy/dgx/litellm.config.example.yaml`](deploy/dgx/litellm.config.example.yaml).
@@ -179,7 +179,7 @@ authentication disabled for a private localhost deployment. To enable it,
 uncomment `general_settings.master_key`, set `DGX_GATEWAY_KEY`, and put the
 same value in `api_keys.dgx`.
 
-The Dashboard accepts the standard `tool_calls` shape and normalizes local
+The Harness accepts the standard `tool_calls` shape and normalizes local
 reasoning fields (`reasoning_content`, `reasoning`, and `thinking`) into the
 same `agent_thinking` events used by Codex and Claude. When a model returns a
 reasoning channel, it is replayed in the next assistant message so Qwen/gpt-oss
@@ -187,14 +187,14 @@ can continue a tool-use turn without losing its reasoning state.
 
 Configure the DGX gateway as a `[[ai.profiles]]` entry in the private primary `config.toml`; credentials belong in `[ai.api_keys]`. The Settings panel can create and test this profile.
 
-`max_context_tokens` is dashboard-wide (130,000 by default): it applies equally to DGX, GPT-5.6,
-and Claude profiles. The dashboard estimates the complete serialized request
+`max_context_tokens` is harness-wide (130,000 by default): it applies equally to DGX, GPT-5.6,
+and Claude profiles. The Harness estimates the complete serialized request
 (instructions, guides, tools, state and history), compacts before sending when
 needed, and conservatively recalibrates its estimate from each provider's
 returned input-token usage.
 
 For a local vLLM server with no authentication, keep the `EMPTY` placeholder
-shown above; the Dashboard requires a non-empty key so the provider is
+shown above; the Harness requires a non-empty key so the provider is
 considered configured.
 
 NVIDIA publishes a DGX Spark vLLM command for this NVFP4 checkpoint. The
@@ -236,9 +236,9 @@ Ordinary status and chat include only public profile metadata. Settings masks se
 
 ## Local Speech Input
 
-The **Load** button explicitly loads the local speech model. Audio is off by default: the dashboard does not preload Whisper, open the microphone, or start wake listening until the model is loaded. After that, the **Audio** button records microphone audio in the browser and sends it to the local Dashboard backend for transcription. Manual recordings insert the transcript into the prompt box for review.
+The **Load** button explicitly loads the local speech model. Audio is off by default: the harness does not preload Whisper, open the microphone, or start wake listening until the model is loaded. After that, the **Audio** button records microphone audio in the browser and sends it to the local Harness backend for transcription. Manual recordings insert the transcript into the prompt box for review.
 
-The **Wake** mode listens for a short browser wake phrase, then records the following command until word silence and sends that command through the same local transcription path. By default it uses `BoxMini` as the wake phrase and auto-submits recognized wake commands to the agent. Browser wake listening uses the Web Speech API when available; during the command it also uses that API only as a word-activity sensor, so music or steady room noise does not keep the recording open. The final transcript still comes from the local Whisper model. If browser speech recognition is unavailable, the dashboard falls back to audio-level silence detection. If the browser blocks automatic microphone activation, click **Load** and then **Wake** once.
+The **Wake** mode listens for a short browser wake phrase, then records the following command until word silence and sends that command through the same local transcription path. By default it uses `BoxMini` as the wake phrase and auto-submits recognized wake commands to the agent. Browser wake listening uses the Web Speech API when available; during the command it also uses that API only as a word-activity sensor, so music or steady room noise does not keep the recording open. The final transcript still comes from the local Whisper model. If browser speech recognition is unavailable, the harness falls back to audio-level silence detection. If the browser blocks automatic microphone activation, click **Load** and then **Wake** once.
 
 Install a local recognizer:
 
@@ -262,7 +262,7 @@ wake_word = "BoxMini"
 # language = "es"  # Omit for automatic language detection.
 ```
 
-Recommended defaults are `model: "large-v3-turbo"`, `compute_type: "int8"`, `beam_size: 1`, and `best_of: 1` for responsive local use on a CPU laptop. Keep `preload: false` when running hardware protocols so Whisper does not compete with the dashboard until you click **Load**. Set `preload: true` only when you prefer paying the model-load cost at startup. For maximum accuracy, use `model: "large-v3"`. For a CUDA GPU, use `device: "cuda"` and `compute_type: "float16"`.
+Recommended defaults are `model: "large-v3-turbo"`, `compute_type: "int8"`, `beam_size: 1`, and `best_of: 1` for responsive local use on a CPU laptop. Keep `preload: false` when running hardware protocols so Whisper does not compete with the harness until you click **Load**. Set `preload: true` only when you prefer paying the model-load cost at startup. For maximum accuracy, use `model: "large-v3"`. For a CUDA GPU, use `device: "cuda"` and `compute_type: "float16"`.
 
 Transcription events record `load_seconds`, `inference_seconds`, and `elapsed_seconds`, so slow runs can be separated into model startup versus recognition time.
 
@@ -279,15 +279,15 @@ runs/<run_id>/
 
 `events.jsonl` is the source of truth for the UI. Agent prose is treated as narration; hardware state should be refreshed through MCP tools before acting.
 
-Recorded runs are loaded into a responsive conversation view. While the user is reading history, newly streamed agent text preserves the exact scroll offset; conversation-only events do not rerender unrelated dashboard panels, and **Jump to latest** resumes live following.
+Recorded runs are loaded into a responsive conversation view. While the user is reading history, newly streamed agent text preserves the exact scroll offset; conversation-only events do not rerender unrelated harness panels, and **Jump to latest** resumes live following.
 
 Timeline plan/execution overlays focus on the active plan window. A successful `clear_droplet_state(reset_executor=true)` that leaves an empty plan is treated as a boundary for later plan and execution markers.
 
 Timeline photo markers and hover previews use saved image records from event results, content, and model attachments. Recorded `artifact`/`artifacts`, `artifact_ref`/`artifact_refs`, and `capture`/`captures` metadata can be previewed or revealed; requested `output_path` values in tool arguments are not treated as saved files on their own.
 
-For `start_melting_curve_capture`, Dashboard watches the returned capture metadata and records `melting_curve_capture_photo` events as images appear, so those photos can show up in the same timeline preview path.
+For `start_melting_curve_capture`, Harness watches the returned capture metadata and records `melting_curve_capture_photo` events as images appear, so those photos can show up in the same timeline preview path.
 
-Run-local artifacts are served from the selected run directory. External capture files are served only when the file was recorded in `events.jsonl` and lives under `DROPLOGIC_CAPTURE_ROOT` or `%USERPROFILE%\Documents\DropLogic\captures`. If capture tools save photos somewhere else, set the capture root before launching Dashboard:
+Run-local artifacts are served from the selected run directory. External capture files are served only when the file was recorded in `events.jsonl` and lives under `DROPLOGIC_CAPTURE_ROOT` or `%USERPROFILE%\Documents\DropLogic\captures`. If capture tools save photos somewhere else, set the capture root before launching Harness:
 
 ```powershell
 $env:DROPLOGIC_CAPTURE_ROOT="C:\path\to\captures"
@@ -295,7 +295,7 @@ $env:DROPLOGIC_CAPTURE_ROOT="C:\path\to\captures"
 
 ## Context Hygiene
 
-Dashboard tracks the size of every model request and compacts old context aggressively:
+Harness tracks the size of every model request and compacts old context aggressively:
 
 - the default AI context target is `40000` characters with a `300000` character hard limit, and tool outputs are trimmed to the configured `4000` character limit or a tighter active-call cap;
 - agent tool rounds are unlimited by default. Set `ai.max_tool_rounds` or `COCKPIT_AI_MAX_TOOL_ROUNDS` to a positive integer when an explicit per-request cap is desired; use `null`, `0`, or `unlimited` to disable the cap;
@@ -306,7 +306,7 @@ Dashboard tracks the size of every model request and compacts old context aggres
 - visualizer images are attached once, then degraded to artifact references;
 - repeated live polling/streaming errors are summarized for the model while full events stay in `events.jsonl`;
 - pinned guide context is sent from the configured context roots, large JSON pinned files are sent as structured summaries, and other large pinned files are sent as heading indexes with the full file still available through `read_context_file`;
-- before each agent turn, Dashboard can select up to five detailed `agent-guide/*.md` shards from the available BoxMini guide catalog and append them as turn-scoped guide expansions that are not retained for future turns;
+- before each agent turn, Harness can select up to five detailed `agent-guide/*.md` shards from the available BoxMini guide catalog and append them as turn-scoped guide expansions that are not retained for future turns;
 - persistent context checkpoints keep old conversations reloadable without replaying huge logs.
 - when full-context capture is enabled, exact provider payloads are written under `artifacts/model_context/rounds/`; the chart stores only a small preview and file reference so the complete payload does not inflate future model context.
 
@@ -314,7 +314,7 @@ This is especially important for BoxMini runs, where matrix state and visualizer
 
 ## Benchmarks
 
-Dashboard performance benchmarks are documented in [benchmarks/README.md](benchmarks/README.md), including the live WebSocket feed check, synthetic live matrix motion, and agent-driven matrix motion scripts.
+Harness performance benchmarks are documented in [benchmarks/README.md](benchmarks/README.md), including the live WebSocket feed check, synthetic live matrix motion, and agent-driven matrix motion scripts.
 
 ## Configuration
 
@@ -332,10 +332,10 @@ $env:DROPLOGIC_REPO="C:\path\to\DropLogic"
 
 ## Safety Note
 
-Dashboard can control real hardware through DropLogic MCP. Treat every hardware action as live unless the MCP session is explicitly in simulation/debug mode. The UI records tool results, but it does not replace physical inspection or protocol-specific validation.
+Harness can control real hardware through DropLogic MCP. Treat every hardware action as live unless the MCP session is explicitly in simulation/debug mode. The UI records tool results, but it does not replace physical inspection or protocol-specific validation.
 
-Before running hardware-sensitive MCP tools from the agent, dashboard UI, or proxy, Dashboard checks MCP runtime health and refuses the tool call if the runtime reports unhealthy queue workers. Guarded calls include stage, camera, light, matrix, execution, temperature, and melting-capture tools; `calibration_stage_jog(stop_all=true)` remains available as a stop path.
+Before running hardware-sensitive MCP tools from the agent, harness UI, or proxy, Harness checks MCP runtime health and refuses the tool call if the runtime reports unhealthy queue workers. Guarded calls include stage, camera, light, matrix, execution, temperature, and melting-capture tools; `calibration_stage_jog(stop_all=true)` remains available as a stop path.
 
 ## License
 
-DropLogic Dashboard is released under the [MIT License](LICENSE).
+DropLogic Harness is released under the [MIT License](LICENSE).

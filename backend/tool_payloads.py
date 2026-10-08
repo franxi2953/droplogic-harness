@@ -43,6 +43,18 @@ def canonical_tool_payload(result: Any) -> Any:
     if not has_mcp_envelope(outer):
         return result
     payload = outer.get("structuredContent")
+    # Recent FastMCP SDKs wrap Dict[str, Any] structured output in {result: ...}
+    # while the text block still contains the unwrapped application payload.
+    # Require that exact duplicate before interpreting the SDK wrapper.
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        for block in mcp_content_blocks(outer):
+            if block.get("type") == "text":
+                try:
+                    if json.loads(block.get("text", "")) == payload["result"]:
+                        payload = payload["result"]
+                        break
+                except (TypeError, ValueError):
+                    pass
     extras = []
     for item in mcp_content_blocks(outer):
         if item.get("type") == "image":

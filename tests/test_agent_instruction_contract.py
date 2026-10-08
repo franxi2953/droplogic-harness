@@ -78,7 +78,7 @@ class AgentInstructionContractTests(unittest.TestCase):
         from pathlib import Path
 
         guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
-        self.assertIn("persistent scratchpad shared by every Dashboard run", guide)
+        self.assertIn("persistent scratchpad shared by every Harness run", guide)
         self.assertIn("6,000 bytes total", guide)
 
     def test_droplet_identity_and_active_goal_continuation_are_pinned(self) -> None:

@@ -9,12 +9,11 @@ from unittest.mock import AsyncMock, patch
 
 import httpx  # load the real transport before older tests install optional stubs
 
-from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, count_input_images
+from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, count_input_images, responses_cache_wire_payload
 from backend.config import AiConfig
 from backend.context_heap import HeapSession, resource_hash
 from backend.context_stack import build_context_stack, resolve_entry, token_estimate
 from backend.heap_provider import add_cache_boundaries, checkpoint_batches, checkpoint_evidence, decode_anthropic_stream, decode_chat_stream, import_event_delta, prepare_responses_cache_blocks, text_wire, validate_checkpoint_response
-from backend.heap_provider import refresh_system_goal
 
 
 TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet positions.',
@@ -22,14 +21,6 @@ TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet posit
 
 
 class StackTests(unittest.TestCase):
-    def test_heap_goal_update_replaces_system_slot(self):
-        session = type('Session', (), {'system': 'Harness rules\n\nINITIAL_OBJECTIVE (later user updates supersede it):\nOld goal'})()
-        self.assertTrue(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'active', 'objective': 'New goal'}}))
-        self.assertEqual(session.system, 'Harness rules\n\nACTIVE_GOAL (full objective and completion criteria):\nNew goal')
-        self.assertFalse(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'active', 'objective': 'New goal'}}))
-        self.assertTrue(refresh_system_goal(session, {'PENDING_OBJECTIVE': {'status': 'none'}}))
-        self.assertEqual(session.system, 'Harness rules')
-
     def test_responses_explicit_cache_marks_previous_and_new_tool_result_boundaries(self):
         config = AiConfig(heap_responses_explicit_cache=True)
         payload = {'model': 'gpt-test', 'input': [
@@ -53,6 +44,8 @@ class StackTests(unittest.TestCase):
         self.assertIn('prompt_cache_breakpoint', payload['input'][4]['output'][0])
         self.assertNotIn('prompt_cache_breakpoint', payload['input'][-1]['content'][0])
         self.assertEqual(payload['prompt_cache_options']['mode'], 'explicit')
+        self.assertEqual(responses_cache_wire_payload(payload), payload)
+        self.assertNotIn('prompt_cache_breakpoint', responses_cache_wire_payload(payload)['input'][-1]['content'][0])
 
     def test_real_order_prefix_stops_at_state_and_all_values_resolve(self):
         first = {'model': 'test', 'tools': [TOOL], 'system': [{'type': 'text', 'text': 'Permanent Harness instructions'}],
@@ -76,31 +69,16 @@ class StackTests(unittest.TestCase):
         payload['model'] = 'b'
         self.assertEqual(build_context_stack(payload, first)['prefix']['entries'], 0)
 
+    def test_responses_profile_cache_opt_in_enables_explicit_markers(self):
+        config = AiConfig(responses_explicit_cache_enabled=True)
+        self.assertTrue(__import__('backend.heap_provider', fromlist=['responses_explicit_cache_enabled']).responses_explicit_cache_enabled(config))
+
     def test_discovery_result_is_schema_and_native_tool_pair_is_preserved(self):
         payload = {'model': 'test', 'input': [{'type': 'function_call', 'name': 'search_tools', 'call_id': 'c1', 'arguments': '{}'},
                    {'type': 'function_call_output', 'call_id': 'c1', 'output': json.dumps({'schemas': [TOOL]})}]}
         manifest = build_context_stack(payload)
         self.assertEqual([e['category'] for e in manifest['entries']], ['tool_call', 'tool_schema'])
         self.assertEqual(resolve_entry(payload, manifest['entries'][1])['call_id'], 'c1')
-
-    def test_active_goal_is_a_replaceable_system_slot(self):
-        payload = {
-            'model': 'test',
-            'instructions': 'Permanent Harness instructions\n\n'
-                            'ACTIVE_GOAL (full objective and completion criteria):\nGoal A',
-            'input': [{'role': 'user', 'content': 'CURRENT_STATE\n{"x":1}'}],
-        }
-        manifest = build_context_stack(payload)
-        goals = [entry for entry in manifest['entries'] if entry['category'] == 'objective']
-        self.assertEqual(len(goals), 1)
-        self.assertEqual(goals[0]['region'], 'system')
-        self.assertEqual(resolve_entry(payload, goals[0]).strip().endswith('Goal A'), True)
-
-        updated = deepcopy(payload)
-        updated['instructions'] = updated['instructions'].replace('Goal A', 'Goal B')
-        next_manifest = build_context_stack(updated, manifest)
-        self.assertGreaterEqual(next_manifest['prefix']['entries'], 1)
-        self.assertNotEqual(next_manifest['entries'][1]['hash'], manifest['entries'][1]['hash'])
 
 
 class HeapTests(unittest.TestCase):
@@ -214,7 +192,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def long_replay(self, transport):
         provider = AiProvider(AiConfig(context_engine='heap', model='replay-model', wire_api=transport,
-            api_key='test', base_url='https://example.invalid/v1', heap_compact_tokens=12000))
+            api_key='test', base_url='https://example.invalid/v1', heap_compact_tokens=12000,
+            responses_explicit_cache_enabled=False))
         completed, captures, compacted = [], [], []
         guide = 'Hardware constraint: never repeat an unconfirmed mutation. ' * 30
         state = {'CURRENT_STATE_ESSENTIAL': {'frame_idx': -1}, 'PENDING_OBJECTIVE': {'status': 'request'}}
@@ -259,8 +238,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 content = item.get('content')
                 strings = [content] if isinstance(content, str) else [b.get('text') or b.get('content') for b in content if isinstance(b, dict)] if isinstance(content, list) else []
                 if item.get('type') == 'function_call_output':
-                    output = item['output']
-                    strings.extend([b.get('text') for b in output if isinstance(b, dict)] if isinstance(output, list) else [output])
+                    strings.append(item['output'])
                 for value in strings:
                     if not isinstance(value, str):
                         continue
@@ -401,6 +379,55 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_responses(self):
         await self.exercise('responses')
+
+    async def test_heap_responses_history_recovery_retries_without_replaying_tools(self):
+        """A Responses history 400 is recovered inside HEAP, once, read-only."""
+        provider = AiProvider(AiConfig(
+            context_engine='heap', model='test-model', wire_api='responses',
+            api_key='test', base_url='https://example.invalid/v1',
+        ))
+        requests, executed, recovery_events = [], [], []
+        failure_once = True
+
+        async def post(payload, **_options):
+            nonlocal failure_once
+            requests.append(deepcopy(payload))
+            if len(requests) == 1:
+                return {'output': [{'type': 'function_call', 'name': 'search_tools',
+                                    'call_id': 'search-1', 'arguments': '{"query":"verify"}'}], 'usage': {}}
+            if len(requests) == 2:
+                return {'output': [{'type': 'function_call', 'name': 'call_tool',
+                                    'call_id': 'verify-1', 'arguments': json.dumps({
+                                        'name': 'verify_droplets', 'arguments': {'frame_idx': 3},
+                                    })}], 'usage': {}}
+            if failure_once:
+                failure_once = False
+                raise RuntimeError('400 Bad Request: No tool output found for function call verify-1')
+            self.assertIn('PROVIDER TOOL HISTORY RECOVERY', json.dumps(payload))
+            return {'output': [{'type': 'message', 'role': 'assistant',
+                                'content': [{'type': 'output_text', 'text': 'Recovered and continued.'}]}], 'usage': {}}
+
+        async def call(name, args):
+            executed.append((name, args))
+            if name == 'verify_droplets':
+                return {'ok': True, 'verified': True, 'frame_idx': args['frame_idx']}
+            raise AssertionError(f'unexpected tool: {name}')
+
+        async def compacted(details):
+            recovery_events.append(details)
+
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            result = await provider.ask_with_tools(
+                'Verify the droplets.', [], [TOOL], call,
+                response_session_path=Path(directory) / 'session.json',
+                on_context_compacted=compacted,
+            )
+
+        self.assertEqual(executed, [('verify_droplets', {'frame_idx': 3})])
+        self.assertIn('Recovered and continued.', result['text'])
+        self.assertEqual(len(requests), 4)
+        self.assertTrue(any(item.get('scope') == 'provider_tool_history_recovery' for item in recovery_events))
 
     async def test_chat_local(self):
         await self.exercise('chat_completions')

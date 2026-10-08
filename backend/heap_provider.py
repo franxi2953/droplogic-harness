@@ -70,7 +70,7 @@ def checkpoint_evidence(value):
 
 def import_event_delta(session, events, transport, prompt, *, initial=False):
     """Append outside observations once; native tool results already live here."""
-    from .ai_provider import MODEL_ATTACHMENTS_KEY, redact_image_wire_payload
+    from .context_events import project_external_event
     kinds = {'agent_prompt', 'agent_steer', 'goal_updated', 'goal_set', 'mcp_tool_result',
              'dashboard_tool_result', 'dashboard_event_wakeup_triggered'}
     if initial:
@@ -83,10 +83,9 @@ def import_event_delta(session, events, transport, prompt, *, initial=False):
             continue
         if not initial and kind in {'mcp_tool_result', 'dashboard_tool_result'} and event.get('via') == 'agent':
             continue
-        evidence = {key: value for key, value in event.items() if key not in {'_model_attachments', MODEL_ATTACHMENTS_KEY, 'context_capture'}}
-        # Historical/manual images refer to their recorded artifacts. Image
-        # bytes never become prose through the event-log import path.
-        evidence = redact_image_wire_payload(evidence)
+        evidence = project_external_event(event)
+        if evidence is None:
+            continue
         session.add('history', text_wire(transport, 'IMPORTED_HISTORICAL_EVIDENCE:\n' + compact_json(evidence)), label='External event evidence')
     session.event_cursor = len(events)
 
@@ -364,9 +363,12 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 'base_url': config.base_url, 'profile': options.get('response_session_profile_id') or config.active_profile,
                 'transport': transport, 'engine': 'heap-v1'}
     path = Path(options['response_session_path']).with_suffix('.heap.json') if options.get('response_session_path') else None
-    session = HeapSession(identity, path)
+    from .context_transfer import load_heap_session
+    from .context_events import clean_imported_history
+    session = load_heap_session(identity, path, options.get('heap_run_memory_path'), options.get('heap_run_id'))
     if session.pending:
         raise RuntimeError('The saved HEAP has unresolved tool calls. Inspect their event-log results before resuming; the Harness will not replay physical actions automatically.')
+    clean_imported_history(session, lambda text: text_wire(transport, text))
     catalog = {t['name']: t for t in filter_agent_tools(tools)}
     # Goal orchestration definitions are host tools, supplied after the MCP
     # exposure filter; their old "internal" label does not mean UI-only.
@@ -462,25 +464,27 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 }, **(details or {})})
         started = time.monotonic()
         if transport == 'responses':
-            data = await provider._post_response(payload, on_retry=options.get('on_retry'))
+            # HEAP owns the canonical transcript. Responses providers can
+            # reject replayed function-call transcripts after a cache/session
+            # boundary; recover by rewriting this request as evidence without
+            # re-executing any physical tool.
+            data, recovered_capture = await provider._post_response_with_tool_history_recovery(
+                payload,
+                on_retry=options.get('on_retry'),
+                on_retry_compact=None,
+                on_context_compacted=options.get('on_context_compacted'),
+                on_context_capture=options.get('on_context_capture'),
+                round_index=round_index,
+            )
             recovery = data.get('_harness_responses_history_recovery')
-            if recovery:
-                if recovery['mode'] in {'inline', 'portable'}:
-                    session.responses_replay_mode = recovery['mode']
-                hints = remap_response_hints(hints, data['_harness_responses_index_map'])
+            if recovery and recovery.get('mode') in {'inline', 'portable'}:
+                session.responses_replay_mode = recovery['mode']
+                index_map = data.get('_harness_responses_index_map')
+                if isinstance(index_map, dict):
+                    hints = remap_response_hints(hints, index_map)
                 session.save()
-            if recovery and options.get('on_context_capture'):
-                capture = await options['on_context_capture'](deepcopy(payload), {
-                    'round': round_index, 'transport': transport, 'purpose': purpose,
-                    'context_engine': 'heap', 'epoch': session.epoch, 'stack_hints': hints,
-                    'context_session_key': identity['session_key'], 'context_profile': identity['profile'],
-                    'provider_base_url': identity['base_url'], 'responses_history_recovery': recovery,
-                    'system_budget': {
-                        'base_token_limit': session.system_base_token_limit,
-                        'goal_tokens': session.system_goal_tokens,
-                        'token_limit': session.system_token_limit,
-                    },
-                    **(details or {})})
+            if recovered_capture is not None:
+                capture = recovered_capture
             metrics = ap.model_response_metrics(data, round_index, time.monotonic() - started, payload)
         elif transport == 'chat_completions':
             data = await post_chat_stream(provider, payload, options.get('on_retry'))

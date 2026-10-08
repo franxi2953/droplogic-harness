@@ -15,7 +15,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend.config import AiConfig, CockpitConfig, SpeechConfig, COCKPIT_ROOT, load_config
+from backend.config import AiConfig, CockpitConfig, SpeechConfig, HARNESS_ROOT, load_config
 
 
 def to_toml(data):
@@ -83,12 +83,12 @@ def migrate(source, destination):
 
     def existing_path(value):
         path = Path(os.path.expandvars(os.path.expanduser(str(value))))
-        return str((path if path.is_absolute() else COCKPIT_ROOT / path).resolve())
+        return str((path if path.is_absolute() else HARNESS_ROOT / path).resolve())
 
     runs = existing_path(cfg.runs_dir)
     scene = cfg.mcp.env.get("DROPLOGIC_DASHBOARD_SCENE_PATH")
     data["paths"] = {
-        "dashboard": {"runs": runs, "logs": existing_path(cfg.logs_dir or runs),
+        "harness": {"runs": runs, "logs": existing_path(cfg.logs_dir or runs),
                       "runtime": str(Path(scene).parent) if scene else existing_path(cfg.runtime_dir)},
         "droplogic": {"captures": existing_path(cfg.captures_dir)},
     }

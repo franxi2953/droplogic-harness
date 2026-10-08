@@ -12,6 +12,18 @@ from backend.server import attach_saved_model_contexts, resolve_run_artifact_pat
 
 
 class RunArtifactPathTests(unittest.TestCase):
+    def test_full_generated_run_id_resolves_stack_without_truncation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runs = Path(temp)
+            run_id = "20000101_000000_example_00000000"
+            artifact = runs / run_id / "artifacts/model_context/rounds/round.stack.json"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("{}")
+            self.assertEqual(resolve_run_artifact_path(runs, run_id, "artifacts/model_context/rounds/round.stack.json"), artifact.resolve())
+            for invalid in ("../" + run_id, "..", "C:" + run_id, "a\\b"):
+                with self.assertRaises(ValueError):
+                    resolve_run_artifact_path(runs, invalid, "artifacts/model_context/rounds/round.stack.json")
+
     def test_custom_capture_root_requires_recorded_reference(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

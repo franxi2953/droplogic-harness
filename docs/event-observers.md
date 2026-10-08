@@ -1,6 +1,6 @@
-# Dashboard event observers
+# Harness event observers
 
-Dashboard owns waiting and continuation scheduling. DropLogic MCP owns physical
+Harness owns waiting and continuation scheduling. DropLogic MCP owns physical
 operations and their observable status. The model decides which outcome matters,
 arms a subscription, and ends its turn. An observation never invokes a model
 unless it matches an armed subscription (or that subscription times out).
@@ -96,12 +96,12 @@ backend monitoring from recreating the old polling-token problem. Existing
 read-only status compaction keeps only the latest tool observation; no raw log
 or evidence is deleted, and no cache prefix is rewritten on each monitor tick.
 
-MCP-only clients do not need Dashboard or these orchestration tools. They use
+MCP-only clients do not need Harness or these orchestration tools. They use
 `execution_wait_status(wait_seconds=recommended_wait_seconds)` and status/timing
 recommendations for planning and temperature. A stale completed wait is reported
 as `previous_wait` when a newer executor is active; `running`/`completed` describe
 the selected `wait_scope`. A bounded timer actually waits even when there is no
-background wait thread. The dashboard guide gives event subscriptions priority
+background wait thread. The harness guide gives event subscriptions priority
 over the MCP-only polling instructions.
 
 ## Verification
@@ -117,7 +117,7 @@ stale-wait contradiction and checks bounded waiting, completion, pause and failu
 
 The matching DropLogic changes are in the sibling `DropLogic-event-observers`
 worktree, based on lab commit `e9aa6fb`. The older primary DropLogic checkout has
-pre-existing uncommitted changes, so it was not reset or replaced. Dashboard's
+pre-existing uncommitted changes, so it was not reset or replaced. Harness's
 lab-only Anthropic cache changes were preserved with a three-way merge. Original
 deployed files were backed up on lab under
 `C:/Users/example/event-wakeup-backup-1ac7b3` before activation.

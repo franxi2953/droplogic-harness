@@ -5,7 +5,7 @@ host = "127.0.0.1"
 port = 8787
 
 # --- Protocol progress webhook (optional) -----------------------------------
-# The Dashboard signs HTTPS JSON notifications; keep the secret in the
+# The Harness signs HTTPS JSON notifications; keep the secret in the
 # private config file alongside API keys. Images are read from local capture paths only and
 # are never inserted into the model context.
 [protocol_webhook]
@@ -32,11 +32,11 @@ handoff_reminder_seconds = 900
 [paths]
 root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
 
-[paths.dashboard]
+[paths.harness]
 # Individual overrides, optional:
 # runs = 'D:\Experiments\runs'
-# logs = 'D:\Experiments\dashboard-logs'
-# runtime = 'D:\Experiments\dashboard-runtime'
+# logs = 'D:\Experiments\harness-logs'
+# runtime = 'D:\Experiments\harness-runtime'
 
 [paths.droplogic]
 # captures = 'D:\Experiments\captures'
@@ -46,19 +46,17 @@ root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
 # --- AI: common settings, NOT another model profile ---------------------------
 [ai]
 enabled = true
-active_profile = "gpt-6-1-sol"  # Profile ID selected on startup.
+active_profile = "gpt-6-sol"  # Profile ID selected on startup.
 max_context_tokens = 130000     # Common input budget for ALL profiles (DGX-safe; ~8k more than the previous default).
 goal_max_chars = 6000           # Maximum characters accepted for the run goal.
 system_token_limit = 8000       # Base SYSTEM budget; initial goal tokens are added at run start.
 anthropic_cache_ttl = "1h"
 anthropic_cache_mode = "static_prefix"
 responses_prompt_cache_key_enabled = true  # Stable per-run routing identity for Responses caches.
-# Development policy: use the explicit cache contract on the RKAPI endpoint.
-# The explicit markers are kept provider-portable so a later endpoint switch
-# does not require a different request shape. Profiles may override this for
-# a controlled implicit comparison.
+# Development policy: use the explicit Responses contract through RKAPI.
+# A profile can still opt into implicit mode for a controlled comparison.
+responses_explicit_cache_enabled = true  # Legacy fallback for other models.
 responses_cache_mode = "explicit"
-# Claude cache settings remain separate.
 # max_tool_rounds is unlimited by default; omit it to keep that behavior.
 
 # Profiles share credentials through api_key_id. Alternatively, put
@@ -132,11 +130,24 @@ responses_cache_mode = "explicit"
 api_key_id = "rkapi"
 
 [[ai.profiles]]
-id = "gpt-6-1-sol"
-label = "GPT-6.1 Sol"
+id = "gpt-6-terra"
+label = "GPT-6 Terra"
 base_url = "https://rkapi.com/v1"
-model = "gpt-6.1-sol"
-provider_name = "openai"
+model = "gpt-6-terra"
+provider_name = "rkapi"
+wire_api = "responses"
+reasoning_effort = "xhigh"
+reasoning_summary = "detailed"
+reasoning_context = "all_turns"
+responses_cache_mode = "explicit"
+api_key_id = "rkapi"
+
+[[ai.profiles]]
+id = "gpt-6-sol"
+label = "GPT-6 Sol"
+base_url = "https://rkapi.com/v1"
+model = "gpt-6-sol"
+provider_name = "rkapi"
 wire_api = "responses"
 reasoning_effort = "xhigh"
 reasoning_summary = "detailed"
@@ -155,7 +166,7 @@ args = ["-3.13", "-m", "droplogic.mcp.server", "--transport", "stdio", "--allow-
 PYTHONPATH = "../DropLogic"
 DROPLOGIC_COCKPIT_MODE = "1"
 DROPLOGIC_VISUALIZER_HEADLESS = "1"
-DROPLOGIC_MCP_CONTEXT_DIR = "../droplogic-dashboard/context/boxmini"
+DROPLOGIC_MCP_CONTEXT_DIR = "../droplogic-harness/context/boxmini"
 
 # --- Voice input (optional) ---------------------------------------------------
 [speech]
@@ -182,10 +193,10 @@ memory = "4g"
 cpus = 2
 request_timeout_seconds = 7200 # Whole request watchdog; 0 disables it.
 # No custom tool-round limit: the official harness manages its own context.
-# active_profile = "gpt-6-1-sol" # Defaults to the active supported AI profile,
+# active_profile = "gpt-6-sol" # Defaults to the active supported AI profile,
 # or the first configured Claude/Codex profile if the hardware agent uses DGX.
 # full = native bypass/yolo mode INSIDE Docker; read = restricted native tools.
-# Dashboard runs and DropLogic captures are mounted read-only automatically.
+# Harness runs and DropLogic captures are mounted read-only automatically.
 # Optional additional RESULTS directories (never a drive/home/repository):
 # [[researcher.sources]]
 # id = "assay_exports"

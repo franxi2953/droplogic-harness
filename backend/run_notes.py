@@ -15,7 +15,7 @@ NOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 def tools():
     name = {"type": "string", "description": "Short note name, such as concentrations or protocol_changes; no path or extension."}
     return [
-        {"name": "run_note_list", "description": "List Markdown notes for this Dashboard run. The Docker analysis agent can read them at /sources/dashboard/<run_id>/notes/.",
+        {"name": "run_note_list", "description": "List Markdown notes for this Harness run. The Docker analysis agent can read them at /sources/dashboard/<run_id>/notes/.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run_note_read", "description": "Read a note and its revision before editing it.",
          "inputSchema": {"type": "object", "properties": {"name": name}, "required": ["name"]}},

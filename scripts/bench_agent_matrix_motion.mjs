@@ -10,7 +10,7 @@ const repoRoot = path.resolve(__dirname, "..");
 const args = parseArgs(process.argv.slice(2));
 const mustAcknowledge = Boolean(args["i-understand-this-may-change-mcp-state"]);
 if (!mustAcknowledge) {
-  console.error("Refusing to run: add --i-understand-this-may-change-mcp-state because this benchmark asks the dashboard agent to call MCP tools.");
+  console.error("Refusing to run: add --i-understand-this-may-change-mcp-state because this benchmark asks the harness agent to call MCP tools.");
   process.exit(2);
 }
 
@@ -58,7 +58,7 @@ function defaultPrompt({ requestedSystem, frameDelay }) {
     ? "If BoxMini is not loaded, call load_system(system=\"boxmini\"). Then call emergency_stop(deactivate_electrodes=true), clear_droplet_state(reset_executor=true), and confirm the new plan starts at frame 0 before creating droplets."
     : `Restart or load a clean ${requestedSystem} system with a cleared matrix.`;
   return [
-    "Benchmark task for the dashboard matrix visualizer.",
+    "Benchmark task for the harness matrix visualizer.",
     systemInstruction,
     "Do not ask for user confirmation.",
     setupInstruction,
