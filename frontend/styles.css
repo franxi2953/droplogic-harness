@@ -389,7 +389,12 @@ button:disabled {
 .settings-secret { display:grid; grid-template-columns:1fr auto auto; gap:5px; }
 .settings-secret button { width:34px; border:1px solid var(--line); border-radius:6px; color:var(--muted); background:#22242a; cursor:pointer; }
 .settings-profile-list { display:grid; gap:8px; }
-.settings-profile { border:1px solid rgba(100,210,255,.16); border-radius:8px; padding:10px; display:grid; gap:8px; }
+.settings-provider-list { display:grid; gap:12px; }
+.settings-provider { border:1px solid var(--line); border-radius:9px; padding:10px; background:rgba(255,255,255,.02); }
+.settings-provider > summary { color:var(--accent); }
+.settings-provider[open] > summary { margin-bottom:8px; }
+.settings-profile { border:1px solid rgba(100,210,255,.16); border-radius:8px; padding:10px; }
+.settings-profile[open] > summary { margin-bottom:8px; }
 .settings-profile > summary { display:flex; align-items:center; justify-content:space-between; gap:10px; color:var(--text); font-size:12px; cursor:pointer; }
 .settings-profile > summary code { color:var(--muted); font:10px ui-monospace,monospace; }
 .settings-profile-body { display:grid; gap:8px; }
