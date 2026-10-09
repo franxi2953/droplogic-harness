@@ -2784,6 +2784,27 @@ class AiProvider:
                     await on_retry_compact(attempt)
 
 
+def dgx_reasoning_visibility(config: AiConfig) -> str:
+    """Map Harness reasoning-summary settings to the DGX gateway contract."""
+
+    value = str(getattr(config, "reasoning_summary", None) or "auto").strip().lower()
+    if value == "full":
+        return "full"
+    if value in {"hidden", "none", "off"}:
+        return "hidden"
+    return "summary"
+
+
+def apply_dgx_gateway_options(payload: dict[str, Any], config: AiConfig) -> None:
+    """Add only the DGX gateway's provider-specific routing controls."""
+
+    if str(getattr(config, "provider_name", "") or "").strip().lower() != "dgx":
+        return
+    # The gateway's Tool Caller intentionally accepts at most one call.
+    payload["parallel_tool_calls"] = False
+    payload["x_dgx_reasoning_visibility"] = dgx_reasoning_visibility(config)
+
+
 def apply_reasoning_options(payload: dict[str, Any], config: AiConfig) -> None:
     payload["reasoning"] = {}
     if config.reasoning_effort:
@@ -2798,6 +2819,7 @@ def apply_reasoning_options(payload: dict[str, Any], config: AiConfig) -> None:
             "reasoning.encrypted_content",
         ]
     )
+    apply_dgx_gateway_options(payload, config)
 
 
 def apply_chat_options(payload: dict[str, Any], config: AiConfig) -> None:
@@ -2809,6 +2831,7 @@ def apply_chat_options(payload: dict[str, Any], config: AiConfig) -> None:
         # Keep them explicit in configuration because the key names are
         # model/template-specific (for example Qwen3.6 preserve_thinking).
         payload["chat_template_kwargs"] = deepcopy(chat_template_kwargs)
+    apply_dgx_gateway_options(payload, config)
 
 
 def apply_anthropic_options(payload: dict[str, Any], config: AiConfig) -> None:

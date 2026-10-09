@@ -177,6 +177,7 @@ MCP_HEALTH_GUARDED_TOOLS = {
     "calibration_stage_set_speed",
     "capture_camera_image",
     "capture_droplet_images",
+    "measure_droplet_volumes",
     "capture_microscope_image",
     "configure_camera_imaging",
     "configure_microscope_imaging",
@@ -536,7 +537,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         tool = str(tool or "")
         if tool in {"load_system", "restart_system"}:
             return 180.0
-        if tool in {"close_system", "capture_droplet_images", "verify_droplets"}:
+        if tool in {"close_system", "capture_droplet_images", "measure_droplet_volumes", "verify_droplets"}:
             return 120.0
         if tool in {
             "plan_move",
@@ -5119,6 +5120,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     @staticmethod
     def required_guide_context_paths(tool: str, arguments: dict[str, Any]) -> list[str]:
         """Return detailed guides that must be loaded before specialized MCP actions."""
+        if tool == "measure_droplet_volumes":
+            return [
+                "agent-guide/04-calibration-geometry.md",
+                "agent-guide/10-imaging-light-vision.md",
+            ]
         if tool == "start_melting_curve_capture":
             return [
                 "agent-guide/10-imaging-light-vision.md",
