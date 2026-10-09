@@ -129,6 +129,14 @@ def test_native_mcp_images_go_to_both_provider_image_channels_and_not_event_text
     assert anthropic[1]["source"]["data"] == encoded
 
 
+def test_volume_measurement_uses_health_calibration_and_imaging_contracts():
+    assert CockpitApp.mcp_tool_requires_health("measure_droplet_volumes", {})
+    assert CockpitApp.dashboard_user_tool_timeout_seconds("measure_droplet_volumes", {}) == 120
+    assert CockpitApp.required_guide_context_paths("measure_droplet_volumes", {}) == [
+        "agent-guide/04-calibration-geometry.md", "agent-guide/10-imaging-light-vision.md",
+    ]
+
+
 def test_proxy_preserves_native_images_and_omits_pretty_duplicate_json():
     if not hasattr(mcp.types.CallToolResult, "model_validate"):
         pytest.skip("Optional real MCP SDK unavailable in this test process")
