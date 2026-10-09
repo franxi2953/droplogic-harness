@@ -2,8 +2,7 @@ const MATRIX_VIEW_STORAGE_KEY = "droplogic.matrixView.v1";
 const MATRIX_SCENE_STORAGE_KEY = "droplogic.matrixScene.v1";
 const STREAMER_VIEW_STORAGE_KEY = "droplogic.streamerView.v1";
 const STREAMER_LEVELS_STORAGE_KEY = "droplogic.streamerLevels.v1";
-const HARNESS_LAYOUT_STORAGE_KEY = "droplogic.harnessLayout.v1";
-const LEGACY_DASHBOARD_LAYOUT_STORAGE_KEY = "droplogic.dashboardLayout.v1";
+const DASHBOARD_LAYOUT_STORAGE_KEY = "droplogic.dashboardLayout.v1";
 const TEMPERATURE_HISTORY_STORAGE_PREFIX = "droplogic.temperatureHistory.v1.";
 const TIMELINE_MIN_VISIBLE_SECONDS = 1;
 const TIMELINE_RANGE_MIN_HANDLE_GAP_PX = 14;
@@ -552,6 +551,8 @@ function restoreMatrixView() {
   }
 }
 
+
+
 function saveMatrixView() {
   try {
     window.localStorage?.setItem(
@@ -602,7 +603,7 @@ function saveStreamerView() {
 
 function restoreDashboardLayout() {
   try {
-    const raw = window.localStorage?.getItem(HARNESS_LAYOUT_STORAGE_KEY) || window.localStorage?.getItem(LEGACY_DASHBOARD_LAYOUT_STORAGE_KEY);
+    const raw = window.localStorage?.getItem(DASHBOARD_LAYOUT_STORAGE_KEY);
     if (!raw) return;
     const saved = JSON.parse(raw);
     if (!saved || typeof saved !== "object") return;
@@ -617,14 +618,14 @@ function restoreDashboardLayout() {
     if (Number.isFinite(bottomHeight)) state.layout.bottomHeight = clamp(bottomHeight, 96, 520);
     if (Number.isFinite(streamerRatio)) state.layout.streamerRatio = clamp(streamerRatio, 0.18, 0.82);
   } catch {
-    // Layout persistence should never block the harness.
+    // Layout persistence should never block the dashboard.
   }
 }
 
 function saveDashboardLayout() {
   try {
     window.localStorage?.setItem(
-      HARNESS_LAYOUT_STORAGE_KEY,
+      DASHBOARD_LAYOUT_STORAGE_KEY,
       JSON.stringify({
         collapsed: state.layout.collapsed,
         chatWidth: state.layout.chatWidth,
@@ -1553,7 +1554,7 @@ function syncSpeechConfig(speech) {
 }
 
 function render() {
-  window.ResultsAnalysis?.setHarnessModel(state.status?.ai?.active_profile || "");
+  window.ResultsAnalysis?.setDashboardModel(state.status?.ai?.active_profile || "");
   window.ResultsAnalysis?.setRun(state.selectedRunId || state.status?.run_id || "");
   setText("runId", state.status?.run_id || "-");
   setText("runIdAdvanced", state.status?.run_id || "-");
@@ -2318,6 +2319,49 @@ function formatAiState(ai) {
   return parts.join(" / ");
 }
 
+function updatePromptPresetUi() {
+  const select = $("promptPreset");
+  const button = $("loadPromptPreset");
+  if (!select && !button) return;
+  const historical = state.viewingHistorical === true || state.runHistoryLoading;
+  if (select) select.disabled = historical;
+  if (button) button.disabled = historical || select?.value === "custom";
+}
+
+async function loadPromptPreset() {
+  if (state.viewingHistorical || state.runHistoryLoading) return;
+  const select = $("promptPreset");
+  const input = $("agentPrompt");
+  const key = select?.value || "custom";
+  if (key === "custom" || !input) return;
+  const files = {
+    ivt_reuse_cartridge: "/prompt_presets/ivt_reuse_cartridge.md",
+  };
+  const path = files[key];
+  if (!path) return;
+  const button = $("loadPromptPreset");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading…";
+  }
+  try {
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    input.value = await response.text();
+    input.focus();
+  } catch (error) {
+    appendEvent({
+      ts: new Date().toISOString(),
+      type: "ui_error",
+      level: "error",
+      message: `Could not load prompt preset: ${error.message}`,
+    });
+  } finally {
+    if (button) button.textContent = "Load";
+    updatePromptPresetUi();
+  }
+}
+
 function renderGoalStrip() {
   const strip = $("goalStrip");
   if (!strip) return;
@@ -2348,6 +2392,7 @@ function renderGoalStrip() {
     toggleButton.disabled = historical || !hasGoal || complete;
   }
   if (clearButton) clearButton.disabled = historical || !hasGoal;
+  updatePromptPresetUi();
 }
 
 function setGoalFromPrompt() {
@@ -2407,7 +2452,7 @@ function toggleGoalPaused() {
 function toolConversationCategory(event) {
   const via = String(event?.via || event?.tool_invocation_origin || "").toLowerCase();
   if (event?.type === "dashboard_tool_call" || event?.type === "dashboard_tool_result" || via.includes("dashboard")) {
-    return via.includes("user") ? "User tool" : "Harness tool";
+    return via.includes("user") ? "User tool" : "Dashboard tool";
   }
   if (via === "agent" || via.includes("model") || via.includes("qwen") || via.includes("claude")) return "Agent tool";
   if (via.includes("proxy")) return "MCP proxy tool";
@@ -3894,14 +3939,14 @@ function inferSettingsRoot(paths = {}) {
   if (explicit) return explicit;
   const captures = String(paths.droplogic?.captures || "").trim();
   if (captures) return captures.replace(/[\\/]captures[\\/]?$/i, "");
-  const runs = String(paths.harness?.runs || paths.dashboard?.runs || "").trim();
+  const runs = String(paths.dashboard?.runs || "").trim();
   return runs.replace(/[\\/]Experiments[\\/]?$/i, "") || "";
 }
 function settingsFolderMap(root) {
   return {
     dashboardRuns: settingsPathJoin(root, "Experiments"),
-    dashboardLogs: settingsPathJoin(root, "Logs/Harness"),
-    dashboardRuntime: settingsPathJoin(root, "Runtime/Harness"),
+    dashboardLogs: settingsPathJoin(root, "Logs/Dashboard"),
+    dashboardRuntime: settingsPathJoin(root, "Runtime/Dashboard"),
     droplogicCaptures: settingsPathJoin(root, "Captures"),
     droplogicLogs: settingsPathJoin(root, "Logs/DropLogic"),
     droplogicRuntime: settingsPathJoin(root, "Runtime/DropLogic"),
@@ -3925,13 +3970,12 @@ function syncDerivedSettingsPaths() {
   const map = settingsFolderMap(root);
   const paths = state.settings.config.paths ||= {};
   paths.root = root;
-  paths.harness = {...(paths.dashboard || {}), ...(paths.harness || {})};
-  paths.dashboard = paths.harness;
+  paths.dashboard ||= {};
   paths.droplogic ||= {};
   const values = {
-    '["paths","harness","runs"]': map.dashboardRuns,
-    '["paths","harness","logs"]': map.dashboardLogs,
-    '["paths","harness","runtime"]': map.dashboardRuntime,
+    '["paths","dashboard","runs"]': map.dashboardRuns,
+    '["paths","dashboard","logs"]': map.dashboardLogs,
+    '["paths","dashboard","runtime"]': map.dashboardRuntime,
     '["paths","droplogic","captures"]': map.droplogicCaptures,
     '["paths","droplogic","logs"]': map.droplogicLogs,
     '["paths","droplogic","runtime"]': map.droplogicRuntime,
@@ -3940,9 +3984,9 @@ function syncDerivedSettingsPaths() {
     const input = form.querySelector(`[data-setting-path='${encoded}']`);
     if (input) input.value = value;
   }
-  paths.harness.runs = map.dashboardRuns;
-  paths.harness.logs = map.dashboardLogs;
-  paths.harness.runtime = map.dashboardRuntime;
+  paths.dashboard.runs = map.dashboardRuns;
+  paths.dashboard.logs = map.dashboardLogs;
+  paths.dashboard.runtime = map.dashboardRuntime;
   paths.droplogic.captures = map.droplogicCaptures;
   paths.droplogic.logs = map.droplogicLogs;
   paths.droplogic.runtime = map.droplogicRuntime;
@@ -3954,7 +3998,7 @@ function settingsCacheControls(profile, index) {
   if (profile.wire_api !== "responses") return "";
   const value = profile.responses_cache_mode || "explicit";
   const path = escapeHtml(JSON.stringify(["ai", "profiles", index, "responses_cache_mode"]));
-  return `<div class="settings-grid"><label class="settings-field"><span>Prompt cache mode</span><select data-setting-path="${path}" data-setting-kind="string"><option value="implicit" ${value === "implicit" ? "selected" : ""}>Implicit</option><option value="explicit" ${value === "explicit" ? "selected" : ""}>Explicit</option></select></label></div><p class="settings-note">Development uses the explicit cache contract through RKAPI. Implicit remains available for a controlled comparison. The test makes up to two small, billable streaming requests without tools; it does not save settings.</p><div class="settings-actions"><button type="button" data-test-settings="explicit_cache" data-profile-id="${escapeHtml(profile.id)}">Test explicit support</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id + ":explicit_cache")}" role="status"></span></div>`;
+  return `<div class="settings-grid"><label class="settings-field"><span>Prompt cache mode</span><select data-setting-path="${path}" data-setting-kind="string"><option value="implicit" ${value === "implicit" ? "selected" : ""}>Implicit</option><option value="explicit" ${value === "explicit" ? "selected" : ""}>Explicit</option></select></label></div><p class="settings-note">Development uses the explicit cache contract on RKAPI. Implicit remains available for a controlled comparison. The test makes up to two small, billable streaming requests without tools; it does not save settings.</p><div class="settings-actions"><button type="button" data-test-settings="explicit_cache" data-profile-id="${escapeHtml(profile.id)}">Test explicit support</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id + ":explicit_cache")}" role="status"></span></div>`;
 }
 function settingsTestResultKey(target, profileId = "") {
   return target === "explicit_cache" ? `${profileId}:explicit_cache` : profileId || target;
@@ -3977,30 +4021,30 @@ function renderSettings() {
     </nav>
     <div class="settings-tab-content">
       <section class="settings-tab-panel ${state.settings.activeTab === "folders" ? "active" : ""}" data-settings-panel="folders">
-        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New Harness and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
+        <section class="settings-section settings-hero"><div><h3>One laboratory data folder</h3><p class="settings-note">Choose one root folder. New dashboard and DropLogic data is organised underneath it, so you only need to remember one location.</p></div>
           ${settingInput(["paths","root"], "Root folder", {wide:true})}
           <label class="settings-check"><input id="settingsCustomPaths" type="checkbox" ${manual ? "checked" : ""}> <span>Custom folder mapping</span> ${folderInfo("Custom folder mapping", "Use this only when an existing installation must keep a legacy path. New installations should use the standard layout.")}</label>
         </section>
         <section class="settings-section"><h3>Where to find your experiment</h3><p class="settings-note">Start with these folders when reviewing a run. The question marks explain what belongs in each location.</p><div class="settings-folder-cards">
-          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","harness","runs"], "important")}
+          ${settingsFolderCard("Experiment results", "Run history, plans, agent conversation, and run summaries.", ["paths","dashboard","runs"], "important")}
           ${settingsFolderCard("Captures and visual results", "Camera frames, verification images, and visual artifacts.", ["paths","droplogic","captures"], "important")}
           ${settingsFolderCard("Persistent recovery state", "Keep this folder. DropLogic uses it to recover the active matrix, plan, and runtime state if the runtime is reset during a run.", ["paths","droplogic","runtime"], "recovery")}
         </div></section>
-        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and Harness runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
-          ${settingsPathField(["paths","harness","runs"], "Harness experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
+        <section class="settings-section"><details class="settings-collapsible"><summary>All folder mappings <span class="settings-summary-hint">results, recovery, and internal service data</span></summary><p class="settings-note">These folders are created on save. Existing runs remain readable from their original location. Logs and dashboard runtime files are internal diagnostics, not experiment results.</p><div class="settings-grid settings-folder-grid">
+          ${settingsPathField(["paths","dashboard","runs"], "Dashboard experiments", "Experiment results: run event history, plans, and conversation records.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","captures"], "DropLogic captures", "Experiment results: camera frames, verification images, and visual artifacts.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","runtime"], "DropLogic runtime", "Persistent recovery state. Required for recovery if the DropLogic runtime is reset during a run.", {readOnly:!manual})}
-          ${settingsPathField(["paths","harness","logs"], "Harness logs", "Internal Harness and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","logs"], "Dashboard logs", "Internal dashboard and MCP service diagnostics. These are not experiment results.", {readOnly:!manual})}
           ${settingsPathField(["paths","droplogic","logs"], "DropLogic logs", "Internal hardware-library logs for diagnostics. These are not experiment results.", {readOnly:!manual})}
-          ${settingsPathField(["paths","harness","runtime"], "Harness runtime", "Internal live scene and Harness runtime files. These are not experiment results.", {readOnly:!manual})}
+          ${settingsPathField(["paths","dashboard","runtime"], "Dashboard runtime", "Internal live scene and dashboard runtime files. These are not experiment results.", {readOnly:!manual})}
         </div><p class="settings-note settings-path-note">Preview: <code>${escapeHtml(c.paths.root || "")}</code> → Experiments · Captures · Logs · Runtime.</p></details></section>
-        <section class="settings-section"><details open><summary>Harness network</summary><div class="settings-grid">${settingInput(["host"], "Harness host")}${settingInput(["port"], "Harness port")}</div><p class="settings-note">Host and port apply on the next explicit Harness start.</p></details></section>
+        <section class="settings-section"><details open><summary>Dashboard network</summary><div class="settings-grid">${settingInput(["host"], "Dashboard host")}${settingInput(["port"], "Dashboard port")}</div><p class="settings-note">Host and port apply on the next explicit dashboard start.</p></details></section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
-        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${settingsProfileOptions(profiles, c.ai.active_profile)}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
+        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${settingsProfileOptions(profiles, c.ai.active_profile)}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}${settingInput(["ai","goal_max_chars"], "Goal character limit")}${settingInput(["ai","system_token_limit"], "SYSTEM token limit")}</div>
           <details class="settings-collapsible"><summary>Shared API keys <span class="settings-summary-hint">${Object.keys(c.ai.api_keys || {}).length} configured</span></summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
           <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-provider-list">${settingsProviderProfiles(profiles)}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
-          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens","responses_cache_mode","responses_explicit_cache_enabled","heap_responses_explicit_cache"])}</div></details>
+          <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens","goal_max_chars","system_token_limit","responses_cache_mode","responses_explicit_cache_enabled","heap_responses_explicit_cache"])}</div></details>
           <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
         </section>
       </section>
@@ -4014,7 +4058,7 @@ function renderSettings() {
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "runtime" ? "active" : ""}" data-settings-panel="runtime">
         ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details class="settings-collapsible"><summary>${{speech:"Voice input",mcp:"Hardware MCP launch",researcher:"Results analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced Harness settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
+        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
       </section>
     </div>`;
   syncDerivedSettingsPaths();
@@ -4900,7 +4944,7 @@ function connect() {
     state.wsLastMessageAt = 0;
     state.wsLastHeartbeatAt = 0;
     state.audio.transcribing = false;
-    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the harness reconnects."); }
+    if (state.settings.open) { state.settings.loading=false; state.settings.saving=false; updateSettingsBusy(); settingsError("Connection lost. Reload Settings after the dashboard reconnects."); }
     updateAudioUi();
     appendEvent({ ts: new Date().toISOString(), type: "ui_disconnected", level: "warning" });
     setTimeout(connect, 1000);
@@ -5252,6 +5296,8 @@ window.addEventListener("DOMContentLoaded", () => {
   $("settingsClose")?.addEventListener("click", closeSettings);
   $("settingsReload")?.addEventListener("click", requestSettings);
   $("settingsSave")?.addEventListener("click", saveSettings);
+  $("promptPreset")?.addEventListener("change", updatePromptPresetUi);
+  $("loadPromptPreset")?.addEventListener("click", loadPromptPreset);
   $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
   $("settingsForm")?.addEventListener("click", (event) => {
     const tab = event.target.closest("[data-settings-tab]");
@@ -7084,7 +7130,7 @@ function contextDisplayLabel(key) {
 
 function renderInstructionSections(text, parent) {
   const value = String(text || "").trim();
-  const matches = [...value.matchAll(/^(?:###\s+[^\n]+\.(?:md|json)(?:\s+[^\n]*)?|## Active (?:Harness|Dashboard) Goal Completion Contract|# Turn-Scoped Detailed Guide Expansions)$/gm)];
+  const matches = [...value.matchAll(/^(?:###\s+[^\n]+\.(?:md|json)(?:\s+[^\n]*)?|## Active Dashboard Goal Completion Contract|# Turn-Scoped Detailed Guide Expansions)$/gm)];
   if (!matches.length) {
     renderContextValue(value, parent, 0, "instructions");
     return;
@@ -7097,7 +7143,7 @@ function renderInstructionSections(text, parent) {
     details.className = "context-instruction-section";
     details.open = true;
     const summary = document.createElement("summary");
-    summary.textContent = "Harness instructions and pinned context";
+    summary.textContent = "Dashboard instructions and pinned context";
     const body = document.createElement("div");
     body.className = "context-instruction-body";
     body.textContent = preface;
@@ -9284,7 +9330,7 @@ function toggleLogicalTimeline() {
   const scene = state.live?.scene?.result || state.live?.scene;
   const paused = Boolean(timelineControlStatus(scene)?.paused);
   callTimelineExecutionTool(paused ? "resume_timeline" : "pause_timeline", {
-    reason: paused ? "Harness user resumed recording" : "Harness user stopped recording",
+    reason: paused ? "Dashboard user resumed recording" : "Dashboard user stopped recording",
   });
 }
 

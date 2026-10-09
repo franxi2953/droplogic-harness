@@ -505,6 +505,30 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0]["type"], "status")
         self.assertEqual(messages[0]["status"]["goal"]["status"], "active")
 
+    async def test_setting_temperature_protocol_goal_does_not_probe_or_cancel_capture(self) -> None:
+        class Socket:
+            async def send(self, payload: str) -> None:
+                json.loads(payload)
+
+        app = object.__new__(CockpitApp)
+        app.recorder = SimpleNamespace(run_id="run-1")
+        app.goal_status = lambda: {"objective": "", "status": "none"}
+        app.status = lambda: {"goal": goal_status_from_events([])}
+        app.record = AsyncMock()
+        app.broadcast_json = AsyncMock()
+        app.cancel_superseded_thermal_work = AsyncMock()
+
+        await app.handle_message(
+            Socket(),
+            {
+                "type": "goal_set",
+                "run_id": "run-1",
+                "objective": "Run a 6-hour incubation at 35 C with image captures.",
+            },
+        )
+
+        app.cancel_superseded_thermal_work.assert_not_awaited()
+
 
 class McpToolCatalogRetryTests(unittest.IsolatedAsyncioTestCase):
     def test_large_mcp_stderr_is_rotated_before_restart(self) -> None:

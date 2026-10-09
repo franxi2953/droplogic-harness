@@ -13,8 +13,10 @@ import uuid
 
 from .context_heap import HeapSession, resource_hash
 
-FIELDS = ('entries', 'resources', 'base', 'pending', 'system', 'initial_tools',
-          'epoch', 'turn', 'sequence', 'checkpoint', 'previous_stack', 'event_cursor')
+FIELDS = ('entries', 'resources', 'base', 'pending', 'system',
+          'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
+          'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
+          'previous_stack', 'event_cursor', 'responses_replay_mode')
 
 
 def atomic_json(path, value):

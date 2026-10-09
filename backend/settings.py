@@ -183,6 +183,10 @@ def validate_settings(raw: dict, path: Path) -> CockpitConfig:
     if not 1024 <= cfg.port <= 65533: raise ValueError("Harness port must be between 1024 and 65533.")
     if cfg.ai.max_context_tokens is not None and cfg.ai.max_context_tokens < 1000:
         raise ValueError("Context budget must be at least 1000 tokens.")
+    if cfg.ai.goal_max_chars <= 0:
+        raise ValueError("Goal character limit must be greater than zero.")
+    if cfg.ai.system_token_limit <= 0:
+        raise ValueError("SYSTEM token limit must be greater than zero.")
     if cfg.ai.anthropic_cache_ttl not in {"5m", "1h"}:
         raise ValueError("Anthropic cache TTL must be 5m or 1h.")
     if cfg.ai.anthropic_cache_mode not in {"static_prefix", "automatic", "explicit"}:

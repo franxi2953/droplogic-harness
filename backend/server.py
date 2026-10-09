@@ -58,6 +58,7 @@ if __package__ in {None, ""}:
     from backend.goals import (
         GOAL_MAX_CHARS,
         goal_status_from_events,
+        normalize_goal_max_chars,
     )
     from backend.live_snapshot import LiveSnapshotMixin
     from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
@@ -118,6 +119,7 @@ else:
     from .goals import (
         GOAL_MAX_CHARS,
         goal_status_from_events,
+        normalize_goal_max_chars,
     )
     from .live_snapshot import LiveSnapshotMixin
     from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
@@ -2024,6 +2026,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         stack.update({"capture_key": list(stack_key), "artifact_path": relative,
                       "previous_artifact_path": previous_stack.get("artifact_path") if previous_stack else None,
                       "purpose": purpose, "engine": metadata.get("context_engine", "legacy")})
+        system_budget = metadata.get("system_budget")
+        if isinstance(system_budget, dict):
+            system_entries = [entry for entry in stack.get("entries", []) if entry.get("region") == "system"]
+            system_tokens = sum(int(entry.get("tokens") or 0) for entry in system_entries)
+            stack["budgets"] = {"system": {
+                **system_budget,
+                "tokens_estimate": system_tokens,
+                "within_limit": system_tokens <= int(system_budget.get("token_limit") or 0),
+            }}
         stack_path = path.with_suffix(".stack.json")
         stack_temp = stack_path.with_suffix(".tmp")
         stack_temp.write_text(json.dumps(stack, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -3260,8 +3271,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             objective = str(message.get("objective", "")).strip()
             if not objective:
                 raise ValueError("Goal objective cannot be empty.")
-            if len(objective) > GOAL_MAX_CHARS:
-                raise ValueError(f"Goal objective is too long ({len(objective)} > {GOAL_MAX_CHARS} characters).")
+            goal_max_chars = self.configured_goal_max_chars()
+            if len(objective) > goal_max_chars:
+                raise ValueError(f"Goal objective is too long ({len(objective)} > {goal_max_chars} characters).")
             previous = self.goal_status()
             event_type = "goal_updated" if previous.get("objective") else "goal_set"
             self.now = "Goal active"
@@ -4932,7 +4944,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self._agent_task is not None
             and not self._agent_task.done()
             and (self._agent_run_id is None or self._agent_run_id == target_run_id),
+            max_chars=self.configured_goal_max_chars(),
         )
+
+    def configured_goal_max_chars(self) -> int:
+        """Return the configured goal limit with a safe legacy fallback."""
+        ai_config = getattr(getattr(self, "config", None), "ai", None)
+        return normalize_goal_max_chars(getattr(ai_config, "goal_max_chars", GOAL_MAX_CHARS))
 
     @staticmethod
     def autonomous_goal_mode(objective: str, current_prompt: str = "") -> bool:

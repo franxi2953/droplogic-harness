@@ -11,6 +11,44 @@ from typing import Any
 
 from .context_heap import BASE_TOOL_NAMES, CALL_TOOL, SEARCH_TOOL, HeapSession, resource_hash
 from .context_stack import build_context_stack, compact_json, token_estimate, without_cache_controls
+from .responses_contract import project_response_items, remap_response_hints, validate_response_items
+
+
+SYSTEM_GOAL_PREFIX = 'ACTIVE_GOAL (full objective and completion criteria):\n'
+
+
+def fixed_system_budget(config, initial_goal: str | None = None) -> dict[str, int]:
+    """Return the run-start SYSTEM budget, including the initial goal tokens."""
+    try:
+        base = max(1, int(getattr(config, 'system_token_limit', 8_000)))
+    except (TypeError, ValueError):
+        base = 8_000
+    goal_tokens = token_estimate(str(initial_goal or '').strip()) if initial_goal else 0
+    return {
+        'base_token_limit': base,
+        'goal_tokens': goal_tokens,
+        'token_limit': base + goal_tokens,
+    }
+
+
+def refresh_system_goal(session: HeapSession, state: dict[str, Any]) -> bool:
+    """Replace the single SYSTEM goal slot after a goal lifecycle event."""
+    pending = state.get('PENDING_OBJECTIVE') if isinstance(state, dict) else None
+    goal = ''
+    if isinstance(pending, dict) and pending.get('status') == 'active':
+        goal = str(pending.get('objective') or '').strip()
+    system = str(session.system or '')
+    markers = ('\n\n' + SYSTEM_GOAL_PREFIX, '\n\nINITIAL_OBJECTIVE (later user updates supersede it):\n')
+    base = system
+    for marker in markers:
+        if marker in base:
+            base = base.split(marker, 1)[0]
+            break
+    updated = base + (('\n\n' + SYSTEM_GOAL_PREFIX + goal) if goal else '')
+    if updated == system:
+        return False
+    session.system = updated
+    return True
 
 
 class GuideNotLoaded(Exception):
@@ -337,13 +375,23 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
     for t in tools:
         if t.get('name') == 'dashboard_complete_goal':
             catalog[t['name']] = t
+    if session.system_token_limit is None:
+        initial_state = (
+            options['current_state_provider']()
+            if options.get('current_state_provider') else
+            ap.build_authoritative_current_state(events)
+        )
+        initial_goal = ap.active_goal_text(initial_state)
+        budget = fixed_system_budget(config, initial_goal)
+        session.system_base_token_limit = budget['base_token_limit']
+        session.system_goal_tokens = budget['goal_tokens']
+        session.system_token_limit = budget['token_limit']
     if not session.system:
         instructions = (Path(__file__).parents[1] / 'context/harness-instructions.md').read_text(encoding='utf-8')
         pinned = options.get('pinned_context')
         pinned = pinned() if callable(pinned) else pinned or ''
         stable, _ = ap.split_pinned_context(pinned)
         session.system = instructions + ('\n\n' + stable if stable else '')
-        session.system += '\n\nINITIAL_OBJECTIVE (later user updates supersede it):\n' + prompt
         session.initial_tools = [deepcopy(catalog[name]) for name in BASE_TOOL_NAMES if name in catalog] + [deepcopy(SEARCH_TOOL), deepcopy(CALL_TOOL)]
         # Only evidence, never usage/live-polling telemetry. The log stays intact.
         import_event_delta(session, events, transport, prompt, initial=True)
@@ -386,7 +434,12 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                        'system': [{'type': 'text', 'text': session.system}],
                        'messages': [*items, {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}], 'max_tokens': 8192}
             ap.apply_anthropic_options(payload, config)
-        return payload, stack_hints(payload, items, hints, transport)
+        projected_hints = stack_hints(payload, items, hints, transport)
+        if transport == 'responses':
+            payload['input'], mapping = project_response_items(payload['input'], session.responses_replay_mode)
+            projected_hints = remap_response_hints(projected_hints, mapping)
+            validate_response_items(payload['input'])
+        return payload, projected_hints
 
     async def infer(payload, hints, purpose='agent_turn', details=None):
         # Captures include the transport flags actually sent over the wire.
@@ -403,16 +456,18 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             capture = await options['on_context_capture'](deepcopy(payload), {'round': round_index, 'transport': transport,
                 'purpose': purpose, 'context_engine': 'heap', 'epoch': session.epoch, 'stack_hints': hints,
                 'context_session_key': identity['session_key'], 'context_profile': identity['profile'],
-                'provider_base_url': identity['base_url'], **(details or {})})
+                'provider_base_url': identity['base_url'],
+                'system_budget': {
+                    'base_token_limit': session.system_base_token_limit,
+                    'goal_tokens': session.system_goal_tokens,
+                    'token_limit': session.system_token_limit,
+                }, **(details or {})})
         started = time.monotonic()
         if transport == 'responses':
-            # HEAP owns the canonical transcript.  Responses providers can
-            # reject a replayed function-call transcript even though the
-            # recorded tool result is present (for example after a provider
-            # session/cache boundary).  Use the provider's read-only history
-            # recovery here as well as in the archived legacy path.  The
-            # recovery rewrites only this request into evidence and retries
-            # inference; it never re-executes a physical tool.
+            # HEAP owns the canonical transcript. Responses providers can
+            # reject replayed function-call transcripts after a cache/session
+            # boundary; recover by rewriting this request as evidence without
+            # re-executing any physical tool.
             data, recovered_capture = await provider._post_response_with_tool_history_recovery(
                 payload,
                 on_retry=options.get('on_retry'),
@@ -421,6 +476,13 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 on_context_capture=options.get('on_context_capture'),
                 round_index=round_index,
             )
+            recovery = data.get('_harness_responses_history_recovery')
+            if recovery and recovery.get('mode') in {'inline', 'portable'}:
+                session.responses_replay_mode = recovery['mode']
+                index_map = data.get('_harness_responses_index_map')
+                if isinstance(index_map, dict):
+                    hints = remap_response_hints(hints, index_map)
+                session.save()
             if recovered_capture is not None:
                 capture = recovered_capture
             metrics = ap.model_response_metrics(data, round_index, time.monotonic() - started, payload)
@@ -430,7 +492,13 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         else:
             data = await post_claude_stream(provider, payload, options.get('on_retry'))
             metrics = ap.anthropic_model_response_metrics(data, round_index, time.monotonic() - started, payload)
-        metrics.update({'usage_purpose': purpose, 'context_engine': 'heap', 'context_epoch': session.epoch, **(details or {})})
+        metrics.update({'usage_purpose': purpose, 'context_engine': 'heap', 'context_epoch': session.epoch,
+                        'system_budget': {
+                            'base_token_limit': session.system_base_token_limit,
+                            'goal_tokens': session.system_goal_tokens,
+                            'token_limit': session.system_token_limit,
+                        },
+                        **(details or {})})
         provider.annotate_and_calibrate_context_metrics(metrics, payload)
         if capture:
             metrics['context_capture'] = capture
@@ -475,6 +543,8 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         selection_revision = revision
         session.save()
         state = get_state()
+        if refresh_system_goal(session, state):
+            session.save()
         payload, hints = make_payload(state)
         tokens = ap.count_input_images(payload) * 1600 + token_estimate(ap.redact_image_wire_payload(payload))
         context_limit = ap.effective_context_token_limit(config) or 130000
@@ -518,6 +588,8 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         if transport == 'responses':
             calls, text, thoughts = ap.extract_function_calls(data), ap.extract_response_text(data), []
             native = deepcopy(data.get('output') or [])
+            validate_response_items(native, require_outputs=False)
+            validate_response_items([*payload['input'], *native], require_outputs=False)
             thoughts = [str(s.get('text')) for item in native if item.get('type') == 'reasoning' for s in item.get('summary', []) if s.get('text')]
             for item in native:
                 cat = 'tool_call' if item.get('type') == 'function_call' else 'reasoning' if item.get('type') == 'reasoning' else 'assistant_message'
@@ -587,7 +659,13 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                                   'required_guide_paths': missing,
                                   'error': 'Read these Harness guides or select them with NEXT_GUIDES, then retry after they are in context.'}
                         raise GuideNotLoaded(result)
-                    result = await call_tool(actual, actual_args)
+                    try:
+                        result = await call_tool(actual, actual_args)
+                    except Exception as exc:
+                        # Submission may have acted before the connection failed.
+                        result = {'ok': False, 'outcome_unknown': True, 'error': str(exc),
+                                  'error_type': type(exc).__name__, 'automatic_retry_safe': False}
+                        yielded = 'tool_dispatch_failed'
                     session.score_tool(actual)
                     resource_keys = [key for key in session.active_resource_keys()
                                      if session.resources[key]['category'] == 'tool_schema' and session.resources[key]['name'] == actual
@@ -598,6 +676,10 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                     result = {'ok': False, 'error': str(exc)}
                 except __import__('jsonschema').ValidationError as exc:
                     result = {'ok': False, 'error': 'Invalid tool arguments: ' + exc.message}
+                except Exception as exc:
+                    result = {'ok': False, 'outcome_unknown': True, 'error': str(exc),
+                              'error_type': type(exc).__name__, 'automatic_retry_safe': False}
+                    yielded = 'tool_dispatch_failed'
             clean_result, attachments = ap.pop_model_attachments(deepcopy(result))
             clean_result = canonical_tool_payload(clean_result)
             # A read of an actual hardware guide is a typed resource response.

@@ -39,9 +39,14 @@ positions and statuses supersede older snapshots.
    - The active harness goal, or the current user request when no goal exists.
    - The goal remains the completion criterion until the harness records it as
      complete or clears it.
-   - The full active text is sent once in the leading `ACTIVE_GOAL` section (or
+   - The full active text is sent once in the `SYSTEM` `ACTIVE_GOAL` slot (or
      `CURRENT_USER_REQUEST` for a one-off request); `PENDING_OBJECTIVE` carries
-     `objective_reference` instead of a second full copy.
+     `objective_reference` instead of a second full copy. A `goal_updated` event
+     replaces that SYSTEM slot on the next request and remains as historical
+     evidence.
+   - Goals are limited by `ai.goal_max_chars` (6,000 by default). At run start,
+     the measured tokens of the initial goal are added to `ai.system_token_limit`
+     and that SYSTEM budget remains fixed for the HEAP session.
 4. `LATEST_TOOL_RESULT`
    - The latest causal result, including exact error/retry fields such as
      `required_next_tool` and `recommended_status_call`.

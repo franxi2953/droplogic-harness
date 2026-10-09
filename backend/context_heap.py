@@ -38,6 +38,12 @@ class HeapSession:
         self.base: list[str] = []
         self.pending: list[str] = []
         self.system = ''
+        # These values are fixed when the run's first HEAP request is built.
+        # The initial goal occupies part of SYSTEM even when later goal updates
+        # replace its text in the same stable slot.
+        self.system_base_token_limit: int | None = None
+        self.system_goal_tokens: int = 0
+        self.system_token_limit: int | None = None
         self.initial_tools: list[dict[str, Any]] = []
         self.epoch = 0
         self.turn = 0
@@ -45,11 +51,15 @@ class HeapSession:
         self.checkpoint = ''
         self.previous_stack = None
         self.event_cursor = 0
+        self.responses_replay_mode = 'native'
         if path and path.exists():
             saved = json.loads(path.read_text(encoding='utf-8'))
             if saved.get('identity') != identity:
                 raise RuntimeError('Saved HEAP belongs to a different model/profile. Select a new Harness session; history was not discarded.')
-            for field in ('entries', 'resources', 'base', 'pending', 'system', 'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint', 'previous_stack', 'event_cursor'):
+            for field in ('entries', 'resources', 'base', 'pending', 'system',
+                          'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
+                          'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
+                          'previous_stack', 'event_cursor', 'responses_replay_mode'):
                 if field in saved:
                     setattr(self, field, saved[field])
 
@@ -58,7 +68,10 @@ class HeapSession:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         snapshot = {key: deepcopy(getattr(self, key)) for key in (
-            'identity', 'entries', 'resources', 'base', 'pending', 'system', 'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint', 'previous_stack', 'event_cursor')}
+            'identity', 'entries', 'resources', 'base', 'pending', 'system',
+            'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
+            'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
+            'previous_stack', 'event_cursor', 'responses_replay_mode')}
         temp = self.path.with_suffix('.tmp')
         temp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         temp.replace(self.path)

@@ -112,7 +112,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                 "CURRENT_STATE (authoritative, replaceable):\n", 1,
             )[1]
             pending = json.loads(state_text)["PENDING_OBJECTIVE"]
-            self.assertEqual(pending["objective_reference"], "ACTIVE_GOAL")
+            self.assertEqual(pending["objective_reference"], "SYSTEM_ACTIVE_GOAL")
             self.assertNotIn("objective", pending)
             transcript = deepcopy(payload["messages"])
             transcript[-1]["content"].pop()
@@ -275,7 +275,7 @@ class LongContextTests(unittest.IsolatedAsyncioTestCase):
                         if isinstance(item.get("content"), str) and item["content"].startswith("CURRENT_STATE (")
                     )
                     pending = json.loads(state_text.split("\n", 1)[1])["PENDING_OBJECTIVE"]
-                    self.assertEqual(pending["objective_reference"], "ACTIVE_GOAL")
+                    self.assertEqual(pending["objective_reference"], "SYSTEM_ACTIVE_GOAL")
                     self.assertNotIn("objective", pending)
                     self.assertIn("CURRENT_STATE_ESSENTIAL", json.dumps(payload))
 

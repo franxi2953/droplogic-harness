@@ -3539,8 +3539,8 @@ code {
 
 .conversation-filters {
   flex: none;
-  align-self: stretch;
-  width: 100%;
+  align-self: flex-end;
+  width: min(360px, 100%);
   margin: 8px 0 0;
   padding: 5px;
   border: 1px solid rgba(100, 210, 255, 0.24);

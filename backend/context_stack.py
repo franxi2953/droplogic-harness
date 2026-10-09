@@ -23,7 +23,7 @@ CATEGORY_LABELS = {
     'tool_schema': 'Tool schema', 'tool_call': 'Tool call', 'tool_response': 'Tool response',
     'harness_instructions': 'Harness instructions', 'harness_guide': 'Harness guide',
     'harness_mode': 'Harness mode', 'configuration': 'Harness configuration',
-    'objective': 'Initial objective', 'checkpoint': 'Checkpoint', 'reasoning': 'Reasoning',
+    'objective': 'Active goal', 'checkpoint': 'Checkpoint', 'reasoning': 'Reasoning',
     'user_message': 'User message', 'assistant_message': 'Assistant message',
     'current_state': 'Current state', 'image': 'Image', 'history': 'Historical evidence',
     'memory': 'Persistent memory', 'artifact': 'Evidence reference',
@@ -151,7 +151,10 @@ def build_context_stack(payload: dict[str, Any], previous: dict[str, Any] | None
 
     def text_blocks(text: str, path: list[Any], region: str, role: str = '', header=None):
         # Split existing instruction sources for exploration without changing any bytes.
-        starts = [0, *[m.start() for m in re.finditer(r'(?m)^###\s+(?:\S+\.(?:md|json)\b|Harness (?:guide|mode|configuration)\b)|^INITIAL_OBJECTIVE\b', text) if m.start()]]
+        starts = [0, *[m.start() for m in re.finditer(
+            r'(?m)^###\s+(?:\S+\.(?:md|json)\b|Harness (?:guide|mode|configuration)\b)'
+            r'|^INITIAL_OBJECTIVE\b|^ACTIVE_GOAL(?:\s|\()', text
+        ) if m.start()]]
         for i, start in enumerate(starts):
             end = starts[i+1] if i+1 < len(starts) else len(text)
             add(text[start:end], path, region, role, header, [start, end])
