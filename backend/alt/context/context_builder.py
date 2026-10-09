@@ -139,6 +139,7 @@ def build_authoritative_current_state(
     initialization: dict[str, Any] | None = None
     observed_operations: dict[str, dict[str, Any]] = {}
     recent_status_events: dict[str, dict[str, Any]] = {}
+    executed_inventory: dict[str, Any] | None = None
 
     def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
         if value is None:
@@ -172,6 +173,40 @@ def build_authoritative_current_state(
             "observed_at": candidate_at,
             "source": source,
             "value": projected,
+        }
+
+    def capture_executed_inventory(root: Any, event: dict[str, Any], source: str) -> None:
+        nonlocal executed_inventory
+        views = find_named_mapping(root, "state_views")
+        executed = views.get("executed") if isinstance(views, dict) else None
+        if not isinstance(executed, dict) or "inventory_available" not in executed:
+            # Scene droplets are a list, not a registry mapping. Accept them
+            # only when the scene explicitly identifies an applied frame.
+            frame = root.get("frame") if isinstance(root, dict) else None
+            if not isinstance(frame, dict) or frame.get("source") != "executor_last_applied_frame":
+                return
+            if not isinstance(root.get("droplets"), list):
+                return
+            if executed_inventory and not fact_observation_is_newer(executed_inventory, event_timestamp(event)):
+                return
+            if executed_inventory and executed_inventory.get("observed_at") == event_timestamp(event):
+                return
+            executed = {
+                "source": "executor.last_applied_frame", "inventory_available": True,
+                "position_semantics": "applied_plan_prediction_not_camera_detection",
+                "frame_index": frame.get("index"),
+                "active_droplet_ids": [item["id"] for item in root["droplets"] if isinstance(item, dict) and "id" in item],
+                "droplets": [{**item, "executed_position": item.get("position"),
+                              "planned_target": item.get("target"),
+                              "verified_at_executed_position": None}
+                             for item in root["droplets"] if isinstance(item, dict)],
+            }
+        candidate_at = event_timestamp(event)
+        if executed_inventory and not fact_observation_is_newer(executed_inventory, candidate_at):
+            return
+        executed_inventory = {
+            "observed_at": candidate_at, "source": source,
+            "value": project_current_state_section("droplets", executed),
         }
 
     for event in events:
@@ -229,6 +264,8 @@ def build_authoritative_current_state(
             continue
         if tool in {"load_system", "restart_system", "close_system", "clear_droplet_state"}:
             recent_status_events.clear()
+            executed_inventory = None
+            state_sections.pop("droplets", None)
         if tool in {"execution_status_summary", "executor_status", "plan_summary"}:
             recent_status_events[tool] = event
         # A successful MCP round-trip is direct evidence that the MCP process
@@ -273,6 +310,7 @@ def build_authoritative_current_state(
         if matrix_state is not None:
             set_section("matrix", matrix_state, event, f"successful_tool:{tool}")
         set_root_tool_section(tool, result, event, set_section)
+        capture_executed_inventory(result, event, f"successful_tool:{tool}:executed")
 
     known = {name: value for name, value in facts.items()}
     if isinstance(live_snapshot, dict) and live_snapshot:
@@ -320,6 +358,9 @@ def build_authoritative_current_state(
                     matrix_state = find_named_mapping(root, "electrode_matrix")
                     if matrix_state is not None:
                         set_section("matrix", matrix_state, live_event, "dashboard_live_snapshot:state")
+                capture_executed_inventory(root, live_event, f"dashboard_live_snapshot:{root_name}:executed")
+    if executed_inventory is not None:
+        state_sections["droplets"] = executed_inventory
     unknown = [name for name in ("mcp_running", "system_loaded", "loaded_system", "timeline_paused") if name not in known]
     system_loaded = known.get("system_loaded", {}).get("value")
     if initialization is not None and system_loaded is not True:
@@ -654,7 +695,7 @@ def droplet_shape_state_projection(shape: Any) -> tuple[list[list[int]] | None, 
 
 
 def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
-    """Project the current active droplet registry for every model turn."""
+    """Project scoped droplet records without promoting planned state to physical facts."""
     raw_ids = value.get("active_droplet_ids")
     active_ids: list[int] = []
     if isinstance(raw_ids, list):
@@ -708,6 +749,11 @@ def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
                 "parent_ids",
                 "verified",
                 "metadata",
+                "executed_position",
+                "planned_target",
+                "planned_active",
+                "verified_at_executed_position",
+                "last_verification",
             ),
         )
         record["id"] = droplet_id
@@ -716,6 +762,11 @@ def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
         if "top_left_corner" not in record and "current_position" in record:
             # DropLogic's current_position is the registered origin corner.
             record["top_left_corner"] = record["current_position"]
+        if "executed_position" not in record:
+            record["registered_position"] = record.get("registered_position", record.get("top_left_corner"))
+            record["planned_target"] = record.get("target_position")
+        for key in ("current_position", "top_left_corner", "target_position", "at_target", "verified"):
+            record.pop(key, None)
         shape, dimensions, cell_count = droplet_shape_state_projection(item.get("shape"))
         if shape is not None and shape:
             record["shape"] = shape
@@ -748,7 +799,7 @@ def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "active_droplets": selected,
-        "inventory_complete": not omitted_ids,
+        "inventory_complete": not omitted_ids and value.get("inventory_available") is not False,
         "inventory_count": len(selected),
         "inventory_omitted_ids": omitted_ids,
         "inventory_budget_chars": MAX_ACTIVE_DROPLET_STATE_CHARS,
@@ -886,7 +937,8 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
             }
         return projected or None
     if name == "droplets":
-        projected = selected_fields(value, ("total_droplets", "active_droplet_ids", "has_plan"))
+        projected = selected_fields(value, ("total_droplets", "active_droplet_ids", "has_plan", "frame_index", "inventory_available"))
+        projected["position_semantics"] = value.get("position_semantics", "registered_plan_state_not_physical_observation")
         # Keep the complete active registry available in the replaceable state
         # suffix. Historical/inactive droplets remain available on demand via
         # droplet_info and droplets_summary.
@@ -1178,6 +1230,9 @@ def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESUL
                     "missing_droplet_ids": section_value.get("missing_droplet_ids") or [],
                     "droplets": detailed_entries,
                 }
+                # Requested records already have their own list. Keeping the
+                # same bodies again can push a small detail reply over budget.
+                projected[section].pop("active_droplets", None)
     if not projected:
         projected = bounded_projection(result, max_chars)
     if encoded_json_length(projected) <= max_chars:

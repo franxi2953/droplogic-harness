@@ -457,7 +457,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         compact_droplet = essential["machine"]["droplets"]["value"]["active_droplets"][0]
         self.assertEqual(compact_droplet["name"], "DNA")
         self.assertEqual(compact_droplet["parent_ids"], [2])
-        self.assertTrue(compact_droplet["verified"])
+        self.assertNotIn("verified", compact_droplet)
         self.assertEqual(compact_droplet["description"], "Template DNA in TE")
         self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
@@ -510,8 +510,9 @@ class ContextCompactionPolicyTests(unittest.TestCase):
 
         self.assertEqual([item["id"] for item in droplets["active_droplets"]], [2, 3])
         self.assertEqual(droplets["active_droplets"][0]["name"], "DNA")
-        self.assertTrue(droplets["active_droplets"][0]["verified"])
-        self.assertEqual(droplets["active_droplets"][0]["top_left_corner"], [9, 10])
+        self.assertNotIn("verified", droplets["active_droplets"][0])
+        self.assertEqual(droplets["active_droplets"][0]["registered_position"], [9, 10])
+        self.assertEqual(droplets["position_semantics"], "registered_plan_state_not_physical_observation")
         self.assertEqual(droplets["active_droplets"][0]["parent_ids"], [1])
         self.assertEqual(droplets["active_droplets"][0]["shape_dimensions"], [2, 2])
         self.assertEqual(droplets["active_droplets"][0]["shape_cell_count"], 3)
