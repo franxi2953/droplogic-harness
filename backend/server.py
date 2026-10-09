@@ -1827,6 +1827,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 ),
                 "isError": True,
             }
+        if "researcher_task_finished" in event_types:
+            active_goal = self.goal_status()
+            if active_goal.get("status") == "active" and active_goal.get("objective"):
+                return {
+                    "ok": False,
+                    "isError": True,
+                    "error": (
+                        "The acquisition goal is still active. After researcher_submit is accepted, "
+                        "call dashboard_complete_goal with an explicit complete-or-partial handoff summary "
+                        "before arming the researcher_task_finished wait."
+                    ),
+                    "required_tool": GOAL_COMPLETE_TOOL,
+                }
         instruction = str(arguments.get("instruction") or "").strip()
         if not instruction:
             return {"ok": False, "error": "instruction is required so the next turn knows what to verify."}
@@ -5041,11 +5054,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "The durable objective and completion criteria are in CURRENT_STATE.PENDING_OBJECTIVE.",
                 "If `timeline_status()` shows the logical timeline paused and `system_loaded` is not false, call `resume_timeline(reason=...)` once before beginning active work. If `system_loaded=false`, load the DropLogic system first; the timeline is intentionally off while no system exists.",
                 "Before acting on hardware, refresh live state with `execution_status_summary()` unless a fresher tool result already proves the needed state.",
-                "For multi-step goals, verify every requested stage. A partial run is not complete if any requested branch, routing, execution, cleanup, or final state is missing.",
+                "For multi-step goals, verify every requested stage. A partial run is not successful merely because work stopped; never claim missing branches, routing, execution, cleanup, or final state as completed. If acquisition has terminally ended and the final scientific analysis task has been accepted by researcher_submit, complete the acquisition handoff with an explicit complete-or-partial summary before waiting for the researcher.",
                 "Do not count a planned-but-unexecuted segment as completed hardware work. Do not count a tool result with `ok=false`, `primitive_validation.ok=false`, `move_validation.ok=false`, or `planning_success=false` as successful progress.",
-                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded, whether or not a goal is active; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective.",
+                f"For background work or asynchronous routines, call `{DASHBOARD_LIST_EVENTS_TOOL}` when needed, then use `{DASHBOARD_EVENT_WAKE_TOOL}` only with an exact catalog event type and concise verification instruction. It returns immediately and queues a fresh turn when that event is recorded, whether or not a goal is active; use `{DASHBOARD_CANCEL_EVENT_WAKE_TOOL}` to cancel it. A wakeup or `agent_finished: Done` ends only the current reasoning round, never the active objective. If a scientific researcher has accepted the final analysis task, complete the experimental goal before arming this wait; the wait remains valid after completion.",
                 "Before marking the goal complete, call `pause_timeline(reason=...)` unless hardware execution is still running. This records the idle gap before the next goal without adding plan frames.",
-                f"If and only if the whole goal is complete, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages.",
+                f"If and only if the whole acquisition goal is complete, or acquisition has terminally ended and the accepted researcher handoff is the remaining work, call `{GOAL_COMPLETE_TOOL}` with concise evidence covering the requested stages and any explicit shortfall.",
                 f"If progress requires a user decision or external action, call `{GOAL_USER_INPUT_TOOL}` with the specific question and reason, then tell the user what is needed. Its result is the language-independent handoff signal. Use `{DASHBOARD_EVENT_WAKE_TOOL}` for observable background operations.",
         ]
         if self.autonomous_goal_mode(str(goal.get("objective") or ""), current_prompt):
@@ -5076,8 +5089,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "name": GOAL_COMPLETE_TOOL,
                 "description": (
                     "Harness internal: mark the active run goal complete when the objective has been satisfied. "
-                    "Only call this after checking relevant state/results, after requested hardware execution has finished, "
-                    "and when no required work remains. Pause the timeline first when available. Do not call for partial completion."
+                    "Only call this after checking relevant state/results, after requested hardware execution has finished or "
+                    "the final researcher analysis task has been accepted as the handoff, and when no further acquisition work "
+                    "remains. Pause the timeline first when available. A terminal partial acquisition may be marked complete "
+                    "only with an explicit summary of what is missing and the fact that the researcher is analyzing it."
                 ),
                 "inputSchema": {
                     "type": "object",

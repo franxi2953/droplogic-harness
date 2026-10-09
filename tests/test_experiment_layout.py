@@ -86,6 +86,7 @@ def test_researcher_publishes_outputs_into_originating_experiment() -> None:
         outside = root / "secret.txt"
         outside.write_text("secret")
         (source / "outside.txt").symlink_to(outside)
+        (source / "broken-source-link.json").symlink_to(root / "missing-source.json")
         cfg = SimpleNamespace(unified_output=True, researcher={
             "runs_dir": str(root / ".researcher" / "runs"),
             "sources": [{"id": "dashboard", "path": str(runs)}, {"id": "captures", "path": str(root / "legacy-captures")}],
@@ -106,6 +107,26 @@ def test_researcher_publishes_outputs_into_originating_experiment() -> None:
         other_root, _ = bridge.file_path({"run_id": [other.run_id], "root": ["research"], "path": [""]})
         assert other_root == (other.run_dir / "analysis").resolve()
         assert not other_root.exists()
+
+
+def test_latest_results_root_opens_published_artifacts_directly() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        runs = root / "Experiments"
+        run = RunRecorder(runs, name="Results")
+        session = "session-a"
+        source = root / ".researcher" / "runs" / session / "artifacts"
+        source.mkdir(parents=True)
+        (source / "scientific_report.pdf").write_bytes(b"pdf")
+        cfg = SimpleNamespace(unified_output=True, researcher={
+            "runs_dir": str(root / ".researcher" / "runs"),
+            "sources": [{"id": "dashboard", "path": str(runs)}],
+        })
+        bridge = ResearcherBridge(cfg, runs)
+        bridge.publish_artifacts(run.run_id, session)
+        root_path, report = bridge.file_path({"run_id": [run.run_id], "root": ["results"], "path": ["scientific_report.pdf"]})
+        assert root_path == (run.run_dir / "analysis" / session / "artifacts").resolve()
+        assert report == (root_path / "scientific_report.pdf").resolve()
 
 
 def test_unified_researcher_mounts_experiments_once() -> None:

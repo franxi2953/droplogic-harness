@@ -42,6 +42,12 @@ class AgentInstructionContractTests(unittest.TestCase):
         self.assertIn("researcher_task_finished", instructions)
         self.assertIn("not a substitute for scientific result analysis", instructions)
 
+        from pathlib import Path
+
+        guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
+        self.assertIn("acquisition is complete at the accepted handoff", guide)
+        self.assertIn("researcher_task_finished", guide)
+
     def test_run_notes_are_optional_brief_handoffs(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
 

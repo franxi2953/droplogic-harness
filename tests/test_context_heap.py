@@ -475,6 +475,39 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['tool_calls'][-1]['result']['reason'], 'goal_completed')
             self.assertEqual(json.loads(path.with_suffix('.heap.json').read_text())['pending'], [])
 
+    async def test_goal_completion_can_arm_analysis_wait_after_handoff(self):
+        provider = AiProvider(AiConfig(context_engine='heap', model='test', api_key='test'))
+        requests, executed = [], []
+        complete = {'name': 'dashboard_complete_goal', 'description': 'Complete the experiment after handing off analysis.', 'inputSchema': {'type': 'object'}}
+        wait = {'name': 'dashboard_wait_for_event', 'description': 'Wait for the researcher terminal event.', 'inputSchema': {'type': 'object'}}
+        async def post(payload, **_):
+            requests.append(deepcopy(payload))
+            if len(requests) == 1:
+                return {'output': [{'type': 'function_call', 'name': 'search_tools', 'call_id': 'search-0', 'arguments': json.dumps({'query': 'dashboard'})}], 'usage': {}}
+            if len(requests) == 2:
+                calls = [
+                    ('call_tool', {'name': 'dashboard_complete_goal', 'arguments': {'summary': 'Experiment complete; scientific analysis is running.'}}),
+                    ('call_tool', {'name': 'dashboard_wait_for_event', 'arguments': {'event_types': ['researcher_task_finished'], 'filter': {'task_id': 'task-a'}, 'instruction': 'Inspect the finished analysis.'}}),
+                ]
+                return {'output': [{'type': 'function_call', 'name': name, 'call_id': f'c-{i}', 'arguments': json.dumps(args)} for i, (name, args) in enumerate(calls)], 'usage': {}}
+            return {'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Done.'}]}], 'usage': {}}
+        async def call(name, args):
+            executed.append(name)
+            if name == 'dashboard_complete_goal':
+                return {'ok': True, 'status': 'complete'}
+            if name == 'search_tools':
+                return {'ok': True, 'schemas': [complete, wait]}
+            return {'ok': True, 'armed': True, 'subscription_id': 'wake-a'}
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            result = await provider.ask_with_tools(
+                'Hand off the analysis and finish the experiment.', [], [complete, wait], call,
+                response_session_path=Path(directory) / 'session.json',
+                current_state_provider=lambda: {'PENDING_OBJECTIVE': {'status': 'active'}},
+            )
+        self.assertEqual(executed, ['dashboard_complete_goal', 'dashboard_wait_for_event'])
+        self.assertEqual(result['context_engine'], 'heap')
+
     async def test_changed_catalog_schema_requires_discovery_before_reexecution(self):
         provider = AiProvider(AiConfig(context_engine='heap', model='test', api_key='test'))
         requests, executed = [], []

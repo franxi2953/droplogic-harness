@@ -628,7 +628,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             resource_keys, cat = [], 'tool_response'
             if not isinstance(args, dict):
                 result = {'ok': False, 'not_executed': True, 'error': 'Tool arguments must be an object.'}
-            elif yielded:
+            elif yielded and not (yielded == 'goal_completed' and actual == 'dashboard_wait_for_event'):
                 result = {'ok': False, 'not_executed': True, 'reason': yielded}
             elif name == 'search_tools':
                 try:

@@ -81,7 +81,7 @@ def resolve_settings(raw, base, config):
 
 
 def tools():
-    return [{"name": "researcher_submit", "description": "Delegate scientific results analysis, plots, QC calculations, and requested PDF/report artifacts to the Docker agent after acquisition is complete. Returns immediately with a task ID. Arm dashboard_wait_for_event using dashboard_operation, then end your turn; on wakeup verify terminal status and artifacts before completing the goal. Original measurements are read-only. Permissions/model come from operator configuration.",
+    return [{"name": "researcher_submit", "description": "Delegate scientific results analysis, plots, QC calculations, and requested PDF/report artifacts to the Docker agent after acquisition is complete. Returns immediately with a task ID. Once the task is accepted, mark the experimental goal complete with dashboard_complete_goal and state that the researcher is analyzing the results; then arm dashboard_wait_for_event using dashboard_operation. On wakeup verify terminal status and artifacts. Original measurements are read-only. Permissions/model come from operator configuration.",
              "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "session_id": {"type": "string"}}, "required": ["prompt"]}}]
 
 
@@ -180,7 +180,7 @@ class ResearcherBridge:
         result = await asyncio.to_thread(self.api, "POST", "/tasks", {}, body)
         await app.record_for_run(run_id, "researcher_task_submitted", **result)
         return {**result, "dashboard_operation": {"event_types": ["researcher_task_finished"], "filter": {"task_id": result["task_id"]},
-                "instruction": "Arm dashboard_wait_for_event, end this turn, then report the analysis result and artifacts on wakeup."}}
+                "instruction": "After researcher_submit is accepted, complete the experimental goal with dashboard_complete_goal, then arm dashboard_wait_for_event and end this turn. On wakeup report the analysis result and artifacts."}}
 
     def start(self, app):
         if self.settings.get("enabled") and self.task is None:
@@ -201,8 +201,18 @@ class ResearcherBridge:
         if target_session.is_symlink() or target.is_symlink() or not target.resolve().is_relative_to((self.runs_dir / run_id).resolve()):
             raise ValueError("Analysis output destination escapes the experiment")
         published = []
+        source_root = source.resolve()
         for item in sorted(source.rglob("*")):
-            if item.is_symlink() or not item.is_file() or not item.resolve().is_relative_to(source.resolve()):
+            # Linux Docker symlinks can appear on the Windows bind mount as
+            # broken reparse points. They are source references, not
+            # deliverables; skip them without aborting publication of reports.
+            try:
+                if item.is_symlink() or not item.is_file():
+                    continue
+                resolved = item.resolve(strict=False)
+                if not resolved.is_relative_to(source_root):
+                    continue
+            except (OSError, RuntimeError):
                 continue
             relative = item.relative_to(source)
             destination = target / relative
@@ -249,11 +259,19 @@ class ResearcherBridge:
                     recorded = seen[rid]
                     for task in tasks:
                         if task["id"] not in recorded:
-                            published = (await asyncio.to_thread(self.publish_artifacts, rid, task["session_id"])
-                                         if self.unified_output else [])
+                            published, publish_error = [], None
+                            if self.unified_output:
+                                try:
+                                    published = await asyncio.to_thread(self.publish_artifacts, rid, task["session_id"])
+                                except (OSError, ValueError, RuntimeError) as exc:
+                                    # A terminal researcher result must remain
+                                    # observable even if one artifact cannot be
+                                    # copied to the host run. The task's own
+                                    # workspace remains available for review.
+                                    publish_error = str(exc)[:2000]
                             await app.record_for_run(rid, "researcher_task_finished", task_id=task["id"], session_id=task["session_id"],
                                                       status=task["status"], ok=task["status"] == "completed", summary=(task["result"] or "")[:12000],
-                                                      published_artifacts=published)
+                                                      published_artifacts=published, publication_error=publish_error)
                             recorded.add(task["id"])
                             await app.broadcast_json({"type": "researcher_notification", "run_id": rid, "task": task})
             except (ValueError, OSError):
@@ -263,7 +281,13 @@ class ResearcherBridge:
     def file_path(self, query):
         rid = self.validate_run(query.get("run_id", [""])[0])
         published = self.runs_dir / rid / "analysis"
+        result_candidates = [path / "artifacts" for path in published.iterdir()] if published.is_dir() else []
+        result_candidates = [path for path in result_candidates
+                             if path.parent.is_dir() and not path.parent.is_symlink()
+                             and path.is_dir() and not path.is_symlink()]
+        results_root = max(result_candidates, key=lambda path: path.stat().st_mtime_ns, default=published)
         roots = {"run": self.runs_dir / rid,
+                 "results": results_root,
                  "research": published if self.unified_output else Path(self.settings["runs_dir"])}
         roots.update({s["id"]: Path(s["path"]) for s in self.settings["sources"] if s["id"] != "dashboard"})
         per_run_captures = self.runs_dir / rid / "captures"
@@ -326,7 +350,7 @@ class ResearcherBridge:
                             entries.append(entry)
                             if len(entries) >= 2000:
                                 break
-                    respond(200, {"items": entries, "sources": [{"id": "run", "label": "This experiment"}, {"id": "recorded", "label": "Captures from this run"}, {"id": "research", "label": "Analysis sessions"},
+                    respond(200, {"items": entries, "sources": [{"id": "results", "label": "Results (latest analysis)"}, {"id": "run", "label": "This experiment"}, {"id": "recorded", "label": "Captures from this run"}, {"id": "research", "label": "Analysis sessions"},
                               *[{"id": s["id"], "label": s["id"]} for s in self.settings["sources"] if s["id"] != "dashboard"]]})
                 else:
                     self.serve_file(handler, path, query)

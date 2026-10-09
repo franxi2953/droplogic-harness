@@ -1867,8 +1867,23 @@ class EventWakeupToolTests(unittest.TestCase):
             )
         )
 
-
 class EventWakeupDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_researcher_wait_requires_goal_completion_after_handoff(self) -> None:
+        app = object.__new__(CockpitApp)
+        app.goal_status = lambda: {"status": "active", "objective": "Run the experiment and analyze it."}
+        app.recorder = SimpleNamespace(run_id="run-1")
+        app._event_wakeups = {}
+        result = await app.arm_event_wakeup(
+            {
+                "event_types": ["researcher_task_finished"],
+                "instruction": "Inspect the finished analysis.",
+            },
+            websocket=None,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("dashboard_complete_goal", result["error"])
+        self.assertEqual(app._event_wakeups, {})
+
     async def test_one_shot_event_queues_fresh_agent_turn(self) -> None:
         app = object.__new__(CockpitApp)
         app._event_wakeups = {

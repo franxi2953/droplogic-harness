@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 from backend.config import CockpitConfig, AiProfile, load_config
-from backend.researcher import ResearcherBridge, resolve_settings
+from backend.researcher import ResearcherBridge, resolve_settings, tools as researcher_tools
 from researcher.service import Runtime, handler
 from researcher.harness import Harness, NativeEvents
 from scripts.start_researcher import (
@@ -41,6 +41,12 @@ class ResearcherTests(unittest.TestCase):
 
     def body(self, tid="task-a", **kwargs):
         return {"task_id": tid, "session_id": self.sid, "run_id": "run-a", "profile_id": "model", "permission": "read", "prompt": "Inspect results", **kwargs}
+
+    def test_researcher_tool_contract_explains_goal_completion_handoff(self):
+        description = next(item["description"] for item in researcher_tools()
+                           if item["name"] == "researcher_submit")
+        self.assertIn("dashboard_complete_goal", description)
+        self.assertIn("researcher is analyzing", description)
 
     def test_dashboard_delegation_includes_existing_protocol_notes(self):
         from backend.run_notes import execute
@@ -301,6 +307,28 @@ class ResearcherTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(len(notifications), 1)
         self.assertEqual(notifications[0]["run_id"], "run-a")
+
+    def test_terminal_observer_records_result_when_publication_fails(self):
+        cfg = CockpitConfig(runs_dir=str(self.root / "dashboard"), captures_dir=str(self.root / "captures"))
+        cfg.unified_output = True
+        (Path(cfg.runs_dir) / "run-a").mkdir(parents=True)
+        cfg.researcher = resolve_settings({}, self.root, cfg)
+        terminal = {"id": "job-a", "run_id": "run-a", "session_id": self.sid, "status": "completed", "result": "Report ready"}
+        events = []
+        async def record(rid, kind, **fields):
+            events.append({"type": kind, **fields})
+        app = SimpleNamespace(recorder=SimpleNamespace(run_id="run-a", events_for_run=lambda rid: events), record_for_run=record, broadcast_json=lambda data: asyncio.sleep(0))
+        bridge = ResearcherBridge(cfg, cfg.runs_dir)
+        bridge.request = lambda *args: {"items": [terminal]}
+        bridge.publish_artifacts = lambda *args: (_ for _ in ()).throw(OSError("broken container link"))
+        async def run_observer():
+            with patch("backend.researcher.asyncio.sleep", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await bridge.observe(app)
+        asyncio.run(run_observer())
+        finished = next(event for event in events if event["type"] == "researcher_task_finished")
+        self.assertTrue(finished["ok"])
+        self.assertEqual(finished["publication_error"], "broken container link")
 
     def test_native_events_require_terminal_success_and_preserve_raw_usage(self):
         for kind in ("claude", "codex"):

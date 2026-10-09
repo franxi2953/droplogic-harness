@@ -304,14 +304,36 @@ class Runtime:
                 goal_context = f"\nPaused analysis goal (context only; do not advance unless asked): {goal['text']}"
             instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
 Harness experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
-Publish reports, figures, CSV and reproducible analysis code in {folder / 'artifacts'}.
+Publish the operator-facing final report and key figures directly in the top level of {folder / 'artifacts'}.
+Use clear names such as `results_summary.md`, `scientific_report.pdf`, `incubation_fluorescence.svg`,
+`melting_curves.svg`, and `melting_peaks.svg`. Put detailed audits, raw-derived tables and reproducible
+code below clearly named `figures/`, `data/`, `technical/` or `code/` subfolders. Do not bury the only
+report or the only useful figure several levels below the artifact root. Do not create symlinks to source
+files; cite source paths in a manifest instead, because the host may not be able to resolve container links.
 Original experiment data is read-only under /sources/dashboard/{task['run_id']} and /sources/captures, plus configured extra sources.
 Harness agent protocol notes and corrections, when present, are under /sources/dashboard/{task['run_id']}/notes/. Read relevant notes as context, distinguish planned from actual values, and verify measurements against original data.
 Analysis sessions and outputs are under /runs. Label the originating experiment when consulting another session.
 Use the built-in tools of your harness for shell execution, file editing and analysis. Permissions for this request: {body['permission']}.
 Never invent measurements. Source folders are live: distinguish incomplete experiments and report limitations.
 Scientific Python packages and PDF utilities are installed. Finish analysis commands before reporting completion.
-Preserve useful methods and intermediate results in workspace files. Final response should explain findings, limitations and artifact paths.
+The report is scientific and operator-facing: start with objective, acquisition status, the main findings,
+condition-level comparisons, deviations that affect interpretation, and the recommended next action. Keep
+the opening report concise and readable; do not turn it into a chronological tool transcript or a per-droplet
+inventory. If the user request asks for per-ID plots, exhaustive audits or machine-readable manifests, satisfy
+that requirement under `technical/`, `data/`, `figures/` or an appendix while keeping aggregate, condition-level
+figures and conclusions at the artifact root. Keep electrode coordinates, droplet IDs, tool calls, queue details
+and per-file audit counts out of the opening narrative unless they change the scientific conclusion.
+Use Matplotlib, Seaborn or an equivalent publication-quality plotting library. Produce compact, legible figures
+that can be used in a paper: fluorescence growth over incubation time, melting fluorescence versus temperature,
+and derivative or peak plots when the measurements support them. Prefer one comparison figure per scientific
+question over dozens of nearly identical panels. Open or render every key figure after creating it and inspect
+the result for readable labels, legends, scales, clipping and actual signal; do not report a plot as useful
+without checking the generated image. Build and validate image ROIs from the available brightfield
+and fluorescence evidence when possible; do not require pre-existing ROI metadata. If a quantitative curve is
+not defensible after attempting segmentation, registration, background subtraction and QC, provide a useful
+qualitative/contact-sheet figure and state the exact exclusion reason rather than drawing a blank placeholder.
+Preserve useful methods and intermediate results in workspace files. Final response should explain findings,
+limitations and artifact paths, while the top-level report remains concise.
 Never put credentials or secrets in outputs.{goal_context}"""
             emit("started", {"profile_id": body["profile_id"], "permission": body["permission"]})
             harness = Harness(profile, folder / "workspace", state_dir, body["permission"], emit, save_session,

@@ -2,7 +2,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   let run = '', session = '', generation = 0, active = false, busy = false;
-  let source = 'run', folder = '', after = 0, online = false, polling = false;
+  let source = 'results', folder = '', after = 0, online = false, polling = false;
   let fileGeneration = 0, previewGeneration = 0, pending = null;
   let models = [], lastFiles = '', lastJobs = '', lastModelSignature = '';
   let dashboardModel = '', modelOverridden = false;
@@ -48,7 +48,7 @@
   function setRun(id) {
     if (!id || id === run) return;
     if (run) drafts.set(run, $('analysisPrompt').value);
-    run = id; generation++; session = ''; source = 'run'; folder = ''; lastFiles = ''; pending = null;
+    run = id; generation++; session = ''; source = 'results'; folder = ''; lastFiles = ''; pending = null;
     $('analysisPrompt').value = drafts.get(run) || '';
     $('analysisRun').textContent = 'Experiment / ' + id;
     $('analysisSession').replaceChildren(new Option('New conversation', ''));
@@ -361,7 +361,7 @@
   }
   $('analysisSource').onchange = () => { source = $('analysisSource').value; folder = ''; loadFiles(); };
   $('analysisParent').onclick = () => { folder = folder.split('/').slice(0, -1).join('/'); loadFiles(); };
-  $('analysisOutputs').onclick = () => { source = 'research'; folder = session ? session + '/artifacts' : ''; loadFiles(); };
+  $('analysisOutputs').onclick = () => { source = 'results'; folder = ''; loadFiles(); };
   $('analysisAllRuns').onclick = () => { source = 'research'; folder = ''; loadFiles(); };
   $('analysisRefresh').onclick = () => { lastFiles = ''; loadFiles(); poll(); };
   $('analysisNewSession').onclick = async () => { await newSession(); poll(); };
