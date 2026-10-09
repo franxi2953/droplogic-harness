@@ -2452,6 +2452,43 @@ function goalEventText(event) {
   return event.objective || event.message || goalEventSummary(event);
 }
 
+function aiApiProviderLabel(profile) {
+  const host = hostFromUrl(profile.base_url).toLowerCase();
+  const provider = String(profile.provider_name || profile.provider || "").trim();
+  // Group by the API service, not the model vendor (Claude can use RKAPI).
+  if (host === "openrouter.ai") return "OpenRouter";
+  if (host === "rkapi.com" || host.endsWith(".rkapi.com")) return "RKAPI";
+  const labels = { openrouter: "OpenRouter", rkapi: "RKAPI", dgx: "DGX", "claude-api-recorder": "API Recorder", openai: "OpenAI", anthropic: "Anthropic" };
+  return labels[provider.toLowerCase()] || provider || host || "Other providers";
+}
+
+function groupedAiProfiles(profiles) {
+  const groups = new Map();
+  profiles.forEach((profile, index) => {
+    const label = aiApiProviderLabel(profile);
+    if (!groups.has(label)) groups.set(label, []);
+    // Keep original indices: Settings paths and Remove refer to the config array.
+    groups.get(label).push({ profile, index });
+  });
+  return [...groups].sort(([a], [b]) => a.localeCompare(b));
+}
+
+function settingsProfileOptions(profiles, active) {
+  return groupedAiProfiles(profiles).map(([provider, entries]) =>
+    `<optgroup label="${escapeHtml(provider)}">${entries.map(({profile:p}) => `<option value="${escapeHtml(p.id)}" ${p.id === active ? "selected" : ""}>${escapeHtml(p.label || p.id)} · ${escapeHtml(provider)}</option>`).join("")}</optgroup>`
+  ).join("");
+}
+
+function settingsModelProfile(profile, index) {
+  return `<details class="settings-profile" data-settings-profile-id="${escapeHtml(profile.id)}"><summary><span>${escapeHtml(profile.label || profile.id)}</span><code>${escapeHtml(profile.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${index}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(profile.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(profile.id)}"></span></div><div class="settings-grid">${settingsFields(profile, ["ai", "profiles", index], ["responses_cache_mode"])}</div>${settingsCacheControls(profile, index)}</div></details>`;
+}
+
+function settingsProviderProfiles(profiles) {
+  return groupedAiProfiles(profiles).map(([provider, entries]) =>
+    `<details class="settings-provider" open><summary><strong>${escapeHtml(provider)}</strong><span class="settings-summary-hint">${entries.length} ${entries.length === 1 ? "model" : "models"}</span></summary><div class="settings-profile-list">${entries.map(({profile, index}) => settingsModelProfile(profile, index)).join("")}</div></details>`
+  ).join("");
+}
+
 function renderAiProfilePicker() {
   const select = $("aiProfileSelect");
   if (!select) return;
@@ -2463,6 +2500,9 @@ function renderAiProfilePicker() {
       profile.id,
       profile.label,
       profile.model,
+      profile.provider,
+      profile.provider_name,
+      profile.base_url,
       profile.configured,
       profile.reasoning_effort,
     ])
@@ -2476,16 +2516,23 @@ function renderAiProfilePicker() {
             id: active || "current",
             label: ai.model || "Current model",
             model: ai.model,
+            provider: ai.provider,
+            base_url: ai.base_url,
             configured: ai.configured,
             reasoning_effort: ai.reasoning_effort,
           },
         ];
-    for (const profile of visibleProfiles) {
-      const option = document.createElement("option");
-      option.value = profile.id || "";
-      option.textContent = aiProfileLabel(profile);
-      option.disabled = profile.configured === false;
-      select.appendChild(option);
+    for (const [provider, entries] of groupedAiProfiles(visibleProfiles)) {
+      const group = document.createElement("optgroup");
+      group.label = provider;
+      for (const {profile} of entries) {
+        const option = document.createElement("option");
+        option.value = profile.id || "";
+        option.textContent = `${aiProfileLabel(profile)} · ${provider}`;
+        option.disabled = profile.configured === false;
+        group.appendChild(option);
+      }
+      select.appendChild(group);
     }
     select.dataset.optionsKey = key;
   }
@@ -2497,7 +2544,7 @@ function renderAiProfilePicker() {
 
 function aiProfileLabel(profile) {
   const label = profile.label || profile.model || profile.id || "Model";
-  const effort = profile.reasoning_effort ? ` ${profile.reasoning_effort}` : "";
+  const effort = profile.reasoning_effort && !label.toLowerCase().includes(profile.reasoning_effort.toLowerCase()) ? ` ${profile.reasoning_effort}` : "";
   const missing = profile.configured === false ? " (missing key)" : "";
   return `${label}${effort}${missing}`;
 }
@@ -3950,9 +3997,9 @@ function renderSettings() {
         <section class="settings-section"><details open><summary>Harness network</summary><div class="settings-grid">${settingInput(["host"], "Harness host")}${settingInput(["port"], "Harness port")}</div><p class="settings-note">Host and port apply on the next explicit Harness start.</p></details></section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "ai" ? "active" : ""}" data-settings-panel="ai">
-        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${profiles.map(p=>`<option value="${escapeHtml(p.id)}" ${p.id===c.ai.active_profile?"selected":""}>${escapeHtml(p.label||p.id)}</option>`).join("")}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
+        <section class="settings-section"><h3>AI models and API credentials</h3><div class="settings-grid"><label class="settings-field"><span>Default profile</span><select data-setting-path='["ai","active_profile"]' data-setting-kind="string">${settingsProfileOptions(profiles, c.ai.active_profile)}</select></label>${settingInput(["ai","enabled"], "AI enabled")}${settingInput(["ai","max_context_tokens"], "Maximum context tokens")}</div>
           <details class="settings-collapsible"><summary>Shared API keys <span class="settings-summary-hint">${Object.keys(c.ai.api_keys || {}).length} configured</span></summary><div class="settings-grid">${settingsFields(c.ai.api_keys, ["ai","api_keys"])}</div><div class="settings-actions"><button type="button" data-add-api-key>Add shared key</button></div></details>
-          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-profile-list">${profiles.map((p,i)=>`<details class="settings-profile"><summary><span>${escapeHtml(p.label||p.id)}</span><code>${escapeHtml(p.id)}</code></summary><div class="settings-profile-body"><div class="settings-actions settings-profile-actions"><button type="button" data-remove-profile="${i}">Remove</button><button type="button" data-test-settings="api" data-profile-id="${escapeHtml(p.id)}">Test API</button><span class="settings-test-result" data-test-result="${escapeHtml(p.id)}"></span></div><div class="settings-grid">${settingsFields(p, ["ai","profiles",i], ["responses_cache_mode"])}</div>${settingsCacheControls(p, i)}</div></details>`).join("")}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
+          <details class="settings-collapsible"><summary>Model profiles <span class="settings-summary-hint">${profiles.length} configured · all folded</span></summary><div class="settings-provider-list">${settingsProviderProfiles(profiles)}</div><div class="settings-actions"><button type="button" data-add-profile>Add model profile</button></div></details>
           <details class="settings-collapsible"><summary>Context and advanced AI options</summary><div class="settings-grid">${settingsFields(c.ai, ["ai"], ["profiles","api_keys","active_profile","enabled","max_context_tokens","responses_cache_mode","responses_explicit_cache_enabled","heap_responses_explicit_cache"])}</div></details>
           <p class="settings-note">Keys are masked until you reveal them. Changes apply to new model turns without restarting the MCP.</p>
         </section>
