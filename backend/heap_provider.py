@@ -17,6 +17,27 @@ from .responses_contract import project_response_items, remap_response_hints, va
 SYSTEM_GOAL_PREFIX = 'ACTIVE_GOAL (full objective and completion criteria):\n'
 
 
+DGX_EAGER_TOOL_INSTRUCTIONS = (
+    '\n\nDGX tool routing for this provider: The API tools field already contains every currently available function and its complete schema. '
+    'There is no deferred discovery. The Thinker intentionally receives ZERO tool definitions and works with an independent Tool Caller '
+    'that receives ALL of them. Describe the single pending action and exact known constraints, or the final answer. '
+    'The Caller chooses the matching supplied function. Use direct function calls for this provider; '
+    'search_tools and the call_tool discovery wrapper are not part of this API catalog. '
+    'This transport rule replaces the generic discovery instructions above. Continue selecting NEXT_GUIDES as instructed.'
+)
+
+
+def dgx_full_tools(config) -> bool:
+    return str(getattr(config, 'provider_name', '') or '').strip().lower() == 'dgx'
+
+
+def request_tool_catalog(session, catalog, full_tools):
+    if full_tools:
+        return [tool for name, tool in catalog.items() if name not in {'search_tools', 'call_tool'}]
+    return session.initial_tools
+
+
+
 def fixed_system_budget(config, initial_goal: str | None = None) -> dict[str, int]:
     """Return the run-start SYSTEM budget, including the initial goal tokens."""
     try:
@@ -358,6 +379,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
     from .agent_tools import filter_agent_tools
     from .tool_payloads import canonical_tool_payload
     config = provider.config
+    full_tools = dgx_full_tools(config)
     transport = 'anthropic_messages' if ap.uses_anthropic_messages(config) else 'chat_completions' if ap.uses_chat_completions(config) else 'responses'
     identity = {'session_key': options.get('response_session_key') or '', 'model': config.model,
                 'base_url': config.base_url, 'profile': options.get('response_session_profile_id') or config.active_profile,
@@ -416,22 +438,24 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         return state
 
     def make_payload(state):
+        api_tools = request_tool_catalog(session, catalog, full_tools)
+        api_system = session.system + (DGX_EAGER_TOOL_INSTRUCTIONS if full_tools else '')
         items, hints = session.context_items(lambda text: text_wire(transport, text))
         suffix = ap.current_state_message(state, conversation_turn=session.turn)['content']
         if transport == 'responses':
-            payload = {'model': config.model, 'tools': ap.mcp_tools_to_response_tools(session.initial_tools),
-                       'input': [{'role': 'developer', 'content': [{'type': 'input_text', 'text': session.system}]},
+            payload = {'model': config.model, 'tools': ap.mcp_tools_to_response_tools(api_tools),
+                       'input': [{'role': 'developer', 'content': [{'type': 'input_text', 'text': api_system}]},
                                  *items, {'role': 'user', 'content': [{'type': 'input_text', 'text': suffix}]}]}
             ap.apply_reasoning_options(payload, config)
             if config.responses_prompt_cache_key_enabled:
                 payload['prompt_cache_key'] = identity['session_key'] or session.system[:32]
         elif transport == 'chat_completions':
-            payload = {'model': config.model, 'tools': ap.mcp_tools_to_chat_tools(session.initial_tools),
-                       'messages': [{'role': 'system', 'content': session.system}, *items, {'role': 'user', 'content': suffix}]}
+            payload = {'model': config.model, 'tools': ap.mcp_tools_to_chat_tools(api_tools),
+                       'messages': [{'role': 'system', 'content': api_system}, *items, {'role': 'user', 'content': suffix}]}
             ap.apply_chat_options(payload, config)
         else:
-            payload = {'model': config.model, 'tools': ap.mcp_tools_to_anthropic_tools(session.initial_tools),
-                       'system': [{'type': 'text', 'text': session.system}],
+            payload = {'model': config.model, 'tools': ap.mcp_tools_to_anthropic_tools(api_tools),
+                       'system': [{'type': 'text', 'text': api_system}],
                        'messages': [*items, {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}], 'max_tokens': 8192}
             ap.apply_anthropic_options(payload, config)
         projected_hints = stack_hints(payload, items, hints, transport)
@@ -638,13 +662,13 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                     result = {'ok': False, 'error': str(exc)}
             else:
                 try:
-                    if actual not in catalog or (name != 'call_tool' and actual not in BASE_TOOL_NAMES):
+                    if actual not in catalog or (not full_tools and name != 'call_tool' and actual not in BASE_TOOL_NAMES):
                         raise ValueError('Discover this Harness tool and invoke it through call_tool.')
                     if not isinstance(actual_args, dict):
                         raise ValueError('arguments must be an object.')
                     definition = {k: catalog[actual][k] for k in ('name', 'description', 'inputSchema') if k in catalog[actual]}
                     version = resource_hash(definition)
-                    if name == 'call_tool' and not any(session.resources[key]['name'] == actual and session.resources[key]['category'] == 'tool_schema'
+                    if name == 'call_tool' and not full_tools and not any(session.resources[key]['name'] == actual and session.resources[key]['category'] == 'tool_schema'
                                                       and session.resources[key]['version'] == version for key in session.active_resource_keys()):
                         raise ValueError('This tool schema is not loaded. Call search_tools first.')
                     from jsonschema import Draft202012Validator
