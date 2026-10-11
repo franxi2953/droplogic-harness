@@ -1447,6 +1447,30 @@ class RequiredGuideContextTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DashboardGoalCompletionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_execution_contract_rejects_inherited_completed_frames(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RunRecorder(Path(directory), metadata={"completion_requirements": {"execution_in_current_run": True}})
+            recorder.append("mcp_tool_result", tool="execution_status_summary", ok=True,
+                            result={"executor": {"frames_executed": 117, "total_frames": 117, "is_executing": False}})
+            app = object.__new__(CockpitApp)
+            app.recorder = recorder
+            app.goal_status = lambda: {"status": "active", "objective": "Repeat the dry playback."}
+            result = await app.complete_goal_from_agent({"summary": "All 117 inherited frames executed."})
+            self.assertFalse(result["ok"])
+            self.assertIn("fresh execution", result["error"])
+            self.assertFalse(any(e["type"] == "goal_completed" for e in recorder.events_for_run(recorder.run_id)))
+
+            recorder.append("mcp_tool_result", tool="execute_segment_to_breakpoint", ok=True,
+                            result={"ok": True, "action": "start_plan", "execution_status": {"is_executing": True}})
+            recorder.append("execution_wait_finished", state={"ok": True, "completed": True,
+                            "executor_status": {"frames_executed": 117}})
+            app.record = AsyncMock()
+            app.broadcast_json = AsyncMock()
+            app.status = lambda: {}
+            completed = await app.complete_goal_from_agent({"summary": "New playback completed."})
+            self.assertTrue(completed["ok"])
+            app.record.assert_awaited_once()
+
     async def test_dashboard_records_agent_completion_without_objective_heuristics(self) -> None:
         app = object.__new__(CockpitApp)
         recorded: list[tuple[str, dict[str, object]]] = []

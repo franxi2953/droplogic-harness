@@ -394,6 +394,11 @@ def build_authoritative_current_state(
             or isinstance(run_start_event.get("result"), dict)
         )
     )
+    work = current_run_work_provenance(events)
+    for name in ("plan", "executor", "droplets"):
+        if name in state_sections:
+            state_sections[name]["work_scope"] = work[name]
+    initialization["initialized_in_current_run"] = initialization.get("initialization_tool") is not None
     objective_status = "not_provided"
     if objective:
         objective_status = "active" if objective_source == "active_goal" else "request"
@@ -434,16 +439,63 @@ def build_authoritative_current_state(
         },
         "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
         "RUN_CONTEXT": {
+            "run_id": next((event.get("run_id") for event in events if event.get("run_id")), None),
             "execution_mode": (
                 "new_run_initial_turn" if initial_turn
                 else "new_run_continuation" if new_dashboard_run
                 else "continuation"
             ),
             "physical_state_may_be_inherited": inherited_state,
+            "completed_execution_in_current_run": work["completed_execution"],
         },
         "ACTIVE_EVENT_WAITS": active_event_waits,
         "LATEST_TOOL_RESULT": latest_tool,
     }
+
+
+def current_run_work_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Attribute work to actions in this run, never to refreshed status reads."""
+    scope = {name: "inherited_or_unattributed" for name in ("plan", "executor", "droplets")}
+    scope["completed_execution"] = False
+    calls = tool_call_arguments_by_event_id(events)
+    execution_started = False
+    for event in events:
+        if event.get("type") == "execution_wait_finished" and execution_started:
+            state = event.get("state") or {}
+            executor = state.get("executor_status") or {}
+            if state.get("ok") is True and state.get("completed") is True and executor.get("frames_executed", 0) > 0:
+                scope["completed_execution"] = True
+            continue
+        if event.get("type") != "mcp_tool_result" or not successful_tool_event(event):
+            continue
+        tool = event.get("tool")
+        result = unwrap_tool_result(event.get("result"))
+        if not isinstance(result, dict):
+            continue
+        arguments = calls.get(str(event.get("call_event_id") or ""), event.get("arguments") or {})
+        if tool in {"load_system", "restart_system"} and arguments.get("reset_matrix") is True:
+            scope.update({name: "current_run_reset" for name in ("plan", "executor", "droplets")})
+            scope["completed_execution"] = False
+            execution_started = False
+        elif tool in {"add_droplets", "create_droplet", "clear_plan", "reset_plan"} or (
+            str(tool).startswith("plan_") and tool not in STATE_SNAPSHOT_TOOLS
+        ):
+            if result.get("running") is not True and result.get("planning_success") is not False:
+                scope["plan"] = "current_run"
+        elif tool in {"start_plan", "resume_plan", "execute_segment_to_breakpoint"}:
+            # An already-complete/status-only response does not perform work.
+            executor = result.get("execution_status") or result.get("executor_status") or {}
+            action = result.get("action")
+            if action in {"start_plan", "resume_plan"} or (
+                tool in {"start_plan", "resume_plan"} and executor.get("is_executing") is True
+            ):
+                execution_started = True
+                scope["executor"] = scope["droplets"] = "current_run"
+                scope["completed_execution"] = False
+                wait = result.get("wait_status") or {}
+                if (result.get("completed") is True or wait.get("ok") is True and wait.get("completed") is True) and executor.get("frames_executed", 0) > 0:
+                    scope["completed_execution"] = True
+    return scope
 
 
 def build_active_event_waits(

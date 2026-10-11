@@ -151,7 +151,49 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_initial_turn")
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
         self.assertEqual(current["COMPLETED_STEPS"]["count"], 0)
+        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["machine"]["plan"]["work_scope"], "inherited_or_unattributed")
+        self.assertFalse(current["RUN_CONTEXT"]["completed_execution_in_current_run"])
+        self.assertFalse(current["CURRENT_STATE_ESSENTIAL"]["lifecycle"]["initialized_in_current_run"])
         self.assertNotIn("run_execution_rule", current["PENDING_OBJECTIVE"])
+
+    def test_refreshing_inherited_executor_does_not_attribute_old_playback_to_new_run(self) -> None:
+        events = [
+            {"type": "cockpit_run_created", "run_id": "new-run", "t": 1},
+            {"type": "mcp_tool_result", "tool": "execution_status_summary", "ok": True, "t": 2,
+             "result": {"executor": {"frames_executed": 117, "total_frames": 117, "is_executing": False}}},
+            {"type": "mcp_tool_result", "tool": "pause_timeline", "ok": True, "t": 3, "result": {"ok": True}},
+        ]
+        state = build_authoritative_current_state(events)
+        self.assertEqual(state["RUN_CONTEXT"]["run_id"], "new-run")
+        self.assertEqual(state["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "inherited_or_unattributed")
+        self.assertFalse(state["RUN_CONTEXT"]["completed_execution_in_current_run"])
+
+    def test_reset_and_execution_have_separate_work_scopes(self) -> None:
+        events = [
+            {"type": "mcp_tool_call", "tool": "load_system", "t": 1, "arguments": {"reset_matrix": True}},
+            {"type": "mcp_tool_result", "tool": "load_system", "call_event_id": 1, "t": 2, "ok": True,
+             "result": {"executor": {"is_executing": False, "frames_executed": 0}, "plan": {"frame_count": 1}}},
+        ]
+        reset = build_authoritative_current_state(events)
+        self.assertEqual(reset["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "current_run_reset")
+        self.assertFalse(reset["RUN_CONTEXT"]["completed_execution_in_current_run"])
+        events.extend([
+            {"type": "mcp_tool_result", "tool": "execute_segment_to_breakpoint", "t": 3, "ok": True,
+             "result": {"ok": True, "action": "start_plan", "execution_status": {"is_executing": True}}},
+            {"type": "execution_wait_finished", "t": 4, "operation_id": "new-op", "source": "execution_wait",
+             "state": {"ok": True, "completed": True, "executor_status": {"frames_executed": 20}}},
+        ])
+        executed = build_authoritative_current_state(events)
+        self.assertEqual(executed["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "current_run")
+        self.assertTrue(executed["RUN_CONTEXT"]["completed_execution_in_current_run"])
+
+    def test_failed_or_already_complete_execution_does_not_claim_inherited_work(self) -> None:
+        for result in ({"ok": False, "action": "start_plan"}, {"ok": True, "action": "already_complete"}):
+            state = build_authoritative_current_state([
+                {"type": "mcp_tool_result", "tool": "execute_segment_to_breakpoint", "ok": result["ok"], "result": result},
+                {"type": "execution_wait_finished", "state": {"ok": True, "completed": True, "executor_status": {"frames_executed": 117}}},
+            ])
+            self.assertFalse(state["RUN_CONTEXT"]["completed_execution_in_current_run"])
 
     def test_new_run_boundary_becomes_continuation_after_first_model_turn(self) -> None:
         events = [
@@ -283,6 +325,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             {
                 "initialization_completed": True,
                 "initialized_at": "2026-09-13T13:57:24+00:00",
+                "initialized_in_current_run": True,
                 "initialization_tool": "load_system",
                 "system": "boxmini",
                 "matrix_reset_confirmed": True,

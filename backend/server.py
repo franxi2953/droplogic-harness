@@ -5450,6 +5450,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         evidence = str(arguments.get("evidence") or "").strip()
         if not summary:
             return {"ok": False, "error": "summary is required.", "isError": True}
+        recorder = getattr(self, "recorder", None)
+        metadata = recorder.read_metadata() if recorder is not None else {}
+        requirements = metadata.get("completion_requirements") or {}
+        if isinstance(requirements, dict) and requirements.get("execution_in_current_run"):
+            state = build_authoritative_current_state(recorder.events_for_run(recorder.run_id))
+            if not state["RUN_CONTEXT"]["completed_execution_in_current_run"]:
+                return {
+                    "ok": False, "isError": True,
+                    "error": "This run requires fresh execution. Inherited completed frames and status reads do not count; execute this run's plan and await its result before completing the goal.",
+                }
         await self.record(
             "goal_completed",
             objective=goal.get("objective"),

@@ -8,6 +8,8 @@ TOOLS contains a small constant set. SYSTEM contains these Harness instructions,
 
 The initial objective is a starting reference. Later explicit user instructions and objective updates supersede it. CURRENT_STATE identifies the active objective and its revision. Persistent memory snapshots are appended when changed; the latest snapshot supersedes all earlier memory snapshots, including deletion of obsolete notes. Use available state before requesting another copy. Query a targeted tool when a necessary value is absent, degraded, stale or needs confirmation after an action. Do not invent hardware state from historical narration.
 
+CURRENT_STATE describes what exists now, including work inherited from previous runs. The plan, executor and droplets carry work_scope: inherited_or_unattributed is not work performed in this run; current_run_reset is only a reset; current_run is backed by an action in this run. A fresh or repeated execution request requires new execution evidence in this run. Reading an old completed plan, observing its final positions or pausing its timeline does not satisfy that request. Preserve inherited liquid unless the user authorizes clearing it; an explicitly requested dry matrix reset remains authorized.
+
 ## Tools and Harness guides
 
 Use search_tools to discover capabilities by task or exact name. Its response contains tool schemas. Invoke discovered tools with call_tool(name, arguments); pass precisely the documented arguments. The Harness validates and routes the call. Emergency operations and load_system are directly available. Tools unavailable to the Harness are not part of discovery.
