@@ -11,6 +11,7 @@ from typing import Any
 
 from .context_heap import BASE_TOOL_NAMES, CALL_TOOL, SEARCH_TOOL, HeapSession, resource_hash
 from .context_stack import build_context_stack, compact_json, token_estimate, without_cache_controls
+from .context_transfer import redact_provider_opaque
 from .responses_contract import project_response_items, remap_response_hints, validate_response_items
 
 
@@ -441,6 +442,10 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         api_tools = request_tool_catalog(session, catalog, full_tools)
         api_system = session.system + (DGX_EAGER_TOOL_INSTRUCTIONS if full_tools else '')
         items, hints = session.context_items(lambda text: text_wire(transport, text))
+        if transport in {'responses', 'anthropic_messages'}:
+            items, mapping = redact_provider_opaque(items, transport, return_mapping=True)
+            hints = {str(mapping[int(index)]): hint for index, hint in hints.items()
+                     if int(index) in mapping}
         suffix = ap.current_state_message(state, conversation_turn=session.turn)['content']
         if transport == 'responses':
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_response_tools(api_tools),

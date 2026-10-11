@@ -182,6 +182,66 @@ def transcode_entries(entries, transport):
     return converted
 
 
+def redact_provider_opaque(wire, transport, *, return_mapping=False):
+    """Build curated wire history without provider-only reasoning attestations.
+
+    Native HEAP entries remain untouched for audit/recovery. The request-facing
+    history is portable evidence: Anthropic thinking blocks become ordinary
+    historical text, while OpenAI Responses reasoning items retain only their
+    readable summaries. Tool calls and results keep their causal structure.
+    """
+    if not isinstance(wire, list):
+        return wire
+    output = []
+    mapping = {}
+    for original_index, original in enumerate(wire):
+        if not isinstance(original, dict):
+            mapping[original_index] = len(output)
+            output.append(deepcopy(original))
+            continue
+        item = deepcopy(original)
+        kind = item.get('type')
+        if transport == 'responses' and kind == 'reasoning':
+            summary = '\n'.join(
+                str(part.get('text') or '')
+                for part in item.get('summary') or []
+                if isinstance(part, dict) and part.get('text')
+            ).strip()
+            if summary:
+                mapping[original_index] = len(output)
+                output.append({
+                    'role': 'assistant',
+                    'content': [{'type': 'output_text',
+                                 'text': 'PREVIOUS_MODEL_REASONING (historical, not confirmed observations):\n' + summary}],
+                })
+            continue
+        if transport == 'anthropic_messages' and isinstance(item.get('content'), list):
+            blocks = []
+            for block in item['content']:
+                if not isinstance(block, dict):
+                    continue
+                block_type = block.get('type')
+                if block_type == 'thinking':
+                    thinking = str(block.get('thinking') or '').strip()
+                    if thinking:
+                        blocks.append({'type': 'text',
+                                       'text': 'PREVIOUS_MODEL_REASONING (historical, not confirmed observations):\n' + thinking})
+                    continue
+                if block_type == 'redacted_thinking':
+                    continue
+                block = deepcopy(block)
+                block.pop('signature', None)
+                block.pop('encrypted_content', None)
+                blocks.append(block)
+            item['content'] = blocks
+        item.pop('signature', None)
+        item.pop('encrypted_content', None)
+        if item.get('content') or kind not in {'message', None} or item.get('role') != 'assistant':
+            mapping[original_index] = len(output)
+            output.append(item)
+    return (output, mapping) if return_mapping else output
+
+
 class RunHeapSession(HeapSession):
     def __init__(self, identity, path, shared_path, run_id):
         super().__init__(identity)

@@ -11,7 +11,7 @@ from backend.ai_provider import AiProvider
 from backend.config import AiConfig
 from backend.context_events import clean_imported_history, imported_evidence
 from backend.context_heap import HeapSession
-from backend.context_transfer import load_heap_session, transcode_entries, transcode_wire
+from backend.context_transfer import load_heap_session, redact_provider_opaque, transcode_entries, transcode_wire
 from backend.heap_provider import import_event_delta, text_wire
 
 
@@ -227,6 +227,26 @@ def test_chat_reasoning_does_not_interrupt_call_result_pair_on_claude_handoff():
     assert wire[0]['content'][-1]['type'] == 'tool_use'
     assert wire[1]['content'][0]['type'] == 'tool_result'
     assert 'Read before moving.' in wire[0]['content'][0]['text']
+
+
+def test_curated_provider_history_removes_anthropic_and_openai_opaque_reasoning():
+    anthropic = [{'role': 'assistant', 'content': [
+        {'type': 'thinking', 'thinking': 'Readable decision', 'signature': 'ANTHROPIC_SIGNATURE'},
+        {'type': 'tool_use', 'id': 'c1', 'name': 'read_state', 'input': {}},
+    ]}]
+    responses = [{'type': 'reasoning', 'id': 'rs1', 'encrypted_content': 'OPENAI_ENCRYPTED',
+                  'summary': [{'type': 'summary_text', 'text': 'Readable decision'}]},
+                 {'type': 'function_call', 'call_id': 'c1', 'name': 'read_state', 'arguments': '{}'}]
+
+    curated_anthropic = redact_provider_opaque(anthropic, 'anthropic_messages')
+    curated_responses = redact_provider_opaque(responses, 'responses')
+
+    assert 'ANTHROPIC_SIGNATURE' not in json.dumps(curated_anthropic)
+    assert 'OPENAI_ENCRYPTED' not in json.dumps(curated_responses)
+    assert 'Readable decision' in json.dumps(curated_anthropic)
+    assert 'Readable decision' in json.dumps(curated_responses)
+    assert curated_anthropic[0]['content'][-1]['type'] == 'tool_use'
+    assert curated_responses[-1]['call_id'] == 'c1'
 
 
 @pytest.mark.asyncio
