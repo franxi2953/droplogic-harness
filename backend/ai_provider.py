@@ -232,6 +232,10 @@ async def capture_context_payload(
     if callback is None:
         return None
     captured = responses_cache_wire_payload(payload) if transport == "responses" else deepcopy(payload)
+    if transport in {"responses", "anthropic_messages"}:
+        key = "input" if transport == "responses" else "messages"
+        if isinstance(captured.get(key), list):
+            captured[key] = redact_provider_opaque(captured[key], transport)
     return await callback(captured, {"round": round_index, "transport": transport})
 
 
