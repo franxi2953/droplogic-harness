@@ -82,14 +82,13 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "For hardware actions, proceed carefully, report errors, and do not claim success "
     "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
     "read it in order as CURRENT_STATE_ESSENTIAL, COMPLETED_STEPS, PENDING_OBJECTIVE, RUN_CONTEXT, ACTIVE_EVENT_WAITS, "
-    "then RECENT_STATUS_READOUTS and LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. "
+    "and LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. "
     "The dashboard rebuilds CURRENT_STATE immediately before each model round from the latest live snapshot and run events; "
     "treat fields present there as the current observation and do not re-query them just to rediscover them. "
     "Query again only when a field is missing, marked degraded or stale, or a hardware action needs newer confirmation. "
     "The machine.matrix value includes the compact electrode dimensions and voltage_status values/display for the whole matrix. "
-    "RECENT_STATUS_READOUTS keeps short timestamped executor, execution and plan replies; use their exact "
-    "fields before repeating a status query, but prefer a newer CURRENT_STATE_ESSENTIAL.machine observation "
-    "for live hardware decisions. COMPLETED_STEPS is a "
+    "Use the compact machine sections and LATEST_TOOL_RESULT before repeating a status query, but prefer a newer "
+    "CURRENT_STATE_ESSENTIAL.machine observation for live hardware decisions. COMPLETED_STEPS is a "
     "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
     "historical evidence, not proof that planned work executed. Continue from that ledger rather "
     "than restarting confirmed work. PENDING_OBJECTIVE points to the full ACTIVE_GOAL or CURRENT_USER_REQUEST; only status=active "
@@ -3611,9 +3610,21 @@ def current_state_message(
 ) -> dict[str, Any]:
     snapshot = deepcopy(current)
     pending = snapshot.get("PENDING_OBJECTIVE")
-    if objective_reference and isinstance(pending, dict) and pending.get("objective"):
+    if isinstance(pending, dict) and pending.get("objective"):
+        reference = objective_reference
+        if not reference:
+            reference = (
+                "SYSTEM_ACTIVE_GOAL" if pending.get("status") == "active"
+                else "CURRENT_USER_REQUEST" if pending.get("status") == "request"
+                else None
+            )
         pending.pop("objective")
-        pending["objective_reference"] = objective_reference
+        if reference:
+            pending["objective_reference"] = reference
+        # The full completion criteria and new-run rule live in ACTIVE_GOAL or
+        # CURRENT_USER_REQUEST. They do not belong in the replaceable snapshot.
+        pending.pop("completion_rule", None)
+        pending.pop("run_execution_rule", None)
     if conversation_turn is not None:
         snapshot["_dashboard_conversation"] = {
             "conversation_turn": conversation_turn,

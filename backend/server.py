@@ -53,7 +53,7 @@ if __package__ in {None, ""}:
     from backend.state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
     from backend.calibration import HarnessCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from backend.config import HARNESS_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
-    from backend.context_builder import build_authoritative_current_state, build_model_context
+    from backend.context_builder import build_authoritative_current_state, build_model_context, project_tool_result
     from backend.context_memory import ContextMemoryMixin
     from backend.goals import (
         GOAL_MAX_CHARS,
@@ -114,7 +114,7 @@ else:
     from .state_events import StateEventsMixin, STATE_SOURCES, matches_conditions, validate_watch
     from .calibration import HarnessCalibrationSession, load_config as load_droplogic_config, positive_float_or_none, resolve_config_path, save_config as save_droplogic_config
     from .config import HARNESS_ROOT, DROPLOGIC_ROOT, CockpitConfig, load_config
-    from .context_builder import build_authoritative_current_state, build_model_context
+    from .context_builder import build_authoritative_current_state, build_model_context, project_tool_result
     from .context_memory import ContextMemoryMixin
     from .goals import (
         GOAL_MAX_CHARS,
@@ -3553,6 +3553,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     actual_arguments,
                     result,
                     attach_for_model=False,
+                    detail_ref={
+                        "event_type": "mcp_tool_result",
+                        "tool": tool,
+                        "call_event_id": event.get("t"),
+                    },
                 )
                 ok = mcp_tool_call_succeeded(result)
                 dashboard_timing = self.dashboard_tool_timing(
@@ -6080,6 +6085,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         tool,
                         call_arguments,
                         result,
+                        detail_ref={
+                            "event_type": "mcp_tool_result",
+                            "tool": tool,
+                            "call_event_id": call_event.get("t"),
+                        },
                     )
                     ok = mcp_tool_call_succeeded(result)
                     result_fields = {
@@ -7209,6 +7219,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         arguments: dict[str, Any],
         result: Any,
         attach_for_model: bool = True,
+        detail_ref: dict[str, Any] | None = None,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         payload = canonical_tool_payload(result)
         native_images = [block for block in mcp_content_blocks(result) if block.get("type") == "image"]
@@ -7238,7 +7249,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                            "format": Path(capture["path"]).suffix.lstrip("."),
                                            "mime_type": "image/jpeg" if Path(capture["path"]).suffix.lower() in {".jpg", ".jpeg"} else "image/png"})
         if not frames:
-            return payload, payload, []
+            model_payload = (
+                project_tool_result(tool, payload, max_chars=1_800, detail_ref=detail_ref)
+                if tool in {"execute_segment_to_breakpoint", "start_execute_until_breakpoint"}
+                else payload
+            )
+            return payload, model_payload, []
 
         event_result = dict(payload) if isinstance(payload, dict) else {"value": payload}
         event_result.pop("base64", None)
@@ -7268,7 +7284,13 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         event_result["available_as_artifact"] = bool(artifacts)
         if attachments:
             event_result["sent_to_model_as_image"] = True
-        model_result = dict(event_result)
+        model_result = (
+            project_tool_result(tool, event_result, max_chars=1_800, detail_ref=detail_ref)
+            if tool in {"execute_segment_to_breakpoint", "start_execute_until_breakpoint"}
+            else dict(event_result)
+        )
+        if not isinstance(model_result, dict):
+            model_result = dict(event_result)
         if attachments:
             model_result[MODEL_ATTACHMENTS_KEY] = attachments
         return event_result, model_result, attachment_details

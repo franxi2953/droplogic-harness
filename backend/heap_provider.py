@@ -441,7 +441,19 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         api_tools = request_tool_catalog(session, catalog, full_tools)
         api_system = session.system + (DGX_EAGER_TOOL_INSTRUCTIONS if full_tools else '')
         items, hints = session.context_items(lambda text: text_wire(transport, text))
-        suffix = ap.current_state_message(state, conversation_turn=session.turn)['content']
+        pending = state.get('PENDING_OBJECTIVE') if isinstance(state, dict) else {}
+        objective_reference = None
+        if isinstance(pending, dict) and pending.get('objective'):
+            objective_reference = (
+                'SYSTEM_ACTIVE_GOAL' if pending.get('status') == 'active'
+                else 'CURRENT_USER_REQUEST' if pending.get('status') == 'request'
+                else None
+            )
+        suffix = ap.current_state_message(
+            state,
+            conversation_turn=session.turn,
+            objective_reference=objective_reference,
+        )['content']
         if transport == 'responses':
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_response_tools(api_tools),
                        'input': [{'role': 'developer', 'content': [{'type': 'input_text', 'text': api_system}]},

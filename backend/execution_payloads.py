@@ -1,6 +1,5 @@
 """Compact model evidence without changing execution or the recorded raw result."""
 from copy import deepcopy
-import math
 from typing import Any
 
 
@@ -132,6 +131,86 @@ def _failed_or_unknown(payload: Any) -> bool:
     return payload.get('ok') is False or payload.get('isError') is True or payload.get('outcome_unknown') is True or bool(payload.get('error'))
 
 
+def _compact_execution_status(value: Any) -> dict[str, Any]:
+    """Keep the cursor needed for continuation, without replaying a snapshot."""
+    if not isinstance(value, dict):
+        return {}
+    return _pick(value, (
+        'execution_id', 'operation_id', 'is_executing', 'running', 'completed',
+        'current_frame', 'total_frames', 'frames_executed', 'progress',
+        'breakpoint_reached', 'ok', 'error', 'reason', 'timed_out',
+    ))
+
+
+def compact_execute_segment_result(payload: Any, *, detail_ref: dict[str, Any] | None = None) -> Any:
+    """Project ``execute_segment_to_breakpoint`` for the next model turn.
+
+    The raw MCP response remains in the event log.  The model only needs the
+    execution cursor, breakpoint/wait contract, continuation instructions and
+    an evidence reference.  Plan geometry, stage coordinates, view payloads,
+    and droplet inventories are replaceable CURRENT_STATE or on-demand data.
+    """
+    clean = _unwrap(payload)
+    if not isinstance(clean, dict):
+        return payload
+
+    fields = (
+        'ok', 'isError', 'reason', 'error', 'message', 'action', 'wait_mode',
+        'background_wait_started', 'started_wait', 'breakpoint_frame',
+        'recommended_wait_seconds', 'next_check_after_seconds', 'next',
+        'required_next_tool', 'recommended_status_call', 'execution_id',
+        'operation_id', 'running', 'completed', 'timed_out', 'cancel_requested',
+    )
+    result = _pick(clean, fields)
+    for key in ('reason', 'error', 'message', 'next'):
+        if isinstance(result.get(key), str) and len(result[key]) > 600:
+            result[key] = result[key][:597] + '...'
+
+    # Keep only identifiers and frame metadata from the plan.  The actual plan
+    # and its trajectories are already represented by CURRENT_STATE or can be
+    # requested with plan_summary when needed.
+    plan = clean.get('plan')
+    if isinstance(plan, dict):
+        compact_plan = _pick(plan, ('plan_id', 'frame_count', 'planning_success'))
+        if compact_plan:
+            result['plan'] = compact_plan
+
+    for key in ('execution_status', 'executor_status'):
+        status = _compact_execution_status(clean.get(key))
+        if status:
+            result['execution_status'] = status
+            break
+
+    wait = clean.get('wait_status')
+    if isinstance(wait, dict):
+        compact_wait = _pick(wait, (
+            'wait_id', 'execution_id', 'operation_id', 'running', 'completed',
+            'ok', 'reason', 'error', 'timed_out', 'cancel_requested',
+            'status', 'return_reason',
+        ))
+        if compact_wait:
+            result['wait_status'] = compact_wait
+
+    operation = clean.get('dashboard_operation')
+    if isinstance(operation, dict):
+        compact_operation = _pick(operation, ('operation_id', 'event_types', 'filter'))
+        if compact_operation:
+            result['dashboard_operation'] = compact_operation
+
+    wait_estimate = clean.get('wait_estimate')
+    if isinstance(wait_estimate, dict):
+        estimate = _pick(wait_estimate, (
+            'estimated_seconds', 'timeout_seconds', 'remaining_frames',
+            'target_frame', 'current_frame',
+        ))
+        if estimate:
+            result['wait_estimate'] = estimate
+
+    if detail_ref is not None:
+        result['result_detail'] = deepcopy(detail_ref)
+    return result or {'ok': clean.get('ok', True)}
+
+
 def _phase(payload: dict[str, Any]) -> str:
     if payload.get('outcome_unknown'):
         return 'unknown'
@@ -245,51 +324,16 @@ def _compact_status(tool: str, payload: dict[str, Any], ref: dict[str, Any]) -> 
 
 
 def execution_result_for_model(tool: str, payload: Any, *, detail_ref: dict[str, Any]) -> Any:
-    """Keep one observed executor snapshot and the exact wait/recovery contract.
+    """Compact model evidence without changing the recorded raw result.
 
-    Failed or unfamiliar results pass through intact. The caller records the
-    original payload in events.jsonl and supplies an exact causal reference.
-    Existing native HEAP entries are never rewritten by this projection.
+    The caller records the original payload in events.jsonl and supplies an
+    exact causal reference. Existing native HEAP entries are never rewritten.
     """
+    if tool in {'execute_segment_to_breakpoint', 'start_execute_until_breakpoint'}:
+        return compact_execute_segment_result(payload, detail_ref=detail_ref)
     if tool in COMPACT_TOOLS and isinstance(payload, dict):
         clean = _unwrap(payload)
         if isinstance(clean, dict) and not _failed_or_unknown(clean):
             if tool != 'execute_segment_to_breakpoint':
                 return _compact_status(tool, clean, detail_ref)
-    if tool != 'execute_segment_to_breakpoint' or not isinstance(payload, dict):
-        return payload
-    if payload.get('ok') is not True or _has_failure(payload):
-        return payload
-    if not isinstance(payload.get('execution_status'), dict):
-        return payload
-    result = deepcopy(payload)
-    status = result['execution_status']
-    if not status.get('execution_id'):
-        return payload
-    wait = result.get('wait_status')
-    waited = wait.get('executor_status') if isinstance(wait, dict) else None
-    if isinstance(waited, dict):
-        if status.get('execution_id') != waited.get('execution_id'):
-            return payload
-        try:
-            # Select by observation time, not by execution cursor/progress.
-            waited_at, status_at = float(waited['last_update']), float(status['last_update'])
-            if not all(math.isfinite(value) for value in (waited_at, status_at)):
-                return payload
-            if waited_at >= status_at:
-                result['execution_status'] = waited
-        except (KeyError, ValueError, TypeError):
-            return payload
-        wait.pop('executor_status')
-    result.pop('initial_executor_status', None)
-    result.pop('breakpoint_status', None)
-    plan = result.get('plan')
-    if isinstance(plan, dict):
-        plan.pop('recent_events', None)
-    if result.get('dashboard_operation'):
-        # Its exact event types/filter/instruction are the Harness wait path.
-        # Keep recommended_status_call for clients without an event observer.
-        result.pop('next', None)
-    result = _queue_summary(result)
-    result['result_detail'] = deepcopy(detail_ref)
-    return result
+    return payload

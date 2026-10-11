@@ -137,8 +137,6 @@ def build_authoritative_current_state(
     latest_event_at: str | None = None
     state_sections: dict[str, dict[str, Any]] = {}
     initialization: dict[str, Any] | None = None
-    observed_operations: dict[str, dict[str, Any]] = {}
-    recent_status_events: dict[str, dict[str, Any]] = {}
     executed_inventory: dict[str, Any] | None = None
 
     def set_fact(name: str, value: Any, event: dict[str, Any], source: str) -> None:
@@ -216,12 +214,6 @@ def build_authoritative_current_state(
         event_type = str(event.get("type") or "")
 
         if event.get("operation_id") and isinstance(event.get("state"), dict):
-            observed_operations[str(event["operation_id"])] = {
-                "operation_id": event["operation_id"], "source": event.get("source"),
-                "observed_at": timestamp, "event": event_type,
-                "state": bounded_projection(event["state"], 900),
-                "ok": event.get("ok"), "reason": event.get("reason"),
-            }
             source = str(event.get("source") or "")
             section = {"execution": "executor", "execution_wait": "execution_wait", "temperature_routine": "temperature_routine"}.get(source)
             if section:
@@ -253,21 +245,18 @@ def build_authoritative_current_state(
             "ok": ok,
             "observed_at": timestamp,
             "call_event_id": event.get("call_event_id"),
-            "arguments": bounded_projection(call_arguments, 800),
-            "result": project_tool_result(tool, event.get("result"), max_chars=2_400),
+            "arguments": bounded_projection(call_arguments, 320),
+            "result": project_tool_result(tool, event.get("result"), max_chars=900),
         }
         if event.get("error"):
-            latest_tool["error"] = short_text(str(event.get("error")), 2_000)
+            latest_tool["error"] = short_text(str(event.get("error")), 500)
         if event_type == "dashboard_tool_result":
             continue
         if not ok:
             continue
         if tool in {"load_system", "restart_system", "close_system", "clear_droplet_state"}:
-            recent_status_events.clear()
             executed_inventory = None
             state_sections.pop("droplets", None)
-        if tool in {"execution_status_summary", "executor_status", "plan_summary"}:
-            recent_status_events[tool] = event
         # A successful MCP round-trip is direct evidence that the MCP process
         # was reachable at this timestamp, regardless of which tool ran.
         set_fact("mcp_running", True, event, f"successful_tool:{tool}")
@@ -412,35 +401,14 @@ def build_authoritative_current_state(
         "status": objective_status,
         "source": objective_source if objective else None,
         "objective": str(objective).strip() if objective else None,
-        "completion_rule": (
-            "Treat the objective as the completion criteria. Continue from CURRENT_STATE_ESSENTIAL and "
-            "COMPLETED_STEPS; do not repeat confirmed work unless current state proves it was lost or invalidated."
-        ),
     }
-    if new_dashboard_run:
-        pending_objective["run_execution_rule"] = (
-            "This objective belongs to a NEW dashboard run. The physical state and plan may be "
-            "inherited from an earlier run or model. They are a baseline, not evidence that this run executed "
-            "the requested actions. For an action objective (create, clear, move, route, execute, measure, or "
-            "set), perform the requested work in this run; do not mark it complete solely because the inherited "
-            "state already resembles the requested final state. Only a verification-only user request may finish "
-            "from that baseline."
-        )
     generated_at = datetime.now(timezone.utc).isoformat()
     active_event_waits = build_active_event_waits(events)
-    recent_status_readouts = []
-    for tool, event in sorted(recent_status_events.items(), key=lambda item: event_timestamp(item[1]) or ""):
-        projected = compact_status_tool_result(event.get("result"), 2_400, tool)
-        if projected is not None:
-            section = state_sections.get("plan" if tool == "plan_summary" else "executor") or {}
-            observed_at = event_timestamp(event)
-            recent_status_readouts.append({
-                "tool": tool,
-                "observed_at": observed_at,
-                "newer_machine_observation": timestamp_order_value(str(section.get("observed_at") or ""))
-                > timestamp_order_value(str(observed_at or "")),
-                "readout": projected,
-            })
+    last_completed = completed_steps[-1] if completed_steps else None
+    last_completed_step = selected_fields(
+        last_completed,
+        ("observed_at", "tool", "ok"),
+    ) if isinstance(last_completed, dict) else None
     return {
         "schema_version": 4,
         "section": "CURRENT_STATE",
@@ -460,45 +428,21 @@ def build_authoritative_current_state(
             } if isinstance(live_snapshot, dict) and live_snapshot else None,
         },
         "COMPLETED_STEPS": {
-            "semantics": "confirmed successful tool round-trips in this dashboard run; not proof that the whole goal is complete",
-            "retained": len(completed_steps),
-            "max_retained": MAX_COMPLETED_STEPS,
-            "steps": completed_steps,
+            "count": len(completed_steps),
+            "last": last_completed_step,
+            "semantics": "count and last confirmed action only; full evidence remains in the HEAP and event log",
         },
         "PENDING_OBJECTIVE": {key: value for key, value in pending_objective.items() if value is not None},
         "RUN_CONTEXT": {
-            "run_started_at": run_created.get("ts") if isinstance(run_created, dict) else None,
             "execution_mode": (
                 "new_run_initial_turn" if initial_turn
                 else "new_run_continuation" if new_dashboard_run
                 else "continuation"
             ),
-            "model_turn_count": model_turn_count,
             "physical_state_may_be_inherited": inherited_state,
-            "state_scope_rule": (
-                "Tool calls and completed steps are scoped to this run. Current physical state can persist across "
-                "runs because MCP is shared; do not attribute it to this run without a current-run tool result."
-            ),
         },
         "ACTIVE_EVENT_WAITS": active_event_waits,
-        "OBSERVED_OPERATIONS": list(observed_operations.values())[-8:],
-        "RECENT_STATUS_READOUTS": {
-            "semantics": (
-                "Timestamped prior MCP status replies for exact plan/executor details. "
-                "If CURRENT_STATE_ESSENTIAL.machine has a newer observation, it wins; "
-                "refresh live state before hardware actions when needed."
-            ),
-            "results": recent_status_readouts,
-        },
         "LATEST_TOOL_RESULT": latest_tool,
-        "state_rules": [
-            "This section overrides every state claim in HISTORICAL_TIMELINE and narrative memory.",
-            "A missing fact is unknown; never infer it from an older event.",
-            "COMPLETED_STEPS records confirmed calls, while CURRENT_STATE_ESSENTIAL says what is true now.",
-            "ACTIVE_EVENT_WAITS lists every pending dashboard continuation for this run; do not arm a duplicate wait.",
-            "If a required lifecycle fact is unknown or too old for the action, call the appropriate status tool before acting.",
-            "Throughout a new run, inherited physical state is a baseline, not completion evidence for its action objective.",
-        ],
     }
 
 
@@ -518,9 +462,9 @@ def build_active_event_waits(
             active[subscription_id] = {
                 "subscription_id": subscription_id,
                 "event_types": [str(item) for item in event.get("event_types") or [] if str(item).strip()],
-                "filter": bounded_projection(dict(event.get("filter") or {}), 800),
-                "conditions": bounded_projection(event.get("conditions") or [], 800),
-                "instruction": short_text(str(event.get("instruction") or ""), 800),
+                "filter": bounded_projection(dict(event.get("filter") or {}), 400),
+                "conditions": bounded_projection(event.get("conditions") or [], 400),
+                "instruction": short_text(str(event.get("instruction") or ""), 320),
                 "once": bool(event.get("once", True)),
                 "max_triggers": max(1, int(event.get("max_triggers") or 1)),
                 "trigger_count": 0,
@@ -741,14 +685,10 @@ def compact_active_droplet_inventory(value: dict[str, Any]) -> dict[str, Any]:
                 "shape_size",
                 "width",
                 "height",
-                "priority",
                 "vital_space",
                 "name",
-                "description",
-                "parent",
                 "parent_ids",
                 "verified",
-                "metadata",
                 "executed_position",
                 "planned_target",
                 "planned_active",
@@ -897,9 +837,7 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "total_frames",
                 "frames_executed",
                 "frame_delay",
-                "execution_time",
                 "progress",
-                "breakpoints",
                 "breakpoint_reached",
                 "stage_tracking_mode",
                 "fixed_stage_position",
@@ -925,15 +863,16 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "active_droplet_ids",
                 "targets_reached",
                 "event_count",
-                "breakpoints",
             ),
         )
-        trajectories = value.get("trajectories")
-        if isinstance(trajectories, dict):
-            projected["trajectories"] = {
-                str(key): selected_fields(item, ("length", "path_length", "start", "end"))
-                for key, item in list(trajectories.items())[:32]
-                if isinstance(item, dict)
+        targets = value.get("targets_reached")
+        if isinstance(targets, dict):
+            reached = [key for key, state in targets.items() if state is True]
+            unreached = [key for key, state in targets.items() if state is False]
+            projected["targets_reached"] = {
+                "reached_count": len(reached),
+                "unreached_ids": unreached[:32],
+                "omitted_unreached_count": max(0, len(unreached) - 32),
             }
         return projected or None
     if name == "droplets":
@@ -954,7 +893,6 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "active_count",
                 "zero_count",
                 "voltage",
-                "initial_voltages",
                 "version",
             ),
         )
@@ -1144,7 +1082,22 @@ def compact_status_tool_result(result: Any, max_chars: int, tool: str) -> dict[s
     return compact if encoded_json_length(compact) <= max_chars else None
 
 
-def project_tool_result(tool: str, value: Any, max_chars: int = MAX_LEDGER_RESULT_CHARS) -> Any:
+def project_tool_result(
+    tool: str,
+    value: Any,
+    max_chars: int = MAX_LEDGER_RESULT_CHARS,
+    detail_ref: dict[str, Any] | None = None,
+) -> Any:
+    if tool in {"execute_segment_to_breakpoint", "start_execute_until_breakpoint"}:
+        # Execution replies often contain the same plan, executor snapshots and
+        # droplet coordinates already present in CURRENT_STATE. Keep the raw
+        # event for audit/recovery, but expose only the continuation contract.
+        from backend.execution_payloads import compact_execute_segment_result
+
+        compact = compact_execute_segment_result(value, detail_ref=detail_ref)
+        if encoded_json_length(compact) <= max_chars:
+            return compact
+        return bounded_projection(compact, max_chars)
     status_readout = compact_status_tool_result(value, max_chars, tool)
     if status_readout is not None:
         return status_readout

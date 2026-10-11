@@ -150,8 +150,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
 
         self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_initial_turn")
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
-        self.assertEqual(current["COMPLETED_STEPS"]["steps"], [])
-        self.assertIn("not evidence that this run executed", current["PENDING_OBJECTIVE"]["run_execution_rule"])
+        self.assertEqual(current["COMPLETED_STEPS"]["count"], 0)
+        self.assertNotIn("run_execution_rule", current["PENDING_OBJECTIVE"])
 
     def test_new_run_boundary_becomes_continuation_after_first_model_turn(self) -> None:
         events = [
@@ -166,7 +166,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["status"], "request")
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "current_user_request")
-        self.assertIn("run_execution_rule", current["PENDING_OBJECTIVE"])
+        self.assertNotIn("run_execution_rule", current["PENDING_OBJECTIVE"])
 
     def test_droplet_names_stay_in_state_but_descriptions_require_targeted_detail(self) -> None:
         summary = {
@@ -184,7 +184,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         }
         compact = project_current_state_section("droplets", summary)
         self.assertEqual(compact["active_droplets"][0]["name"], "DNA")
-        self.assertEqual(compact["active_droplets"][0]["description"], "Template DNA in TE")
+        self.assertNotIn("description", compact["active_droplets"][0])
 
         detailed = project_tool_result(
             "droplets_summary",
@@ -458,7 +458,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(compact_droplet["name"], "DNA")
         self.assertEqual(compact_droplet["parent_ids"], [2])
         self.assertNotIn("verified", compact_droplet)
-        self.assertEqual(compact_droplet["description"], "Template DNA in TE")
+        self.assertNotIn("description", compact_droplet)
         self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")
@@ -534,7 +534,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             projected = project_current_state_section("droplets", value)
 
         self.assertFalse(projected["inventory_complete"])
-        self.assertEqual(projected["inventory_omitted_ids"], [1, 2])
+        self.assertEqual(projected["inventory_omitted_ids"], [2])
 
     def test_completed_steps_are_bounded_chronological_and_evidence_backed(self) -> None:
         events = []
@@ -568,15 +568,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             )
 
         current = build_authoritative_current_state(events)
-        steps = current["COMPLETED_STEPS"]["steps"]
-
-        self.assertEqual(len(steps), 24)
-        self.assertEqual(steps[0]["tool"], "load_system")
-        self.assertNotIn("runtime_status", [step["tool"] for step in steps])
-        self.assertNotIn("action_29", [step["tool"] for step in steps])
-        self.assertEqual(steps[-1]["tool"], "action_28")
-        self.assertTrue(all("reasoner_orientation" not in step for step in steps))
-        self.assertEqual(steps[-1]["outcome"], {"ok": True})
+        self.assertEqual(current["COMPLETED_STEPS"]["count"], 24)
+        self.assertEqual(current["COMPLETED_STEPS"]["last"]["tool"], "action_28")
 
     def test_completed_steps_do_not_copy_large_machine_snapshots_or_reasoning(self) -> None:
         events = [{"type": "agent_thinking", "text": "Old reasoning " * 10_000}]
@@ -590,11 +583,10 @@ class ContextCompactionPolicyTests(unittest.TestCase):
                                         "trajectories": {str(i): {"length": 100} for i in range(100)}}}})
         current = build_authoritative_current_state(events)
         ledger = current["COMPLETED_STEPS"]
-        self.assertEqual(ledger["retained"], 24)
+        self.assertEqual(ledger["count"], 24)
         self.assertNotIn("Old reasoning", json.dumps(ledger))
         self.assertLess(len(json.dumps(ledger)), 15_000)
-        for step in ledger["steps"]:
-            self.assertLess(len(json.dumps(step)), 650)
+        self.assertLess(len(json.dumps(ledger["last"])), 650)
         self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["machine"]["plan"]["value"]["frame_count"], 20_000)
 
     def test_latest_tool_error_keeps_retry_instructions_without_duplicate_envelope(self) -> None:
@@ -630,6 +622,43 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(latest["result"]["required_next_tool"]["tool"], "update_droplet_target")
         self.assertEqual(latest["result"]["recommended_status_call"]["tool"], "droplets_summary")
         self.assertNotIn("duplicatedduplicated", encoded)
+
+    def test_execute_segment_latest_result_keeps_wait_contract_without_snapshots(self) -> None:
+        result = project_tool_result(
+            "execute_segment_to_breakpoint",
+            {
+                "ok": True,
+                "action": "start_plan",
+                "background_wait_started": True,
+                "breakpoint_frame": 12,
+                "recommended_status_call": {
+                    "tool": "execution_wait_status",
+                    "arguments": {"wait_seconds": 30},
+                },
+                "initial_executor_status": {"current_frame": 0, "position": [1, 2]},
+                "execution_status": {"execution_id": "e1", "current_frame": 3, "total_frames": 12},
+                "wait_status": {
+                    "wait_id": "w1", "running": True,
+                    "executor_status": {"current_frame": 3, "position": [2, 3]},
+                },
+                "plan": {
+                    "plan_id": "p1", "frame_count": 12, "planning_success": True,
+                    "trajectories": {"1": {"path": [[i, i] for i in range(2000)]}},
+                },
+                "execution_view": {"stage": {"x": 1}},
+                "droplets": {"droplets": [{"id": 1, "current_position": [2, 3]}]},
+            },
+            max_chars=900,
+        )
+        encoded = json.dumps(result)
+        self.assertEqual(result["breakpoint_frame"], 12)
+        self.assertEqual(result["recommended_status_call"]["tool"], "execution_wait_status")
+        self.assertEqual(result["execution_status"]["current_frame"], 3)
+        self.assertEqual(result["wait_status"], {"wait_id": "w1", "running": True})
+        self.assertNotIn("initial_executor_status", result)
+        self.assertNotIn("execution_view", result)
+        self.assertNotIn("droplets", result)
+        self.assertNotIn("trajectories", encoded)
 
     def test_current_state_lists_all_active_event_waits_and_removes_terminal_ones(self) -> None:
         events = [

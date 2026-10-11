@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from backend.execution_payloads import execution_result_for_model
+from backend.execution_payloads import compact_execute_segment_result, execution_result_for_model
 
 
 REF = {"path": "events.jsonl", "event_type": "mcp_tool_result", "tool": "execution_status_summary", "call_event_id": 1}
@@ -45,3 +45,37 @@ def test_thermal_projection_keeps_last_hold_warning_and_one_capture_path():
 def test_failure_and_unknown_payloads_are_not_compacted():
     for payload in ({"ok": False, "error": "failed"}, {"ok": True, "outcome_unknown": True, "error": "lost"}):
         assert execution_result_for_model("execution_status_summary", payload, detail_ref=REF) is payload
+
+
+def test_execute_segment_projection_omits_repeated_snapshots_and_keeps_continuation_contract():
+    raw = {
+        "ok": True,
+        "action": "start_plan",
+        "background_wait_started": True,
+        "breakpoint_frame": 42,
+        "recommended_wait_seconds": 30,
+        "recommended_status_call": {"tool": "execution_wait_status", "arguments": {"wait_seconds": 30}},
+        "plan": {"plan_id": "p1", "frame_count": 100, "planning_success": True,
+                 "trajectories": {"7": {"path": [[i, i] for i in range(1000)]}}},
+        "initial_executor_status": {"current_frame": 0, "position": [1, 2]},
+        "execution_status": {"execution_id": "e1", "current_frame": 3, "total_frames": 100,
+                              "last_applied_frame": {"index": 2, "droplets": [{"id": 7, "position": [2, 3]}]}},
+        "wait_status": {"wait_id": "w1", "running": True,
+                        "executor_status": {"current_frame": 3, "position": [2, 3]}},
+        "execution_view": {"stage": {"x": 1}},
+        "droplets": {"droplets": [{"id": 7, "current_position": [2, 3]}]},
+        "next": "Wait once, then continue.",
+    }
+    result = compact_execute_segment_result(raw, detail_ref=REF)
+    encoded = __import__("json").dumps(result)
+    assert result["breakpoint_frame"] == 42
+    assert result["recommended_status_call"]["tool"] == "execution_wait_status"
+    assert result["execution_status"]["current_frame"] == 3
+    assert result["wait_status"] == {"wait_id": "w1", "running": True}
+    assert result["plan"] == {"plan_id": "p1", "frame_count": 100, "planning_success": True}
+    assert "initial_executor_status" not in result
+    assert "execution_view" not in result
+    assert "droplets" not in result
+    assert "trajectories" not in encoded
+    assert len(encoded) < 1_000
+    assert result["result_detail"] == REF
