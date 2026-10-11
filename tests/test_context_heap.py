@@ -185,6 +185,25 @@ class HeapTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    def test_active_goal_is_referenced_without_modifying_native_history(self):
+        from backend.heap_provider import project_heap_objectives
+        goal = 'Route six droplets and execute the frames.'
+        native = {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': 'Inspect before acting.', 'signature': 'opaque'},
+            {'type': 'tool_use', 'id': 'c1', 'name': 'read_state', 'input': {}},
+        ]}
+        items = [*text_wire('anthropic_messages', 'CURRENT_USER_REQUEST:\n' + goal),
+                 *text_wire('anthropic_messages', 'IMPORTED_HISTORICAL_EVIDENCE:\n' + json.dumps({
+                     'type': 'goal_set', 'objective': goal, 'revision': 2})), native]
+        original = deepcopy(items)
+        projected = project_heap_objectives(items, {'PENDING_OBJECTIVE': {
+            'status': 'active', 'objective': goal}})
+        self.assertNotIn(goal, json.dumps(projected))
+        self.assertIn('SYSTEM_ACTIVE_GOAL', json.dumps(projected))
+        self.assertEqual(projected[-1], native)
+        self.assertEqual(items, original)
+        self.assertEqual(project_heap_objectives(items, {}), original)
+
     async def test_long_replay_preserves_evidence_and_prefix_across_three_transports(self):
         for transport in ('responses', 'anthropic_messages', 'chat_completions'):
             with self.subTest(transport=transport):
@@ -540,17 +559,22 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Check evidence'}},
             {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'opaque-signature'}},
             {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'tool_use', 'id': 'c1', 'name': 'stop_plan', 'input': {}}},
-            {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}},
+            {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '{"frame_idx":2}'}},
             {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 20}},
             {'type': 'message_stop'},
         ]
         async def lines():
             for event in events:
                 yield 'data: ' + json.dumps(event)
+                yield ''
         result = await decode_anthropic_stream(lines())
         self.assertEqual(result['content'][0]['signature'], 'opaque-signature')
-        self.assertEqual(result['content'][1]['input'], {})
+        self.assertEqual(result['content'][1]['input'], {'frame_idx': 2})
         self.assertEqual(result['usage'], {'input_tokens': 10, 'cache_read_input_tokens': 30, 'output_tokens': 20})
+
+        events = [event for event in events if event.get('delta', {}).get('type') != 'signature_delta']
+        with self.assertRaisesRegex(RuntimeError, 'without its signature'):
+            await decode_anthropic_stream(lines())
 
     async def test_local_stream_reassembles_tool_args_reasoning_and_cache_usage(self):
         chunks = [

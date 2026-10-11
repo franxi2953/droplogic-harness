@@ -11,6 +11,7 @@ from typing import Any
 
 from .context_heap import BASE_TOOL_NAMES, CALL_TOOL, SEARCH_TOOL, HeapSession, resource_hash
 from .context_stack import build_context_stack, compact_json, token_estimate, without_cache_controls
+from .provider_streams import event_json, sse_events
 from .responses_contract import project_response_items, remap_response_hints, validate_response_items
 
 
@@ -160,6 +161,41 @@ def text_wire(transport, text):
     return [{'role': 'user', 'content': text}]
 
 
+def project_heap_objectives(items, state):
+    """Reference the active SYSTEM goal only in host-owned text envelopes.
+
+    Native reasoning, signatures, calls and tool results stay byte-for-byte
+    intact. Historical objectives that differ from the active goal stay visible.
+    """
+    from .ai_provider import active_goal_text
+    goal = active_goal_text(state)
+    if not goal:
+        return items
+    projected = deepcopy(items)
+    def project_text(text):
+        if text.startswith('CURRENT_USER_REQUEST:\n') and text.split('\n', 1)[1].strip() == goal:
+            return 'CONTINUE_ACTIVE_GOAL: See SYSTEM_ACTIVE_GOAL.'
+        prefix = 'IMPORTED_HISTORICAL_EVIDENCE:\n'
+        if text.startswith(prefix):
+            evidence = json.loads(text[len(prefix):])
+            if evidence.get('type') in {'goal_set', 'goal_updated'} and str(evidence.get('objective') or '').strip() == goal:
+                evidence.pop('objective')
+                evidence['objective_reference'] = 'SYSTEM_ACTIVE_GOAL'
+                return prefix + compact_json(evidence)
+        return text
+    for item in projected:
+        if item.get('role') != 'user':
+            continue
+        content = item.get('content')
+        if isinstance(content, str):
+            item['content'] = project_text(content)
+        elif isinstance(content, list):
+            for block in content:
+                if block.get('type') in {'text', 'input_text'}:
+                    block['text'] = project_text(block.get('text', ''))
+    return projected
+
+
 def stack_hints(payload, items, hints, transport):
     result = {}
     key = 'input' if transport == 'responses' else 'messages'
@@ -251,42 +287,56 @@ def add_cache_boundaries(payload, transport, stack, config):
 
 
 async def decode_anthropic_stream(lines):
-    data, blocks, complete = {}, {}, False
-    async for line in lines:
-        if not line.startswith('data:'):
-            continue
-        event = json.loads(line[5:].strip())
+    # OpenRouter emits standard Anthropic SSE events, but some responses omit
+    # content_block_stop frames.  Assemble SSE boundaries centrally while
+    # retaining the permissive completion semantics used by the HEAP path.
+    data, blocks, argument_parts, complete = {}, {}, {}, False
+    async for encoded in sse_events(lines):
+        if encoded == '[DONE]':
+            break
+        event = event_json(encoded)
         kind = event.get('type')
-        if kind == 'error':
-            raise RuntimeError('Claude stream error: ' + compact_json(event.get('error')))
         if kind == 'message_start':
-            data = deepcopy(event['message'])
+            data = deepcopy(event.get('message') or {})
             data['usage'] = deepcopy(data.get('usage') or {})
         elif kind == 'content_block_start':
-            block = deepcopy(event['content_block'])
-            if block.get('type') == 'tool_use':
-                block['_input_json'] = ''
-            blocks[event['index']] = block
+            block = deepcopy(event.get('content_block') or {})
+            index = event.get('index')
+            if isinstance(index, int):
+                blocks[index] = block
+                if block.get('type') == 'tool_use':
+                    argument_parts[index] = []
         elif kind == 'content_block_delta':
-            block = blocks[event['index']]
-            delta = event.get('delta', {})
+            index = event.get('index')
+            if not isinstance(index, int) or index not in blocks:
+                continue
+            delta = event.get('delta') or {}
             if delta.get('type') == 'input_json_delta':
-                block['_input_json'] = block.get('_input_json', '') + delta.get('partial_json', '')
+                argument_parts.setdefault(index, []).append(str(delta.get('partial_json') or ''))
             else:
+                block = blocks[index]
                 for field in ('text', 'thinking', 'signature'):
                     if field in delta:
-                        block[field] = block.get(field, '') + delta[field]
+                        block[field] = str(block.get(field) or '') + str(delta[field] or '')
+        elif kind == 'content_block_stop':
+            index = event.get('index')
+            if isinstance(index, int) and argument_parts.get(index):
+                raw = ''.join(argument_parts[index])
+                if raw:
+                    blocks[index]['input'] = json.loads(raw)
         elif kind == 'message_delta':
-            data.update(event.get('delta') or {})
-            data['usage'].update(event.get('usage') or {})
+            data.update(deepcopy(event.get('delta') or {}))
+            data['usage'].update(deepcopy(event.get('usage') or {}))
         elif kind == 'message_stop':
             complete = True
     if not complete:
         raise RuntimeError('Claude stream ended before message_stop; no tools were executed.')
+    for index, parts in argument_parts.items():
+        if parts:
+            blocks[index]['input'] = json.loads(''.join(parts))
     for block in blocks.values():
-        raw = block.pop('_input_json', '')
-        if raw:
-            block['input'] = json.loads(raw)
+        if block.get('type') == 'thinking' and not block.get('signature'):
+            raise RuntimeError('Claude thinking stream ended without its signature; no tools were executed.')
     data['content'] = [blocks[i] for i in sorted(blocks)]
     return data
 
@@ -441,6 +491,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         api_tools = request_tool_catalog(session, catalog, full_tools)
         api_system = session.system + (DGX_EAGER_TOOL_INSTRUCTIONS if full_tools else '')
         items, hints = session.context_items(lambda text: text_wire(transport, text))
+        items = project_heap_objectives(items, state)
         pending = state.get('PENDING_OBJECTIVE') if isinstance(state, dict) else {}
         objective_reference = None
         if isinstance(pending, dict) and pending.get('objective'):
@@ -619,7 +670,9 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         data = await infer(payload, hints)
         if data.get('status') in {'failed', 'incomplete', 'cancelled'} or data.get('stop_reason') in {'max_tokens', 'refusal'} or any(
                 choice.get('finish_reason') in {'length', 'content_filter'} for choice in data.get('choices', [])):
-            raise RuntimeError('Harness inference was incomplete or refused; no tools from this response were executed. The previous HEAP remains intact.')
+            reason = data.get('stop_reason') or data.get('status') or next(
+                (choice.get('finish_reason') for choice in data.get('choices', []) if choice.get('finish_reason')), 'unknown')
+            raise RuntimeError(f'Harness inference was incomplete or refused (provider stop reason: {reason}); no tools from this response were executed. The previous HEAP remains intact.')
         group = f't{session.turn}r{round_index}'
         if transport == 'responses':
             calls, text, thoughts = ap.extract_function_calls(data), ap.extract_response_text(data), []
