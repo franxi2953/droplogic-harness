@@ -37,7 +37,6 @@ from .context_builder import (
     unwrap_tool_result,
 )
 from .context_memory import CHECKPOINT_MEMORY_CHARS, CHECKPOINT_SUMMARY_REQUEST_CHARS, checkpoint_evidence_events, checkpoint_summary_chunks, fit_context_memory_summary
-from .context_transfer import redact_provider_opaque
 from .next_guides import parse_next_guides_text, strip_next_guides_metadata
 
 
@@ -2540,11 +2539,6 @@ class AiProvider:
     ) -> dict[str, Any]:
         from .prompt_cache import responses_session_headers
 
-        # Provider-owned encrypted reasoning cannot be replayed as curated
-        # context. Preserve readable summaries and causal tool records only.
-        if isinstance(payload.get("input"), list):
-            payload["input"] = redact_provider_opaque(payload["input"], "responses")
-
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
@@ -2722,8 +2716,6 @@ class AiProvider:
         self, payload: dict[str, Any], *, transport: str, on_retry=None,
         on_retry_compact=None, max_attempts=None,
     ) -> dict[str, Any]:
-        if transport == "anthropic_messages" and isinstance(payload.get("messages"), list):
-            payload["messages"] = redact_provider_opaque(payload["messages"], transport)
         headers = {"Authorization": f"Bearer {self.config.api_key}", "Content-Type": "application/json"}
         if transport == "anthropic_messages":
             headers["anthropic-version"] = "2023-06-01"

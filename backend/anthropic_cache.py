@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Any
-from .context_transfer import redact_provider_opaque
 from .transcript import exchange_groups
 
 
@@ -90,10 +89,7 @@ def cached_messages_payload(
         tool.pop("cache_control", None)
     if copied_tools and cache_enabled:
         copied_tools[-1]["cache_control"] = dict(control)
-    # Curated history must be portable across provider requests. Anthropic
-    # thinking signatures authenticate the original response and are not part
-    # of the evidence the next request needs.
-    messages = redact_provider_opaque(deepcopy(transcript), "anthropic_messages")
+    messages = deepcopy(transcript)
     for message in messages:
         if isinstance(message.get("content"), list):
             for block in message["content"]:
