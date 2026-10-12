@@ -25,6 +25,7 @@ from .anthropic_cache import (AnthropicTranscript, CACHE_POLICY, cache_usage_met
 from .config import AiConfig, active_ai_profile_public, ai_profiles_public, select_ai_profile
 from .context_builder import (
     build_authoritative_current_state,
+    current_state_for_model,
     build_historical_timeline,
     build_model_context,
     build_run_memory,
@@ -86,11 +87,11 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "The dashboard rebuilds CURRENT_STATE immediately before each model round from the latest live snapshot and run events; "
     "treat fields present there as the current observation and do not re-query them just to rediscover them. "
     "Query again only when a field is missing, marked degraded or stale, or a hardware action needs newer confirmation. "
-    "CURRENT_STATE_ESSENTIAL.HARDWARE contains observed module state, including matrix.value.voltage_status. "
-    "TIMELINE contains PLAN, EXECUTOR and DROPLETS with timestamped value wrappers. PLAN tasks use inclusive "
+    "CURRENT_STATE_ESSENTIAL.HARDWARE contains selected module state, including matrix.voltage_values. "
+    "TIMELINE contains PLAN, EXECUTOR and DROPLETS directly, without observation wrappers. PLAN tasks use inclusive "
     "zero-based frame ranges. total_frames is a count; planned_through is the last planned index. "
-    "executed_through and EXECUTOR.value.last_executed_frame identify the last confirmed applied frame; "
-    "null means none or unknown (see execution_cursor_known). pending_frames lists the unexecuted range when known. "
+    "EXECUTOR.last_executed_frame identifies the last confirmed applied frame; null means no confirmed cursor. "
+    "When known, frames after that cursor through planned_through remain unexecuted. tasks=null means the index is unknown. "
     "omitted_prefix omits only older task descriptions, never plan frames. Planning success, targets_reached "
     "and executor progress alone do not prove the plan's pending tail executed. "
     "Use HARDWARE, TIMELINE and LATEST_TOOL_RESULT before repeating a status query, but prefer a newer "
@@ -104,7 +105,9 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "not as proof that this run performed an action objective. If the user repeats an action goal in a new "
     "run, execute it again unless the user explicitly asked only to verify or continue the inherited work. "
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
-    "The TIMELINE.DROPLETS value includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
+    "ACTIVE_EVENT_WAITS is a list; matching future events resume the saved context, and [] means no continuation is armed. "
+    "state_error means live observation failed; confirm relevant state before hardware action. "
+    "The TIMELINE.DROPLETS includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
     "positions, targets, geometry, status, names, descriptions, parent IDs and verified state when supplied by MCP. "
     "In that field true means the last visual check found it, false means it did not, and null means unchecked or "
     "invalidated. Use that "
@@ -3613,7 +3616,7 @@ def current_state_message(
     conversation_turn: int | None = None,
     objective_reference: str | None = None,
 ) -> dict[str, Any]:
-    snapshot = deepcopy(current)
+    snapshot = deepcopy(current_state_for_model(current))
     # Turn identity remains in sessions, response context and tool-result
     # telemetry. It need not be repeated in the model's state snapshot.
     snapshot.pop("_dashboard_conversation", None)
@@ -3636,7 +3639,7 @@ def current_state_message(
     return {
         "role": role,
         "content": DASHBOARD_CURRENT_STATE_PREFIX
-        + json.dumps(snapshot, ensure_ascii=True, default=str),
+        + json.dumps(snapshot, ensure_ascii=True, default=str, separators=(",", ":")),
     }
 
 

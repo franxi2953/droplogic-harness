@@ -204,7 +204,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             {"id": "r3", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "turn one done"}]}]},
             {"id": "r4", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "turn two done"}]}]},
         ]
-        state = {"generation": 0, "PENDING_OBJECTIVE": {"status": "active"}}
+        state = {"generation": 0, "generated_at": 0, "PENDING_OBJECTIVE": {"status": "active"}}
 
         async def post(payload: dict, **_kwargs: object) -> dict:
             requests.append(deepcopy(payload))
@@ -212,6 +212,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
         async def tool(name: str, _arguments: dict) -> dict:
             state["generation"] += 1
+            state["generated_at"] = state["generation"]
             return {"ok": True, "tool": name, "generation": state["generation"]}
 
         provider._post_response = post  # type: ignore[method-assign]
@@ -229,12 +230,12 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 4)
         self.assertEqual(requests[1]["input"][:2], requests[0]["input"][:2])
         self.assertTrue(requests[1]["input"][-1]["content"].startswith("CURRENT_STATE ("))
-        self.assertIn('"generation": 1', requests[1]["input"][-1]["content"])
-        self.assertIn('"generation": 2', requests[2]["input"][-1]["content"])
+        self.assertEqual(state_snapshot(requests[1])["current_time"], 1)
+        self.assertEqual(state_snapshot(requests[2])["current_time"], 2)
         self.assertEqual(requests[2]["input"][:2], requests[0]["input"][:2])
         self.assertTrue(requests[2]["input"][-1]["content"].startswith("CURRENT_STATE ("))
         self.assertEqual(len({request["prompt_cache_key"] for request in requests}), 1)
-        self.assertEqual([state_snapshot(request)["generation"] for request in requests], [0, 1, 2, 2])
+        self.assertEqual([state_snapshot(request)["current_time"] for request in requests], [0, 1, 2, 2])
         first_turn_results = response_tool_results(requests[2])
         self.assertEqual([result["generation"] for result in first_turn_results], [1, 2])
         self.assertEqual(
@@ -258,7 +259,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_restart_restores_history_without_replaying_tools(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "responses-session.json"
-            state = {"generation": 0, "PENDING_OBJECTIVE": {"status": "active"}}
+            state = {"generation": 0, "generated_at": 0, "PENDING_OBJECTIVE": {"status": "active"}}
             first_requests: list[dict] = []
             first_replies = [
                 {
@@ -290,6 +291,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
 
             async def first_tool(_name: str, _arguments: dict) -> dict:
                 state["generation"] = 1
+                state["generated_at"] = 1
                 return {"ok": True, "generation": 1}
 
             options = {
@@ -354,7 +356,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["response_context"]["loaded_from_disk"])
             self.assertEqual(result["response_context"]["conversation_turn"], 2)
             request = second_requests[0]
-            self.assertEqual(state_snapshot(request)["generation"], 1)
+            self.assertEqual(state_snapshot(request)["current_time"], 1)
             self.assertIn("Inspect once", json.dumps(request["input"]))
             self.assertIn("Confirm prior inspection", json.dumps(request["input"]))
             self.assertEqual(response_tool_results(request)[0]["generation"], 1)

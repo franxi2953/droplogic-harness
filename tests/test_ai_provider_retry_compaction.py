@@ -625,7 +625,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
     def test_chat_compaction_protects_replaceable_current_state_not_frozen_history(self) -> None:
         current = {
             "section": "CURRENT_STATE",
-            "facts": {"system_loaded": {"value": True, "observed_at": "2026-09-13T13:57:24+00:00"}},
+            "CURRENT_STATE_ESSENTIAL": {"facts": {"system_loaded": {"value": True, "observed_at": "2026-09-13T13:57:24+00:00"}}},
         }
         history = {
             "section": "HISTORICAL_TIMELINE",
@@ -669,7 +669,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
         current_payload = json.loads(messages[-1]["content"].split("\n", 1)[1])
 
         self.assertGreater(removed, 0)
-        self.assertIs(current_payload["facts"]["system_loaded"]["value"], True)
+        self.assertIs(current_payload["CURRENT_STATE_ESSENTIAL"]["HARDWARE"]["system"]["loaded"], True)
         self.assertIn("continue the protocol", encoded)
         self.assertNotIn('"system_loaded": false', encoded)
         self.assertEqual(messages[-2]["tool_call_id"], "call_19")

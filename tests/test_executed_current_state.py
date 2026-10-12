@@ -118,7 +118,9 @@ class HeapAppliedStateTest(unittest.IsolatedAsyncioTestCase):
                 response_session_path=Path(directory) / "session.json",
                 current_state_provider=lambda: deepcopy(state))
         wire = json.dumps(requests[0]["input"][-1])
-        assert "applied_plan_prediction_not_camera_detection" in wire
+        assert "applied_plan_prediction_not_camera_detection" not in wire
+        assert "inventory_available" not in wire
+        assert "observed_at" not in wire
         assert "executed_position" in wire
         assert "planned_target" in wire
         assert "last_verification" in wire

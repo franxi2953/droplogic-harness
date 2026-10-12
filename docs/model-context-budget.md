@@ -118,3 +118,13 @@ older task descriptions are represented by `omitted_prefix`. Large droplet regis
 keep compact rows and explicitly list any IDs whose rows did not fit, so an
 agent can request only those records. Reloading or clearing the system
 invalidates the saved status readouts.
+
+## Current-state wire selection
+
+The model receives an explicit operational projection of the reconciled state,
+not each internal field. One `current_time` replaces per-section `observed_at`
+wrappers. Healthy observation metadata, duplicate voltage representations,
+inventory flags/counts/budgets and the plan's duplicate executor cursor are omitted.
+Interpretation of frame ranges, null inventories/cursors and event waits belongs
+in permanent cached instructions. Actual failures remain visible. Raw observations,
+logs, telemetry and compaction behavior are unchanged.

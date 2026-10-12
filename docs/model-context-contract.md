@@ -18,83 +18,86 @@ current state block is kept at the end of the model input so changing droplet
 positions and statuses supersede older snapshots.
 
 1. `CURRENT_STATE_ESSENTIAL`
-   - Fresh MCP/runtime health and loaded-system facts.
-   - A lifecycle invariant stating whether initialization already completed.
-   - `HARDWARE`: observed module state, matching the State panel: system,
-     stage, matrix, microscope, camera, light, temperature, visualizers and queues
-     when available.
-   - `TIMELINE`: `PLAN`, `EXECUTOR`, `DROPLETS` and any observed routine/wait
-     state. Each section retains `observed_at`, `source`, `value` and applicable
-     `work_scope` provenance. `DROPLETS.value` includes a refreshed `active_droplets` inventory
-     with IDs, origin/top-left positions, targets, compact geometry, status,
-     names, descriptions, parent IDs, and `verified` state when MCP supplies
-     them. `verified` is `true` when the latest visual check found the droplet,
-     `false` when it did not, and `null` when unchecked or invalidated. Historical or
-     omitted records remain available through `droplets_summary` or
-     `droplet_info`.
+   - `HARDWARE` contains selected operational module values, directly, without
+     `value` wrappers, repeated timestamps, sources or internal availability flags.
+     System health/load state appears once in `HARDWARE.system`.
+   - `TIMELINE` contains the plan index, executor cursor and active droplets.
+     `work_scope` preserves the distinction between inherited state, a reset and
+     actual actions in this run.
+   - `current_time` is the single snapshot timestamp. A failed live observation
+     adds `state_error`; healthy observation metadata is omitted.
 2. `COMPLETED_STEPS`
-   - A bounded chronological ledger of successful, meaningful tool calls in the
-     current harness run.
-   - Each entry contains its timestamp, tool name, compact arguments, compact
-     outcome. Arguments and outcomes have small bounded projections, not nested
-     runtime snapshots or copies of the model's reasoning.
-   - Tool results are evidence; a successful planning call is not proof of execution.
+   - Legacy transports keep a count and last tool name only. HEAP transports omit
+     it because successful calls and results already live in the transcript.
 3. `PENDING_OBJECTIVE`
-   - The active harness goal, or the current user request when no goal exists.
-   - The goal remains the completion criterion until the harness records it as
-     complete or clears it.
-   - The full active text is sent once in the `SYSTEM` `ACTIVE_GOAL` slot (or
-     `CURRENT_USER_REQUEST` for a one-off request); `PENDING_OBJECTIVE` carries
-     `objective_reference` instead of a second full copy. A `goal_updated` event
-     replaces that SYSTEM slot on the next request and remains as historical
-     evidence.
-   - Goals are limited by `ai.goal_max_chars` (6,000 by default). At run start,
-     the measured tokens of the initial goal are added to `ai.system_token_limit`
-     and that SYSTEM budget remains fixed for the HEAP session.
-4. `LATEST_TOOL_RESULT`
-   - The latest causal result, including exact error/retry fields such as
-     `required_next_tool` and `recommended_status_call`.
-5. `HISTORICAL_TIMELINE`
-   - Timestamped past events for causality and audit.
-   - Historical state never overrides `CURRENT_STATE_ESSENTIAL`.
+   - The active goal or one-off request, with its status and a reference to the
+     complete objective in `SYSTEM_ACTIVE_GOAL` or `CURRENT_USER_REQUEST`.
+   - Goal text is not duplicated in the state. Goals are limited by
+     `ai.goal_max_chars` (6,000 by default); initial goal tokens are added to the
+     fixed SYSTEM budget at run start.
+4. `ACTIVE_EVENT_WAITS`
+   - A list of pending subscriptions with event types, nonempty filters/conditions,
+     continuation instruction and expiry. Repeated waits include remaining triggers.
+     `[]` means no automatic continuation is armed.
+   - Interpretation belongs in permanent Harness instructions; count, listening
+     timestamps and explanatory semantics are not repeated in every snapshot.
+5. `LATEST_TOOL_RESULT`
+   - Legacy transports keep the last tool/status, plus failure diagnostics when
+     needed. HEAP transports omit it; each full paired result exists once in the HEAP.
+
+## Selected model state and internal observations
+
+The internal schema-5 state retains timestamps, sources, availability and cursor
+flags to reconcile observations, reject older data and distinguish unknown from
+empty. `current_state_for_model` explicitly selects the facts sent to the model.
+It does not alter raw MCP state, event logs, tool results, compaction or UI state.
+All provider wire formats use the same selection through `current_state_message`.
+
+Matrix voltage keeps the measured `voltage_values` once, rather than duplicating
+`voltage`, `state_voltage`, count, display and equality flags. A failed query is
+represented by null values plus `voltage_error`; a configured-only fallback uses
+`configured_voltage`, so configuration cannot masquerade as a measurement.
+Dimensions use `shape` once. Imaging field aliases become one channel, exposure
+and gain. Queues keep the total pending count and actual worker errors, without
+repeating each healthy idle queue. Stage motion configuration and healthy runtime
+flags remain available through targeted tools when needed.
+
+BoxMini's cached `temperature.current=-1` and `target=-1` are unset defaults and
+become null; an actual measured current value remains intact. This rule is scoped
+to BoxMini, not every temperature controller.
 
 ## Plan and execution boundaries
 
-`CURRENT_STATE` schema 5 replaces `CURRENT_STATE_ESSENTIAL.machine` with
-`HARDWARE` and `TIMELINE`. The underlying hardware state, MCP replies and
-append-only event log keep their existing formats.
+`TIMELINE.PLAN.tasks` is a deterministic index from existing event/action metadata.
+It retains the last 15 complete tasks without a character cap reducing that count.
+Each has `action`, inclusive zero-based `frames=[start,end]` and any droplet IDs.
+`omitted_prefix` omits older descriptions, never actual plan frames. Unknown
+upstream omitted ranges remain null. `tasks=null` means no index was supplied;
+`tasks=[]` means a supplied index has no tasks. No `task_index_available` flag is
+sent to the model.
 
-`TIMELINE.PLAN.value` contains a deterministic index read from existing plan
-events/actions, including compact `recent_events` when that is all MCP provides.
-It retains the last 15 complete task entries, without a separate character cap
-that would reduce that count. Each task has `action`, an inclusive `[start,end]`
-frame range and any droplet IDs. Geometry and trajectories are not copied.
-`omitted_prefix` records the range and count of older omitted tasks; it removes
-only descriptions from the snapshot, never actual plan frames. If an upstream
-status tool omitted events without their ranges, `omitted_prefix.frames` is
-`null`. `task_index_available=false` means the metadata was not supplied;
-an empty list with that flag is not proof of an empty plan.
+`total_frames` is a count; `planned_through` is the last planned index.
+`EXECUTOR.last_executed_frame` is the only execution cursor in the wire snapshot,
+or null without a confirmed cursor. Internal applied-frame evidence takes priority
+over legacy counts; progress, `current_frame` and last attempted frames never
+prove application. Mismatching plan IDs invalidate the cursor.
 
-Frame indices start at zero. `total_frames` is a count and `planned_through` is
-the last planned index (`null` for zero frames). `EXECUTOR.value.last_executed_frame`
-and `PLAN.value.executed_through` identify the last applied frame. Applied-frame
-metadata takes precedence over legacy `frames_executed` counts; `current_frame`,
-`last_frame` and progress are never treated as proof of application. A null
-cursor with `execution_cursor_known=true` means no frame has been applied;
-with false it is unknown. Known mismatching plan IDs invalidate the cursor
-for the current plan.
+For an 11-frame plan with last applied index 9, `planned_through=10` and
+`EXECUTOR.last_executed_frame=9` show that frame 10 remains pending. There is no
+second cursor or `execution_cursor_known` flag in PLAN, nor repeated pending range.
+The permanent instructions explain this and warn that a null cursor does not prove
+completion, planning success does not prove execution, and old progress can refer
+to an earlier segment.
 
-`pending_frames` is the inclusive pending range, `[]` when none remain, or
-`null` when the cursor or total frame count is unknown. For example, a plan of
-11 frames whose last applied frame is 9 has `planned_through=10`,
-`executed_through=9`, and `pending_frames=[10,10]`. A 100% executor progress value
-for an earlier segment does not prove that newly appended frames executed.
-Likewise, `planning_success` and `targets_reached` describe intent, not physical
-execution. The permanent Harness instructions explain these semantics to the model.
+`DROPLETS.active_droplets=null` means unavailable; [] means known empty. Records
+retain identity, meaningful geometry, applied/registered positions and planned
+targets, without duplicate active ID lists, inventory counts or budgets. Missing
+rows are identified by `missing_ids`. Applied positions predict plan execution,
+not camera detection. Compact last verification retains its position/frame and
+whether it was simulated; the permanent guide explains its scope.
 
-`_dashboard_conversation` is omitted from model snapshots. Turn identity remains
-in sessions, tool-result temporal annotations, telemetry and response context;
-state supersession remains part of the permanent instructions.
+`_dashboard_conversation` is omitted from the model snapshot. Turn identity and
+observation timestamps stay in sessions, telemetry, paired tool results and logs.
 
 ## Long-term memory
 
@@ -111,8 +114,7 @@ sparingly, with revision checks for updates and deletion.
 
 The DGX gateway may return a descriptive title and one-sentence round summary.
 That text remains in the original reasoning events and transcript, not copied into
-every `COMPLETED_STEPS` entry. The current-state ledger contains only timestamped,
-confirmed calls with bounded arguments/outcomes. This avoids carrying pre-action
+the state. Confirmed calls and their outcomes remain in the HEAP and event log. This avoids carrying pre-action
 reasoning and obsolete machine descriptions into the authoritative state block.
 
 There is no separate unbounded gateway memory in the harness. The full event
@@ -158,61 +160,34 @@ active. Model requests, captures, usage and retry attempts remain recorded.
 
 ```json
 {
+  "current_time": "2026-10-12T16:00:00Z",
   "CURRENT_STATE_ESSENTIAL": {
-    "facts": {
-      "system_loaded": {"value": true, "observed_at": "..."}
-    },
-    "lifecycle": {
-      "initialization_completed": true,
-      "initialization_tool": "load_system",
-      "matrix_reset_confirmed": true,
-      "do_not_repeat_initialization": true
-    },
     "HARDWARE": {
-      "stage": {"value": {"position": {"X": 1200, "Y": 800}}},
-      "matrix": {"value": {"voltage_status": {"display": "90 V"}}}
+      "system": {"mcp_running": true, "loaded": true, "name": "boxmini",
+                 "initialized_in_current_run": true, "matrix_reset_confirmed": true},
+      "stage": {"position": {"X": 1200, "Y": 800}},
+      "matrix": {"shape": [128, 128], "active_count": 4, "voltage_values": [60, 56, 0]},
+      "temperature": {"current": 29.54, "target": null}
     },
     "TIMELINE": {
-      "EXECUTOR": {"value": {"last_executed_frame": 499, "frames_executed": 500,
-                              "execution_cursor_known": true}},
-      "PLAN": {"value": {
-        "frame_index_base": 0, "ranges_are_inclusive": true,
-        "total_frames": 755, "planned_through": 754, "executed_through": 499,
-        "execution_cursor_known": true, "pending_frames": [500, 754],
-        "task_index_available": true,
+      "paused": false,
+      "EXECUTOR": {"is_executing": false, "last_executed_frame": 499, "work_scope": "current_run"},
+      "PLAN": {
+        "total_frames": 755, "planned_through": 754,
         "tasks": [{"action": "move", "frames": [500, 754], "droplet_ids": [5]}],
-        "omitted_prefix": {"frames": [0, 499], "task_count": 15}
-      }},
-      "DROPLETS": {"value": {
-        "active_droplet_ids": [5, 6, 7, 9, 10],
-        "active_droplets": [
-          {"id": 5, "top_left_corner": [60, 60], "shape_dimensions": [2, 2],
-           "shape_cell_count": 4, "name": "template", "parent_ids": []}
-        ],
-        "inventory_complete": true
-      }}
+        "omitted_prefix": {"frames": [0, 499], "task_count": 15},
+        "work_scope": "current_run"
+      },
+      "DROPLETS": {
+        "active_droplets": [{"id": 5, "executed_position": [60, 60],
+                             "planned_target": [60, 80], "shape_dimensions": [2, 2], "name": "template"}],
+        "work_scope": "current_run"
+      }
     }
   },
-  "COMPLETED_STEPS": {
-    "steps": [
-      {
-        "tool": "load_system",
-        "ok": true,
-        "observed_at": "...",
-        "arguments": {"system": "boxmini", "reset_matrix": true},
-        "outcome": {"ok": true}
-      }
-    ]
-  },
-  "PENDING_OBJECTIVE": {
-    "status": "active",
-    "objective_reference": "ACTIVE_GOAL"
-  },
-  "LATEST_TOOL_RESULT": {
-    "tool": "execution_wait_status",
-    "ok": true,
-    "result": {"completed": true, "current_frame": 500}
-  }
+  "PENDING_OBJECTIVE": {"status": "active", "objective_reference": "SYSTEM_ACTIVE_GOAL"},
+  "RUN_CONTEXT": {"execution_mode": "new_run_continuation", "completed_execution_in_current_run": true},
+  "ACTIVE_EVENT_WAITS": []
 }
 ```
 

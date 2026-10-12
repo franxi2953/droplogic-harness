@@ -505,6 +505,217 @@ def build_authoritative_current_state(
     }
 
 
+def current_state_for_model(current: dict[str, Any]) -> dict[str, Any]:
+    """Select operational facts for the wire; retain rich observations internally.
+
+    Timestamps, provenance and availability flags are used while reconciling
+    observations. They are not a useful second copy of each fact in the prompt.
+    This is an explicit projection, not a recursive dump with a denylist.
+    """
+    def pick(value: dict[str, Any], *keys: str) -> dict[str, Any]:
+        return {key: value[key] for key in keys if key in value}
+
+    def alias(value: dict[str, Any], *keys: str) -> Any:
+        return next((value[key] for key in keys if value.get(key) is not None), None)
+
+    def section_value(section: Any) -> dict[str, Any]:
+        if not isinstance(section, dict):
+            return {}
+        value = section.get("value", section)
+        return value if isinstance(value, dict) else {}
+
+    essential = current.get("CURRENT_STATE_ESSENTIAL") or {}
+    facts = {key: value.get("value")
+             for key, value in (essential.get("facts") or {}).items() if isinstance(value, dict)}
+    lifecycle = essential.get("lifecycle") or {}
+    hardware: dict[str, Any] = {}
+    observed_hardware = essential.get("HARDWARE") or essential.get("machine") or {}
+    system = section_value(observed_hardware.get("system"))
+    system_name = facts.get("loaded_system") or system.get("system") or system.get("name")
+    system_state = {"mcp_running": facts.get("mcp_running"),
+                    "loaded": facts.get("system_loaded", system.get("loaded")),
+                    "name": system_name}
+    system_state.update(pick(lifecycle, "initialized_in_current_run", "matrix_reset_confirmed"))
+    if system.get("last_error"):
+        error = system["last_error"]
+        system_state["error"] = pick(error, "type", "message") if isinstance(error, dict) else str(error)
+    hardware["system"] = system_state
+
+    for name, section in observed_hardware.items():
+        value = section_value(section)
+        if name == "stage":
+            row = pick(value, "position", "homed", "connected", "error")
+            moving = alias(value, "is_moving", "moving")
+            if moving is not None:
+                row["moving"] = moving
+        elif name == "matrix":
+            row = pick(value, "active_count")
+            shape = value.get("shape")
+            if shape is None and isinstance(value.get("rows"), int) and isinstance(value.get("columns"), int):
+                shape = [value["rows"], value["columns"]]
+            if shape is not None:
+                row["shape"] = shape
+            voltage = value.get("voltage_status") or {}
+            if voltage:
+                row["voltage_values"] = (alias(voltage, "values", "voltage")
+                                         if voltage.get("ok") is not False else None)
+                if voltage.get("error") or voltage.get("ok") is False:
+                    row["voltage_error"] = voltage.get("error") or "Voltage query failed"
+            elif "voltage" in value:
+                row["configured_voltage"] = value["voltage"]
+        elif name in {"microscope", "camera"}:
+            row = pick(value, "auto_exposure", "connected", "error")
+            for target, aliases in (("channel", ("current_channel", "channel")),
+                                    ("exposure_time", ("exposure_time", "ExposureTime", "exposure")),
+                                    ("gain", ("gain", "analog_gain", "AnalogGain"))):
+                found = alias(value, *aliases)
+                if found is not None:
+                    row[target] = found
+        elif name == "light":
+            row = pick(value, "error")
+            for target, aliases in (("on", ("light_on", "enabled", "on")),
+                                    ("coaxial_intensity", ("coaxial_intensity", "coaxial", "coaxial_light")),
+                                    ("ring_intensity", ("ring_intensity", "ring", "ring_light"))):
+                found = alias(value, *aliases)
+                if found is not None:
+                    row[target] = found
+        elif name == "temperature":
+            row = pick(value, "status", "running", "error")
+            for target, aliases in (("current", ("current", "current_temperature")),
+                                    ("target", ("target", "target_temperature"))):
+                found = alias(value, *aliases)
+                # BoxMini's cached -1 is the uninitialized/unset sentinel,
+                # not a sensor observation or a requested cooling setpoint.
+                if str(system_name).lower() == "boxmini" and found == -1:
+                    found = None
+                row[target] = found
+        elif name == "visualizers":
+            row = {}
+            for visualizer, status in value.items():
+                if not isinstance(status, dict):
+                    continue
+                item = pick(status, "source")
+                item["running"] = status.get("is_running")
+                error = alias(status, "last_display_error", "last_exit_reason")
+                if error:
+                    item["error"] = error
+                row[visualizer] = item
+        elif name == "queues":
+            row = pick(value, "error")
+            pending = alias(value, "pending_commands", "pending_count")
+            if pending is not None:
+                row["pending_commands"] = pending
+            problems = {}
+            for queue, status in (value.get("queues") or {}).items():
+                if not isinstance(status, dict):
+                    continue
+                issue = {}
+                if status.get("worker_alive") is False:
+                    issue["worker_alive"] = False
+                if status.get("last_error"):
+                    issue["error"] = status["last_error"]
+                if issue:
+                    problems[queue] = issue
+            if problems:
+                row["errors"] = problems
+        else:
+            continue
+        if row:
+            hardware[name] = row
+
+    timeline: dict[str, Any] = {}
+    observed_timeline = essential.get("TIMELINE") or {}
+    if "timeline_paused" in facts:
+        timeline["paused"] = facts["timeline_paused"]
+    plan = section_value(observed_timeline.get("PLAN"))
+    for name, section in observed_timeline.items():
+        value = section_value(section)
+        if name == "PLAN":
+            row = pick(value, "total_frames", "planned_through", "omitted_prefix")
+            row["tasks"] = value.get("tasks") if value.get("task_index_available") is not False else None
+            if value.get("planning_success") is False:
+                row["planning_error"] = "Planning failed; inspect the tool result"
+            unreached = (value.get("targets_reached") or {}).get("unreached_ids")
+            if unreached:
+                row["unreached_ids"] = unreached
+        elif name == "EXECUTOR":
+            row = pick(value, "is_executing", "frame_delay", "stage_tracking_mode", "verify_positions")
+            row["last_executed_frame"] = (value.get("last_executed_frame")
+                                          if plan.get("execution_cursor_matches_plan") is not False else None)
+            if value.get("breakpoint_reached"):
+                row["breakpoint_reached"] = True
+            last = value.get("last_frame") or {}
+            if last.get("error"):
+                row["error"] = last["error"]
+                row["failed_frame"] = last.get("index", last.get("frame_index"))
+        elif name == "DROPLETS":
+            rows = []
+            for droplet in value.get("active_droplets") or []:
+                item = pick(droplet, "id", "name", "executed_position", "registered_position", "planned_target",
+                            "shape_dimensions", "shape", "vital_space", "verified_at_executed_position")
+                if droplet.get("planned_active") is False:
+                    item["planned_active"] = False
+                if droplet.get("parent_ids"):
+                    item["parent_ids"] = droplet["parent_ids"]
+                if "shape" not in item and "shape_dimensions" not in item and "shape_cell_count" in droplet:
+                    item["shape_cell_count"] = droplet["shape_cell_count"]
+                verification = droplet.get("last_verification")
+                if isinstance(verification, dict):
+                    item["last_verification"] = pick(verification, "result", "position", "frame_index", "simulated")
+                rows.append(item)
+            row = {"active_droplets": None if value.get("inventory_available") is False else rows}
+            missing = value.get("inventory_omitted_ids")
+            if missing:
+                row["missing_ids"] = missing
+        elif name in {"ROUTINE", "TEMPERATURE_ROUTINE", "EXECUTION_WAIT"}:
+            row = pick(value, "job_id", "operation_id", "status", "running", "completed", "ok",
+                       "current_step", "total_steps", "target", "current_temperature", "error",
+                       "recommended_wait_seconds", "recommended_status_call")
+        else:
+            continue
+        if section.get("work_scope"):
+            row["work_scope"] = section["work_scope"]
+        timeline[name] = row
+
+    snapshot: dict[str, Any] = {"current_time": current.get("generated_at"),
+                              "CURRENT_STATE_ESSENTIAL": {"HARDWARE": hardware, "TIMELINE": timeline}}
+    # Healthy observation metadata is redundant. A degraded readout is a
+    # necessary exception: older values must not look freshly confirmed.
+    live = essential.get("live_observation") or {}
+    if live.get("degraded"):
+        snapshot["state_error"] = live.get("error") or "Live observation unavailable; confirm required state"
+    steps = current.get("COMPLETED_STEPS") or {}
+    if steps:
+        snapshot["COMPLETED_STEPS"] = {"count": steps.get("count", 0)}
+        last = steps.get("last") or {}
+        if last.get("tool"):
+            snapshot["COMPLETED_STEPS"]["last_tool"] = last["tool"]
+    pending = current.get("PENDING_OBJECTIVE")
+    if isinstance(pending, dict):
+        snapshot["PENDING_OBJECTIVE"] = pick(pending, "status", "objective", "objective_reference")
+    run = current.get("RUN_CONTEXT") or {}
+    if run:
+        snapshot["RUN_CONTEXT"] = pick(run, "execution_mode", "completed_execution_in_current_run")
+    waits = []
+    for wait in (current.get("ACTIVE_EVENT_WAITS") or {}).get("waits") or []:
+        item = pick(wait, "subscription_id", "event_types", "instruction", "expires_at")
+        for key in ("filter", "conditions"):
+            if wait.get(key):
+                item[key] = wait[key]
+        if wait.get("once") is False:
+            item["remaining_triggers"] = max(0, int(wait.get("max_triggers") or 1) - int(wait.get("trigger_count") or 0))
+        waits.append(item)
+    snapshot["ACTIVE_EVENT_WAITS"] = waits
+    latest = current.get("LATEST_TOOL_RESULT") or {}
+    if latest:
+        snapshot["LATEST_TOOL_RESULT"] = pick(latest, "tool", "ok", "error")
+        # Full successful output already lives in the paired HEAP exchange.
+        # Preserve failure details so required recovery is still explicit.
+        if latest.get("ok") is False:
+            snapshot["LATEST_TOOL_RESULT"].update(pick(latest, "arguments", "result"))
+    return snapshot
+
+
 def current_run_work_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Attribute work to actions in this run, never to refreshed status reads."""
     scope = {name: "inherited_or_unattributed" for name in ("plan", "executor", "droplets")}
