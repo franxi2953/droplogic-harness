@@ -16,7 +16,7 @@ from backend.ai_provider import (AiProvider, conversation_update_message, histor
 from backend.config import AiConfig
 
 
-def state_turn(payload: dict) -> int:
+def state_snapshot(payload: dict) -> dict:
     items = payload.get("input") or payload.get("messages") or []
     texts: list[str] = []
     for item in items:
@@ -31,7 +31,8 @@ def state_turn(payload: dict) -> int:
             )
     state = next(text for text in reversed(texts) if text.startswith("CURRENT_STATE ("))
     document = json.loads(state.split("\n", 1)[1])
-    return int(document["_dashboard_conversation"]["conversation_turn"])
+    assert "_dashboard_conversation" not in document
+    return document
 
 
 def response_tool_results(payload: dict) -> list[dict]:
@@ -233,7 +234,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[2]["input"][:2], requests[0]["input"][:2])
         self.assertTrue(requests[2]["input"][-1]["content"].startswith("CURRENT_STATE ("))
         self.assertEqual(len({request["prompt_cache_key"] for request in requests}), 1)
-        self.assertEqual([state_turn(request) for request in requests], [1, 1, 1, 2])
+        self.assertEqual([state_snapshot(request)["generation"] for request in requests], [0, 1, 2, 2])
         first_turn_results = response_tool_results(requests[2])
         self.assertEqual([result["generation"] for result in first_turn_results], [1, 2])
         self.assertEqual(
@@ -353,7 +354,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["response_context"]["loaded_from_disk"])
             self.assertEqual(result["response_context"]["conversation_turn"], 2)
             request = second_requests[0]
-            self.assertEqual(state_turn(request), 2)
+            self.assertEqual(state_snapshot(request)["generation"], 1)
             self.assertIn("Inspect once", json.dumps(request["input"]))
             self.assertIn("Confirm prior inspection", json.dumps(request["input"]))
             self.assertEqual(response_tool_results(request)[0]["generation"], 1)
@@ -406,7 +407,7 @@ class ProviderConversationContractTests(unittest.IsolatedAsyncioTestCase):
         stable = [claude_stable_messages(request) for request in requests[:3]]
         self.assertEqual(stable[1][: len(stable[0])], stable[0])
         self.assertEqual(stable[2][: len(stable[1])], stable[1])
-        self.assertEqual([state_turn(request) for request in requests], [1, 1, 1, 2])
+        self.assertEqual([state_snapshot(request)["generation"] for request in requests], [0, 1, 2, 2])
         first_turn_results = claude_tool_results(requests[2])
         self.assertEqual([result["generation"] for result in first_turn_results], [1, 2])
         self.assertEqual(

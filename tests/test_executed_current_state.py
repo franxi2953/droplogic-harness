@@ -38,7 +38,7 @@ def event(tool, result, timestamp="2026-10-09T07:00:00Z"):
 
 
 def inventory(state):
-    return state["CURRENT_STATE_ESSENTIAL"]["machine"]["droplets"]["value"]
+    return state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["DROPLETS"]["value"]
 
 
 def test_live_snapshot_selects_applied_ingredients_over_future_registry():
@@ -86,7 +86,7 @@ def test_scene_list_is_an_applied_inventory_only_with_applied_frame_source():
     assert inventory(state)["active_droplets"][0]["executed_position"] == [10, 11]
     scene["frame"]["source"] = "current_plan"
     state = build_authoritative_current_state([event("execution_scene", scene)])
-    assert "droplets" not in state["CURRENT_STATE_ESSENTIAL"]["machine"]
+    assert "DROPLETS" not in state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
 
 
 def test_reset_discards_old_executed_inventory():
@@ -94,7 +94,7 @@ def test_reset_discards_old_executed_inventory():
         event("execution_status_summary", runtime_state()),
         event("clear_droplet_state", {"ok": True}, "2026-10-09T07:00:01Z"),
     ])
-    assert "droplets" not in state["CURRENT_STATE_ESSENTIAL"]["machine"]
+    assert "DROPLETS" not in state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
 
 
 class HeapAppliedStateTest(unittest.IsolatedAsyncioTestCase):

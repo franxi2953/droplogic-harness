@@ -18,6 +18,22 @@ MAX_STRING_CHARS = 2_000
 MAX_COLLECTION_ITEMS = 12
 MAX_ACTIVE_DROPLETS_IN_STATE = 128
 MAX_ACTIVE_DROPLET_STATE_CHARS = 40_000
+MAX_PLAN_TASKS_IN_STATE = 15
+CURRENT_STATE_SECTION_NAMES = {
+    "system": ("system",),
+    "stage": ("xy_stage", "stage"),
+    "matrix": ("electrode_matrix", "matrix"),
+    "microscope": ("microscope_settings", "microscope"),
+    "camera": ("camera_settings", "camera"),
+    "light": ("light_settings", "light"),
+    "temperature": ("temperature",),
+    "visualizers": ("visualizers",),
+    "queues": ("queue_summary",),
+    "plan": ("plan",),
+    "executor": ("executor", "executor_status", "execution_status"),
+    "droplets": ("droplets",),
+    "routine": ("routine",),
+}
 STATE_SNAPSHOT_TOOLS = {
     "runtime_status",
     "health_check",
@@ -167,11 +183,46 @@ def build_authoritative_current_state(
             str(existing.get("observed_at") or "")
         ):
             return
+        # Sparse status refreshes can omit event metadata without changing the
+        # plan. Preserve only an equally sized, compatible plan's task index;
+        # mutations/reset and changed frame counts must supply new evidence.
+        if name == "plan" and existing:
+            previous = existing["value"]
+            same_plan = (
+                projected.get("total_frames") is not None
+                and projected.get("total_frames") == previous.get("total_frames")
+                and not (projected.get("plan_id") is not None and previous.get("plan_id") is not None
+                         and projected["plan_id"] != previous["plan_id"])
+                and not (projected.get("event_count") is not None and previous.get("event_count") is not None
+                         and projected["event_count"] != previous["event_count"])
+            )
+            partial_matches = (
+                bool(projected.get("tasks")) and value.get("events_omitted", 0) > 0
+                and projected["tasks"] == previous.get("tasks", [])[-len(projected["tasks"]):]
+            )
+            if same_plan and (not projected.get("task_index_available") or partial_matches) and (
+                event.get("tool") in STATE_SNAPSHOT_TOOLS or source.startswith("dashboard_live_snapshot")
+            ):
+                for key in ("tasks", "task_index_available", "omitted_prefix"):
+                    if key in previous:
+                        projected[key] = previous[key]
         state_sections[name] = {
             "observed_at": candidate_at,
             "source": source,
             "value": projected,
         }
+
+    def capture_sections(root: Any, event: dict[str, Any], source: str) -> None:
+        for name, aliases in CURRENT_STATE_SECTION_NAMES.items():
+            for alias in aliases:
+                section = find_named_mapping(root, alias)
+                if section is not None:
+                    # A scene's sparse matrix rendering must not replace the
+                    # actual module readout (especially voltage) from State.
+                    if name == "matrix" and alias == "matrix" and source.startswith("dashboard_live_snapshot") and name in state_sections:
+                        continue
+                    set_section(name, section, event, source)
+                    break
 
     def capture_executed_inventory(root: Any, event: dict[str, Any], source: str) -> None:
         nonlocal executed_inventory
@@ -256,7 +307,10 @@ def build_authoritative_current_state(
             continue
         if tool in {"load_system", "restart_system", "close_system", "clear_droplet_state"}:
             executed_inventory = None
-            state_sections.pop("droplets", None)
+            for name in ("droplets", "plan", "executor"):
+                state_sections.pop(name, None)
+        elif tool in {"clear_plan", "reset_plan"}:
+            state_sections.pop("plan", None)
         # A successful MCP round-trip is direct evidence that the MCP process
         # was reachable at this timestamp, regardless of which tool ran.
         set_fact("mcp_running", True, event, f"successful_tool:{tool}")
@@ -291,13 +345,14 @@ def build_authoritative_current_state(
         if tool in {"timeline_status", "execution_status_summary", "execution_scene"}:
             set_fact("timeline_paused", recursive_field(result, "paused"), event, f"status_tool:{tool}")
 
-        for section_name in ("system", "executor", "plan", "droplets", "visualizers", "temperature", "routine"):
-            section_value = find_named_mapping(result, section_name)
-            if section_value is not None:
-                set_section(section_name, section_value, event, f"successful_tool:{tool}")
-        matrix_state = find_named_mapping(result, "electrode_matrix")
-        if matrix_state is not None:
-            set_section("matrix", matrix_state, event, f"successful_tool:{tool}")
+        capture_sections(result, event, f"successful_tool:{tool}")
+        if tool in {"read_state", "state_summary"} and isinstance(result, dict):
+            state_path = result.get("path") or call_arguments.get("path")
+            if state_path:
+                for name, aliases in CURRENT_STATE_SECTION_NAMES.items():
+                    if state_path in aliases:
+                        set_section(name, result.get("value"), event, f"successful_tool:{tool}")
+                        break
         set_root_tool_section(tool, result, event, set_section)
         capture_executed_inventory(result, event, f"successful_tool:{tool}:executed")
 
@@ -339,14 +394,9 @@ def build_authoritative_current_state(
                 ("scene", scene),
                 ("visualizers", live_snapshot.get("visualizers")),
             ):
-                for section_name in ("system", "executor", "plan", "droplets", "visualizers", "temperature", "routine"):
-                    section_value = root if root_name == section_name else find_named_mapping(root, section_name)
-                    if section_value is not None:
-                        set_section(section_name, section_value, live_event, f"dashboard_live_snapshot:{root_name}")
-                if root_name == "state":
-                    matrix_state = find_named_mapping(root, "electrode_matrix")
-                    if matrix_state is not None:
-                        set_section("matrix", matrix_state, live_event, "dashboard_live_snapshot:state")
+                capture_sections(root, live_event, f"dashboard_live_snapshot:{root_name}")
+                if root_name == "visualizers":
+                    set_section("visualizers", unwrap_tool_result(root), live_event, "dashboard_live_snapshot:visualizers")
                 capture_executed_inventory(root, live_event, f"dashboard_live_snapshot:{root_name}:executed")
     if executed_inventory is not None:
         state_sections["droplets"] = executed_inventory
@@ -415,7 +465,7 @@ def build_authoritative_current_state(
         ("observed_at", "tool", "ok"),
     ) if isinstance(last_completed, dict) else None
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "section": "CURRENT_STATE",
         "authority": "latest_dashboard_observations_and_confirmed_tool_results",
         "generated_at": generated_at,
@@ -425,7 +475,9 @@ def build_authoritative_current_state(
             "facts": known,
             "unknown_facts": unknown,
             "lifecycle": initialization,
-            "machine": state_sections,
+            "HARDWARE": {name: section for name, section in state_sections.items()
+                         if name not in {"plan", "executor", "droplets", "routine", "temperature_routine", "execution_wait"}},
+            "TIMELINE": build_current_timeline(state_sections),
             "live_observation": {
                 "observed_at": str(live_snapshot.get("updated_at") or "") or None,
                 "degraded": bool(live_snapshot.get("live_poll_degraded")),
@@ -868,6 +920,113 @@ def compact_executor_frame(value: Any, *, applied: bool = False) -> dict[str, An
     return projected or None
 
 
+def nonnegative_frame_number(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or not float(value).is_integer():
+        return None
+    return int(value)
+
+
+def last_executed_frame(value: dict[str, Any]) -> int | None:
+    """Use applied-frame evidence; current_frame may be the next/failed frame."""
+    applied = value.get("last_applied_frame")
+    if isinstance(applied, dict) and "index" in applied:
+        return nonnegative_frame_number(applied["index"])
+    for key in ("last_applied_frame_index", "last_executed_frame"):
+        if key in value:
+            return nonnegative_frame_number(value[key])
+    # Older status replies lack applied-frame metadata, but count only
+    # completed frames. Never infer success from last_frame or progress.
+    count = nonnegative_frame_number(value.get("frames_executed"))
+    return count - 1 if count else None
+
+
+def compact_plan_tasks(value: dict[str, Any], total_frames: int | None) -> dict[str, Any]:
+    """Index existing plan metadata, without scanning geometry or summarizing with an LLM."""
+    source = next((key for key in ("events", "actions", "recent_events", "event_index", "tasks")
+                   if isinstance(value.get(key), (list, tuple))), None)
+    if source is None:
+        return {"tasks": [], "task_index_available": False}
+    tasks = []
+    for item in value[source]:
+        fallback_frame = None
+        if source in {"events", "recent_events"} and isinstance(item, (list, tuple)) and len(item) >= 3 and isinstance(item[2], dict):
+            fallback_frame, action, metadata = item[0], item[1], item[2]
+        elif source == "event_index" and isinstance(item, (list, tuple)) and len(item) >= 4:
+            action, metadata = item[1], {"frame_span": item[2], "droplet_ids": item[3]}
+        elif isinstance(item, dict):
+            action, metadata = item.get("action") or item.get("type"), item
+        else:
+            continue
+        span = metadata.get("frame_span") or metadata.get("frames")
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            span = [fallback_frame, fallback_frame]
+        start, end = (nonnegative_frame_number(frame) for frame in span)
+        if not action or start is None or end is None or start > end:
+            continue
+        if total_frames is not None:
+            if start >= total_frames:
+                continue
+            end = min(end, total_frames - 1)
+        task = {"action": short_text(str(action).lower(), 60), "frames": [start, end]}
+        ids = []
+        for key in ("droplet_ids", "droplet_id", "new_droplet_ids", "new_droplet_id", "merged_droplet_id"):
+            raw_ids = metadata.get(key)
+            for droplet_id in raw_ids if isinstance(raw_ids, (list, tuple)) else [raw_ids]:
+                if isinstance(droplet_id, (str, int)) and not isinstance(droplet_id, bool) and droplet_id not in ids:
+                    ids.append(droplet_id)
+        if ids:
+            task["droplet_ids"] = ids[:8]
+            if len(ids) > 8:
+                task["omitted_droplet_id_count"] = len(ids) - 8
+        tasks.append(task)
+    tasks.sort(key=lambda task: (task["frames"][0], task["frames"][1]))
+    kept = tasks[-MAX_PLAN_TASKS_IN_STATE:]
+    result = {"tasks": kept, "task_index_available": True}
+    omitted = tasks[:len(tasks) - len(kept)]
+    if omitted:
+        result["omitted_prefix"] = {
+            "frames": [min(task["frames"][0] for task in omitted), max(task["frames"][1] for task in omitted)],
+            "task_count": len(omitted),
+        }
+    elif isinstance(value.get("omitted_prefix"), dict):
+        result["omitted_prefix"] = selected_fields(value["omitted_prefix"], ("frames", "task_count"))
+    prior_omitted = nonnegative_frame_number(value.get("events_omitted")) or 0
+    if prior_omitted:
+        # Status tools may already omit events without describing their
+        # spans. Do not invent the omitted frame coverage in that case.
+        result["omitted_prefix"] = {"frames": None, "task_count": prior_omitted + len(omitted)}
+    return result
+
+
+def build_current_timeline(sections: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    timeline = {name.upper(): section for name, section in sections.items()
+                if name in {"plan", "executor", "droplets", "routine", "temperature_routine", "execution_wait"}}
+    plan_section = timeline.get("PLAN")
+    if plan_section:
+        plan = plan_section["value"]
+        executor = timeline.get("EXECUTOR", {}).get("value", {})
+        applied = executor.get("last_applied_frame") or {}
+        cursor_known = executor.get("execution_cursor_known", False)
+        plan_id, executed_plan_id = plan.get("plan_id"), applied.get("plan_id")
+        cursor_matches = not (plan_id is not None and executed_plan_id is not None and plan_id != executed_plan_id)
+        executed = executor.get("last_executed_frame") if cursor_known and cursor_matches else None
+        plan["executed_through"] = executed
+        plan["execution_cursor_known"] = cursor_known and cursor_matches
+        if not cursor_matches:
+            plan["execution_cursor_matches_plan"] = False
+        planned = plan.get("planned_through")
+        next_frame = executed + 1 if executed is not None else 0
+        if plan.get("total_frames") == 0:
+            plan["pending_frames"] = []
+        elif not cursor_known or not cursor_matches or plan.get("total_frames") is None:
+            plan["pending_frames"] = None
+        else:
+            plan["pending_frames"] = [next_frame, planned] if planned is not None and next_frame <= planned else []
+    return timeline
+
+
 def project_current_state_section(name: str, value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
@@ -876,9 +1035,6 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
             value,
             ("loaded", "system", "loaded_at", "name", "session_id", "runtime_mode", "last_error"),
         )
-        queue = value.get("queue_summary")
-        if isinstance(queue, dict):
-            projected["queue_summary"] = selected_fields(queue, ("pending_commands", "queues"))
         return projected or None
     if name == "executor":
         projected = selected_fields(
@@ -896,6 +1052,17 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "verify_positions",
                 "last_stage_target_position",
             ),
+        )
+        if not projected and not any(key in value for key in
+                                    ("is_executing", "current_frame", "frames_executed", "last_frame",
+                                     "last_applied_frame", "last_applied_frame_index", "last_executed_frame")):
+            return None
+        projected["last_executed_frame"] = last_executed_frame(value)
+        applied = value.get("last_applied_frame")
+        projected["execution_cursor_known"] = (
+            isinstance(applied, dict) and "index" in applied
+            or any(key in value for key in ("last_applied_frame_index", "last_executed_frame"))
+            or nonnegative_frame_number(value.get("frames_executed")) is not None
         )
         last_frame = compact_executor_frame(value.get("last_frame"))
         if last_frame:
@@ -917,6 +1084,11 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
                 "event_count",
             ),
         )
+        total = nonnegative_frame_number(value.get("frame_count", value.get("total_frames")))
+        projected.pop("frame_count", None)
+        projected.update({"frame_index_base": 0, "ranges_are_inclusive": True,
+                          "total_frames": total, "planned_through": total - 1 if total else None})
+        projected.update(compact_plan_tasks(value, total))
         targets = value.get("targets_reached")
         if isinstance(targets, dict):
             reached = [key for key, state in targets.items() if state is True]
@@ -936,6 +1108,9 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
         projected.update(compact_active_droplet_inventory(value))
         return projected or None
     if name == "matrix":
+        matrix_summary = value.get("matrix")
+        if isinstance(matrix_summary, dict):
+            value = {**matrix_summary, **value}
         projected = selected_fields(
             value,
             (
@@ -995,6 +1170,26 @@ def project_current_state_section(name: str, value: Any) -> dict[str, Any] | Non
             value,
             ("target", "target_temperature", "current", "current_temperature", "status", "running", "error"),
         ) or None
+    if name == "stage":
+        return selected_fields(value, ("position", "motion_params", "is_moving", "moving", "homed",
+                                       "connected", "status", "error")) or None
+    if name in {"microscope", "camera"}:
+        return selected_fields(value, ("current_channel", "channel", "auto_exposure", "exposure_time",
+                                       "ExposureTime", "exposure", "gain", "analog_gain", "AnalogGain",
+                                       "connected", "is_running", "status", "error")) or None
+    if name == "light":
+        return selected_fields(value, ("coaxial_intensity", "coaxial", "coaxial_light", "ring_intensity",
+                                       "ring", "ring_light", "light_on", "enabled", "on", "error")) or None
+    if name == "queues":
+        projected = selected_fields(value, ("pending_commands", "pending_count", "busy", "all_idle", "error"))
+        queues = value.get("queues")
+        if isinstance(queues, dict):
+            projected["queues"] = {
+                str(key): selected_fields(queue, ("pending_commands", "pending_count", "pending", "busy",
+                                                  "worker_alive", "in_flight", "active", "last_error"))
+                for key, queue in queues.items() if isinstance(queue, dict)
+            }
+        return projected or None
     if name == "routine":
         return selected_fields(
             value,
@@ -1033,6 +1228,8 @@ def set_root_tool_section(
     }
     section = root_sections.get(tool)
     if section and isinstance(result, dict):
+        if any(find_named_mapping(result, alias) is not None for alias in CURRENT_STATE_SECTION_NAMES.get(section, (section,))):
+            return
         setter(section, result, event, f"successful_tool:{tool}")
 
 

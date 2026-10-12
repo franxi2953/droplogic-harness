@@ -86,9 +86,15 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "The dashboard rebuilds CURRENT_STATE immediately before each model round from the latest live snapshot and run events; "
     "treat fields present there as the current observation and do not re-query them just to rediscover them. "
     "Query again only when a field is missing, marked degraded or stale, or a hardware action needs newer confirmation. "
-    "The machine.matrix value includes the compact electrode dimensions and voltage_status values/display for the whole matrix. "
-    "Use the compact machine sections and LATEST_TOOL_RESULT before repeating a status query, but prefer a newer "
-    "CURRENT_STATE_ESSENTIAL.machine observation for live hardware decisions. COMPLETED_STEPS is a "
+    "CURRENT_STATE_ESSENTIAL.HARDWARE contains observed module state, including matrix.value.voltage_status. "
+    "TIMELINE contains PLAN, EXECUTOR and DROPLETS with timestamped value wrappers. PLAN tasks use inclusive "
+    "zero-based frame ranges. total_frames is a count; planned_through is the last planned index. "
+    "executed_through and EXECUTOR.value.last_executed_frame identify the last confirmed applied frame; "
+    "null means none or unknown (see execution_cursor_known). pending_frames lists the unexecuted range when known. "
+    "omitted_prefix omits only older task descriptions, never plan frames. Planning success, targets_reached "
+    "and executor progress alone do not prove the plan's pending tail executed. "
+    "Use HARDWARE, TIMELINE and LATEST_TOOL_RESULT before repeating a status query, but prefer a newer "
+    "CURRENT_STATE_ESSENTIAL observation for live hardware decisions. COMPLETED_STEPS is a "
     "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
     "historical evidence, not proof that planned work executed. Continue from that ledger rather "
     "than restarting confirmed work. PENDING_OBJECTIVE points to the full ACTIVE_GOAL or CURRENT_USER_REQUEST; only status=active "
@@ -98,7 +104,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "not as proof that this run performed an action objective. If the user repeats an action goal in a new "
     "run, execute it again unless the user explicitly asked only to verify or continue the inherited work. "
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
-    "The machine.droplets value includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
+    "The TIMELINE.DROPLETS value includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
     "positions, targets, geometry, status, names, descriptions, parent IDs and verified state when supplied by MCP. "
     "In that field true means the last visual check found it, false means it did not, and null means unchecked or "
     "invalidated. Use that "
@@ -2258,8 +2264,7 @@ class AiProvider:
             system = instructions_with_pinned_context(DASHBOARD_AGENT_INSTRUCTIONS, stable_pinned)
             system += (
                 "\n\nClaude context layout: only the final user-message text block contains the "
-                "authoritative CURRENT_STATE. Its "
-                "_dashboard_conversation field identifies this dashboard turn. Read that block "
+                "authoritative CURRENT_STATE. Read that block "
                 "first on every round. CURRENT_OPERATING_GUIDES immediately before current state contains only "
                 "the currently selected detailed guides. Tool results, assistant reasoning and narrative "
                 "memory in the transcript are ordered causal evidence. Later tool results in the same "
@@ -3609,6 +3614,9 @@ def current_state_message(
     objective_reference: str | None = None,
 ) -> dict[str, Any]:
     snapshot = deepcopy(current)
+    # Turn identity remains in sessions, response context and tool-result
+    # telemetry. It need not be repeated in the model's state snapshot.
+    snapshot.pop("_dashboard_conversation", None)
     pending = snapshot.get("PENDING_OBJECTIVE")
     if isinstance(pending, dict) and pending.get("objective"):
         reference = objective_reference
@@ -3625,15 +3633,6 @@ def current_state_message(
         # CURRENT_USER_REQUEST. They do not belong in the replaceable snapshot.
         pending.pop("completion_rule", None)
         pending.pop("run_execution_rule", None)
-    if conversation_turn is not None:
-        snapshot["_dashboard_conversation"] = {
-            "conversation_turn": conversation_turn,
-            "snapshot_scope": "authoritative_at_model_call",
-            "supersession": (
-                "Later RECENT_TOOL_TRANSCRIPT results in this turn supersede only "
-                "the facts they explicitly report."
-            ),
-        }
     return {
         "role": role,
         "content": DASHBOARD_CURRENT_STATE_PREFIX

@@ -112,7 +112,9 @@ raw MCP replies from preceding attempts.
 Large executor, execution and plan replies are projected into named fields
 before the model sees them. Harness state also keeps their latest short,
 timestamped readouts in `RECENT_STATUS_READOUTS`; newer observations in
-`CURRENT_STATE_ESSENTIAL.machine` take precedence. Large droplet registries
+`CURRENT_STATE_ESSENTIAL.HARDWARE` and `.TIMELINE` take precedence. The plan index
+retains up to 15 complete recent tasks without an additional character limit;
+older task descriptions are represented by `omitted_prefix`. Large droplet registries
 keep compact rows and explicitly list any IDs whose rows did not fit, so an
 agent can request only those records. Reloading or clearing the system
 invalidates the saved status readouts.

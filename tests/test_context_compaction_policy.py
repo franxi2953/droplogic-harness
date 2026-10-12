@@ -151,7 +151,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertEqual(current["RUN_CONTEXT"]["execution_mode"], "new_run_initial_turn")
         self.assertTrue(current["RUN_CONTEXT"]["physical_state_may_be_inherited"])
         self.assertEqual(current["COMPLETED_STEPS"]["count"], 0)
-        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["machine"]["plan"]["work_scope"], "inherited_or_unattributed")
+        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["PLAN"]["work_scope"], "inherited_or_unattributed")
         self.assertFalse(current["RUN_CONTEXT"]["completed_execution_in_current_run"])
         self.assertFalse(current["CURRENT_STATE_ESSENTIAL"]["lifecycle"]["initialized_in_current_run"])
         self.assertNotIn("run_execution_rule", current["PENDING_OBJECTIVE"])
@@ -165,7 +165,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         ]
         state = build_authoritative_current_state(events)
         self.assertEqual(state["RUN_CONTEXT"]["run_id"], "new-run")
-        self.assertEqual(state["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "inherited_or_unattributed")
+        self.assertEqual(state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "inherited_or_unattributed")
         self.assertFalse(state["RUN_CONTEXT"]["completed_execution_in_current_run"])
 
     def test_reset_and_execution_have_separate_work_scopes(self) -> None:
@@ -175,7 +175,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
              "result": {"executor": {"is_executing": False, "frames_executed": 0}, "plan": {"frame_count": 1}}},
         ]
         reset = build_authoritative_current_state(events)
-        self.assertEqual(reset["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "current_run_reset")
+        self.assertEqual(reset["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "current_run_reset")
         self.assertFalse(reset["RUN_CONTEXT"]["completed_execution_in_current_run"])
         events.extend([
             {"type": "mcp_tool_result", "tool": "execute_segment_to_breakpoint", "t": 3, "ok": True,
@@ -184,7 +184,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
              "state": {"ok": True, "completed": True, "executor_status": {"frames_executed": 20}}},
         ])
         executed = build_authoritative_current_state(events)
-        self.assertEqual(executed["CURRENT_STATE_ESSENTIAL"]["machine"]["executor"]["work_scope"], "current_run")
+        self.assertEqual(executed["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "current_run")
         self.assertTrue(executed["RUN_CONTEXT"]["completed_execution_in_current_run"])
 
     def test_failed_or_already_complete_execution_does_not_claim_inherited_work(self) -> None:
@@ -271,7 +271,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            current["CURRENT_STATE_ESSENTIAL"]["machine"]["matrix"]["value"]["voltage_status"]["display"],
+            current["CURRENT_STATE_ESSENTIAL"]["HARDWARE"]["matrix"]["value"]["voltage_status"]["display"],
             "40/41/40/39 V",
         )
 
@@ -405,7 +405,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         essential = current["CURRENT_STATE_ESSENTIAL"]
 
         self.assertTrue(essential["facts"]["system_loaded"]["value"])
-        self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 400)
+        self.assertEqual(essential["TIMELINE"]["PLAN"]["value"]["total_frames"], 400)
         self.assertTrue(essential["live_observation"]["degraded"])
         self.assertEqual(essential["live_observation"]["error"], "runtime status timed out")
 
@@ -494,15 +494,15 @@ class ContextCompactionPolicyTests(unittest.TestCase):
 
         self.assertLess(len(encoded), 12_000)
         self.assertNotIn("x" * 1_000, encoded)
-        self.assertEqual(essential["machine"]["executor"]["value"]["current_frame"], 500)
-        self.assertEqual(essential["machine"]["plan"]["value"]["frame_count"], 755)
-        self.assertEqual(essential["machine"]["droplets"]["value"]["active_droplet_ids"], [5, 6, 7, 9, 10])
-        compact_droplet = essential["machine"]["droplets"]["value"]["active_droplets"][0]
+        self.assertEqual(essential["TIMELINE"]["EXECUTOR"]["value"]["current_frame"], 500)
+        self.assertEqual(essential["TIMELINE"]["PLAN"]["value"]["total_frames"], 755)
+        self.assertEqual(essential["TIMELINE"]["DROPLETS"]["value"]["active_droplet_ids"], [5, 6, 7, 9, 10])
+        compact_droplet = essential["TIMELINE"]["DROPLETS"]["value"]["active_droplets"][0]
         self.assertEqual(compact_droplet["name"], "DNA")
         self.assertEqual(compact_droplet["parent_ids"], [2])
         self.assertNotIn("verified", compact_droplet)
         self.assertNotIn("description", compact_droplet)
-        self.assertEqual(essential["machine"]["visualizers"]["value"]["streamer"]["source"], "camera")
+        self.assertEqual(essential["HARDWARE"]["visualizers"]["value"]["streamer"]["source"], "camera")
         self.assertTrue(essential["lifecycle"]["do_not_repeat_initialization"])
         self.assertEqual(current["PENDING_OBJECTIVE"]["source"], "active_goal")
         self.assertEqual(current["PENDING_OBJECTIVE"]["status"], "active")
@@ -549,7 +549,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         }
 
         current = build_authoritative_current_state(events, live)
-        droplets = current["CURRENT_STATE_ESSENTIAL"]["machine"]["droplets"]["value"]
+        droplets = current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["DROPLETS"]["value"]
 
         self.assertEqual([item["id"] for item in droplets["active_droplets"]], [2, 3])
         self.assertEqual(droplets["active_droplets"][0]["name"], "DNA")
@@ -630,7 +630,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertNotIn("Old reasoning", json.dumps(ledger))
         self.assertLess(len(json.dumps(ledger)), 15_000)
         self.assertLess(len(json.dumps(ledger["last"])), 650)
-        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["machine"]["plan"]["value"]["frame_count"], 20_000)
+        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["PLAN"]["value"]["total_frames"], 20_000)
 
     def test_latest_tool_error_keeps_retry_instructions_without_duplicate_envelope(self) -> None:
         events = [

@@ -20,8 +20,12 @@ positions and statuses supersede older snapshots.
 1. `CURRENT_STATE_ESSENTIAL`
    - Fresh MCP/runtime health and loaded-system facts.
    - A lifecycle invariant stating whether initialization already completed.
-   - Compact executor, plan, droplet, visualizer, view, temperature, and routine
-     state. The droplet section includes a refreshed `active_droplets` inventory
+   - `HARDWARE`: observed module state, matching the State panel: system,
+     stage, matrix, microscope, camera, light, temperature, visualizers and queues
+     when available.
+   - `TIMELINE`: `PLAN`, `EXECUTOR`, `DROPLETS` and any observed routine/wait
+     state. Each section retains `observed_at`, `source`, `value` and applicable
+     `work_scope` provenance. `DROPLETS.value` includes a refreshed `active_droplets` inventory
      with IDs, origin/top-left positions, targets, compact geometry, status,
      names, descriptions, parent IDs, and `verified` state when MCP supplies
      them. `verified` is `true` when the latest visual check found the droplet,
@@ -53,6 +57,44 @@ positions and statuses supersede older snapshots.
 5. `HISTORICAL_TIMELINE`
    - Timestamped past events for causality and audit.
    - Historical state never overrides `CURRENT_STATE_ESSENTIAL`.
+
+## Plan and execution boundaries
+
+`CURRENT_STATE` schema 5 replaces `CURRENT_STATE_ESSENTIAL.machine` with
+`HARDWARE` and `TIMELINE`. The underlying hardware state, MCP replies and
+append-only event log keep their existing formats.
+
+`TIMELINE.PLAN.value` contains a deterministic index read from existing plan
+events/actions, including compact `recent_events` when that is all MCP provides.
+It retains the last 15 complete task entries, without a separate character cap
+that would reduce that count. Each task has `action`, an inclusive `[start,end]`
+frame range and any droplet IDs. Geometry and trajectories are not copied.
+`omitted_prefix` records the range and count of older omitted tasks; it removes
+only descriptions from the snapshot, never actual plan frames. If an upstream
+status tool omitted events without their ranges, `omitted_prefix.frames` is
+`null`. `task_index_available=false` means the metadata was not supplied;
+an empty list with that flag is not proof of an empty plan.
+
+Frame indices start at zero. `total_frames` is a count and `planned_through` is
+the last planned index (`null` for zero frames). `EXECUTOR.value.last_executed_frame`
+and `PLAN.value.executed_through` identify the last applied frame. Applied-frame
+metadata takes precedence over legacy `frames_executed` counts; `current_frame`,
+`last_frame` and progress are never treated as proof of application. A null
+cursor with `execution_cursor_known=true` means no frame has been applied;
+with false it is unknown. Known mismatching plan IDs invalidate the cursor
+for the current plan.
+
+`pending_frames` is the inclusive pending range, `[]` when none remain, or
+`null` when the cursor or total frame count is unknown. For example, a plan of
+11 frames whose last applied frame is 9 has `planned_through=10`,
+`executed_through=9`, and `pending_frames=[10,10]`. A 100% executor progress value
+for an earlier segment does not prove that newly appended frames executed.
+Likewise, `planning_success` and `targets_reached` describe intent, not physical
+execution. The permanent Harness instructions explain these semantics to the model.
+
+`_dashboard_conversation` is omitted from model snapshots. Turn identity remains
+in sessions, tool-result temporal annotations, telemetry and response context;
+state supersession remains part of the permanent instructions.
 
 ## Long-term memory
 
@@ -126,10 +168,22 @@ active. Model requests, captures, usage and retry attempts remain recorded.
       "matrix_reset_confirmed": true,
       "do_not_repeat_initialization": true
     },
-    "machine": {
-      "executor": {"value": {"current_frame": 500, "total_frames": 500}},
-      "plan": {"value": {"frame_count": 755}},
-      "droplets": {"value": {
+    "HARDWARE": {
+      "stage": {"value": {"position": {"X": 1200, "Y": 800}}},
+      "matrix": {"value": {"voltage_status": {"display": "90 V"}}}
+    },
+    "TIMELINE": {
+      "EXECUTOR": {"value": {"last_executed_frame": 499, "frames_executed": 500,
+                              "execution_cursor_known": true}},
+      "PLAN": {"value": {
+        "frame_index_base": 0, "ranges_are_inclusive": true,
+        "total_frames": 755, "planned_through": 754, "executed_through": 499,
+        "execution_cursor_known": true, "pending_frames": [500, 754],
+        "task_index_available": true,
+        "tasks": [{"action": "move", "frames": [500, 754], "droplet_ids": [5]}],
+        "omitted_prefix": {"frames": [0, 499], "task_count": 15}
+      }},
+      "DROPLETS": {"value": {
         "active_droplet_ids": [5, 6, 7, 9, 10],
         "active_droplets": [
           {"id": 5, "top_left_corner": [60, 60], "shape_dimensions": [2, 2],
