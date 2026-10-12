@@ -19,6 +19,7 @@ MAX_COLLECTION_ITEMS = 12
 MAX_ACTIVE_DROPLETS_IN_STATE = 128
 MAX_ACTIVE_DROPLET_STATE_CHARS = 40_000
 MAX_PLAN_TASKS_IN_STATE = 15
+MAX_PLAN_INDEX_CHARS_FOR_MODEL = 800
 CURRENT_STATE_SECTION_NAMES = {
     "system": ("system",),
     "stage": ("xy_stage", "stage"),
@@ -200,9 +201,22 @@ def build_authoritative_current_state(
                 bool(projected.get("tasks")) and value.get("events_omitted", 0) > 0
                 and projected["tasks"] == previous.get("tasks", [])[-len(projected["tasks"]):]
             )
-            if same_plan and (not projected.get("task_index_available") or partial_matches) and (
-                event.get("tool") in STATE_SNAPSHOT_TOOLS or source.startswith("dashboard_live_snapshot")
-            ):
+            observation_only = (event.get("tool") in STATE_SNAPSHOT_TOOLS
+                                or source.startswith("dashboard_live_snapshot"))
+            if previous.get("task_index_available") and not projected.get("task_index_available"):
+                # Until new event metadata arrives, keep the last coherent
+                # plan (counts and tasks together), rather than pairing new
+                # counts with an old index or replacing it with null.
+                if not same_plan or not observation_only:
+                    retained = dict(previous)
+                    retained["index_refresh_pending"] = {"total_frames": projected.get("total_frames"),
+                                                         "planned_through": projected.get("planned_through")}
+                    projected = retained
+                else:
+                    for key in ("tasks", "task_index_available", "omitted_prefix", "index_refresh_pending"):
+                        if key in previous:
+                            projected[key] = previous[key]
+            elif same_plan and partial_matches and observation_only:
                 for key in ("tasks", "task_index_available", "omitted_prefix"):
                     if key in previous:
                         projected[key] = previous[key]
@@ -221,7 +235,15 @@ def build_authoritative_current_state(
                     # actual module readout (especially voltage) from State.
                     if name == "matrix" and alias == "matrix" and source.startswith("dashboard_live_snapshot") and name in state_sections:
                         continue
-                    set_section(name, section, event, source)
+                    observed_event = event
+                    if name == "plan" and isinstance(root, dict) and source.startswith("dashboard_live_snapshot"):
+                        # Frame broadcasts can bump the live wrapper timestamp
+                        # without publishing a new plan. Use the producer's
+                        # capture time, not the wrapper's last UI activity.
+                        captured_at = root.get("dashboard_live_captured_at") or root.get("updated_at")
+                        if captured_at is not None:
+                            observed_event = {**event, "ts": str(captured_at)}
+                    set_section(name, section, observed_event, source)
                     break
 
     def capture_executed_inventory(root: Any, event: dict[str, Any], source: str) -> None:
@@ -355,6 +377,8 @@ def build_authoritative_current_state(
                         break
         set_root_tool_section(tool, result, event, set_section)
         capture_executed_inventory(result, event, f"successful_tool:{tool}:executed")
+        if isinstance(event.get("current_state_plan"), dict):
+            set_section("plan", event["current_state_plan"], event, "authoritative_plan_observation")
 
     known = {name: value for name, value in facts.items()}
     if isinstance(live_snapshot, dict) and live_snapshot:
@@ -631,8 +655,8 @@ def current_state_for_model(current: dict[str, Any]) -> dict[str, Any]:
     for name, section in observed_timeline.items():
         value = section_value(section)
         if name == "PLAN":
-            row = pick(value, "total_frames", "planned_through", "omitted_prefix")
-            row["tasks"] = value.get("tasks") if value.get("task_index_available") is not False else None
+            row = pick(value, "total_frames", "planned_through", "index_refresh_pending")
+            row.update(plan_index_for_model(value))
             if value.get("planning_success") is False:
                 row["planning_error"] = "Planning failed; inspect the tool result"
             unreached = (value.get("targets_reached") or {}).get("unreached_ids")
@@ -684,6 +708,10 @@ def current_state_for_model(current: dict[str, Any]) -> dict[str, Any]:
     live = essential.get("live_observation") or {}
     if live.get("degraded"):
         snapshot["state_error"] = live.get("error") or "Live observation unavailable; confirm required state"
+    if plan.get("index_refresh_pending"):
+        expected = plan["index_refresh_pending"].get("total_frames")
+        warning = f"Plan index refresh pending (latest frame count: {expected}); PLAN shows the last indexed plan."
+        snapshot["state_error"] = "; ".join(filter(None, (snapshot.get("state_error"), warning)))
     steps = current.get("COMPLETED_STEPS") or {}
     if steps:
         snapshot["COMPLETED_STEPS"] = {"count": steps.get("count", 0)}
@@ -1209,6 +1237,31 @@ def compact_plan_tasks(value: dict[str, Any], total_frames: int | None) -> dict[
         # spans. Do not invent the omitted frame coverage in that case.
         result["omitted_prefix"] = {"frames": None, "task_count": prior_omitted + len(omitted)}
     return result
+
+
+def plan_index_for_model(plan: dict[str, Any]) -> dict[str, Any]:
+    """Fit complete recent tasks plus their omission range within 800 wire chars."""
+    if plan.get("task_index_available") is False or not isinstance(plan.get("tasks"), list):
+        return {"tasks": None}
+    tasks = plan["tasks"]
+    prior = plan.get("omitted_prefix")
+    keep = min(len(tasks), MAX_PLAN_TASKS_IN_STATE)
+    while True:
+        omitted = tasks[:len(tasks) - keep]
+        index: dict[str, Any] = {"tasks": tasks[len(tasks) - keep:]}
+        if omitted or isinstance(prior, dict):
+            spans = [task["frames"] for task in omitted]
+            unknown_range = isinstance(prior, dict) and prior.get("frames") is None
+            if isinstance(prior, dict) and isinstance(prior.get("frames"), list):
+                spans.append(prior["frames"])
+            index["omitted_prefix"] = {
+                "frames": ([min(span[0] for span in spans), max(span[1] for span in spans)]
+                           if spans and not unknown_range else None),
+                "task_count": len(omitted) + (prior.get("task_count", 0) if isinstance(prior, dict) else 0),
+            }
+        if len(json.dumps(index, ensure_ascii=True, separators=(",", ":"))) <= MAX_PLAN_INDEX_CHARS_FOR_MODEL or keep == 0:
+            return index
+        keep -= 1
 
 
 def build_current_timeline(sections: dict[str, dict[str, Any]]) -> dict[str, Any]:

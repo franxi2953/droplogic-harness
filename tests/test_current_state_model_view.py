@@ -91,13 +91,14 @@ def test_inventory_unavailable_cannot_be_mistaken_for_known_empty(available, exp
     assert "inventory_count" not in inventory
 
 
-def test_fifteen_tasks_survive_the_wire_projection_with_one_snapshot_time():
+def test_plan_index_is_capped_at_fifteen_tasks_and_800_chars_on_the_wire():
     current = state(runtime={"plan": {"frame_count": 60, "events": [
         [i * 3, "MOVE", {"frame_span": [i * 3, i * 3 + 2], "droplet_ids": [1]}] for i in range(20)]}})
     view = model_view(current)
     plan = view["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["PLAN"]
-    assert len(plan["tasks"]) == 15
-    assert plan["omitted_prefix"] == {"frames": [0, 14], "task_count": 5}
+    assert len(plan["tasks"]) <= 15
+    assert len(json.dumps({"tasks": plan["tasks"], "omitted_prefix": plan.get("omitted_prefix")}, separators=(",", ":"))) <= 800
+    assert plan["omitted_prefix"]["task_count"] == 7
     assert "observed_at" not in json.dumps(view)
 
 

@@ -126,7 +126,26 @@ def test_sparse_status_refresh_preserves_matching_complete_task_index(refresh):
 ])
 def test_reset_mutation_or_changed_plan_does_not_reuse_old_tasks(tool, refresh):
     plan = timeline([result("plan_summary", plan_with_tasks()), result(tool, refresh, 1)])["PLAN"]["value"]
-    assert plan["tasks"] == [] and plan["task_index_available"] is False
+    if tool in {"clear_plan", "load_system"}:
+        assert plan["tasks"] == [] and plan["task_index_available"] is False
+        return
+    assert plan["tasks"] and plan["task_index_available"] is True
+    assert plan["index_refresh_pending"]["total_frames"] == refresh["plan"]["frame_count"]
+
+
+def test_sparse_mutation_result_uses_authoritative_plan_index_when_attached():
+    event = result("create_droplet", {"plan": {"frame_count": 2, "event_count": 2}}, 1)
+    event["current_state_plan"] = {
+        "frame_count": 2,
+        "event_count": 2,
+        "events": [[0, "init", {"frame_span": [0, 0]}],
+                   [1, "create_droplet", {"frame_span": [1, 1], "new_droplet_id": 1}]],
+    }
+    plan = timeline([event])["PLAN"]["value"]
+    assert plan["tasks"] == [
+        {"action": "init", "frames": [0, 0]},
+        {"action": "create_droplet", "frames": [1, 1], "droplet_ids": [1]},
+    ]
 
 
 def test_module_status_can_come_from_targeted_state_tool():

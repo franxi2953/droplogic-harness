@@ -60,7 +60,7 @@ if __package__ in {None, ""}:
         goal_status_from_events,
         normalize_goal_max_chars,
     )
-    from backend.live_snapshot import LiveSnapshotMixin
+    from backend.live_snapshot import LiveSnapshotMixin, live_runtime_session_id
     from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.mcp_client import McpStdioClient
     from backend.next_guides import parse_next_guides_text, strip_next_guides_metadata
@@ -121,7 +121,7 @@ else:
         goal_status_from_events,
         normalize_goal_max_chars,
     )
-    from .live_snapshot import LiveSnapshotMixin
+    from .live_snapshot import LiveSnapshotMixin, live_runtime_session_id
     from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .mcp_client import McpStdioClient
     from .next_guides import parse_next_guides_text, strip_next_guides_metadata
@@ -6036,6 +6036,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 stage_motion_invoked = False
                 try:
                     tool_started = time.monotonic()
+                    tool_started_at = time.time()
                     mcp_auto_started = await self.ensure_mcp_started_for_tool(
                         via="agent",
                         tool=tool,
@@ -6102,6 +6103,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         },
                     )
                     ok = mcp_tool_call_succeeded(result)
+                    plan_observation = (await self.observe_current_plan_after_tool(result, not_before=tool_started_at)
+                                        if ok else None)
                     result_fields = {
                         "tool": tool,
                         "ok": ok,
@@ -6110,6 +6113,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         "via": "agent",
                         **tool_context_metrics(model_result),
                     }
+                    if plan_observation is not None:
+                        result_fields["current_state_plan"] = plan_observation
                     dashboard_timing = self.dashboard_tool_timing(
                         result=result,
                         call_event=call_event,
@@ -6418,9 +6423,22 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             def fresh_current_state() -> dict[str, Any]:
                 latest_goal = self.goal_status()
                 is_active = latest_goal.get("status") == "active" and latest_goal.get("objective")
+                # Tool results can arrive before the background live poll has
+                # merged the scene file. Read the producer's atomic scene
+                # snapshot at the inference boundary so a just-created plan
+                # contributes its authoritative actions/frame spans in this
+                # very round. Session matching prevents a previous MCP
+                # process from reappearing after a restart.
+                live_for_state = self.live if isinstance(self.live, dict) else None
+                if isinstance(live_for_state, dict) and hasattr(self, "read_dashboard_scene_snapshot"):
+                    runtime = live_for_state.get("runtime")
+                    runtime_session_id = live_runtime_session_id(runtime)
+                    scene = self.read_dashboard_scene_snapshot(runtime_session_id=runtime_session_id)
+                    if isinstance(scene, dict) and scene.get("available"):
+                        live_for_state = self.merge_live_scene(live_for_state, scene)
                 state = build_authoritative_current_state(
                     self.recorder.events_for_run(active_run_id),
-                    self.live if isinstance(self.live, dict) else None,
+                    live_for_state,
                     objective=str(latest_goal["objective"]) if is_active else str(prompt or ""),
                     objective_source="active_goal" if is_active else "current_user_request",
                 )

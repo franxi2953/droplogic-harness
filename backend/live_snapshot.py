@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DROPLOGIC_ROOT
+from .context_builder import find_named_mapping, project_current_state_section
 from .tool_payloads import compact_tool_payload, image_payload_for_ui
 from .tool_origin import tool_provenance
 
@@ -24,6 +25,47 @@ LIVE_DASHBOARD_SCENE_TIMEOUT_SECONDS = 2.0
 
 
 class LiveSnapshotMixin:
+    async def observe_current_plan_after_tool(self, result: Any, *, not_before: float) -> dict[str, Any] | None:
+        """Resolve sparse mutation counts to real plan events before the next inference.
+
+        The dashboard's scene publisher and MCP mutation replies are separate
+        transports. A scene may still contain the previous plan when a reply
+        arrives. Never attach that older index to the reply's new frame count.
+        This read is observation only, not another agent tool invocation.
+        """
+        payload = compact_tool_payload(result)
+        plan = find_named_mapping(payload, "plan")
+        if not isinstance(plan, dict) or any(isinstance(plan.get(key), (list, tuple))
+                                            for key in ("events", "actions", "recent_events", "event_index", "tasks")):
+            return None
+        live = getattr(self, "live", None) or {}
+        try:
+            scene = await self.read_dashboard_scene_snapshot_async(
+                runtime_session_id=live_runtime_session_id(live.get("runtime")),
+            )
+            scene_plan = scene.get("plan") if isinstance(scene, dict) else None
+            captured = number_or_none(scene.get("updated_at")) if isinstance(scene, dict) else None
+            if (scene.get("available") and captured is not None and captured >= not_before
+                    and isinstance(scene_plan, dict)
+                    and scene_plan.get("frame_count") == plan.get("frame_count")
+                    and scene_plan.get("event_count") == plan.get("event_count")):
+                projected = project_current_state_section("plan", scene_plan)
+                if projected and projected.get("task_index_available"):
+                    return projected
+        except Exception:
+            # An observation failure must not turn a successful mutation into
+            # a failed tool call (which might then be repeated).
+            pass
+        try:
+            inspected = await self.mcp.call_tool("plan_summary", {"detail": "full"}, read_timeout_seconds=5.0)
+            full_plan = compact_tool_payload(inspected)
+            projected = project_current_state_section("plan", full_plan)
+            if projected and projected.get("task_index_available"):
+                return projected
+        except Exception:
+            pass
+        return None
+
     _BOXMINI_INITIALIZATION_PHASES = (
         ("BOXMini initialization started", 5, "Starting BoxMini initialization"),
         ("Initializing serial connections", 18, "Initializing serial connections"),
