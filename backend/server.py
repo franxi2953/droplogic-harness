@@ -536,7 +536,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def dashboard_user_tool_timeout_seconds(tool: str, arguments: dict[str, Any]) -> float:
         tool = str(tool or "")
         if tool in {"load_system", "restart_system"}:
-            return 180.0
+            return 300.0
         if tool in {"close_system", "capture_droplet_images", "measure_droplet_volumes", "verify_droplets"}:
             return 120.0
         if tool in {
@@ -1207,7 +1207,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if clients:
             await self.broadcast_to_clients(clients, {"type": "event", "event": event}, timeout_seconds=5.0)
         await self._dispatch_event_wakeups(event)
-        if event.get("type") in {"agent_prompt", "agent_steer"}:
+        if event.get("type") in {"agent_prompt", "agent_steer", "ai_eval_prompt"}:
             reminder = self._webhook_handoff_tasks.pop(recorder.run_id, None)
             if reminder is not None and not reminder.done():
                 reminder.cancel()
@@ -1220,7 +1220,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     @staticmethod
     def _protocol_name_from_events(events: list[dict[str, Any]], fallback: str = "DropLogic protocol") -> str:
         for event in events:
-            if event.get("type") not in {"goal_set", "goal_updated", "agent_prompt", "agent_steer"}:
+            if event.get("type") not in {"goal_set", "goal_updated", "agent_prompt", "agent_steer", "ai_eval_prompt"}:
                 continue
             text = str(event.get("objective") or event.get("prompt") or "").strip()
             if text:
@@ -1331,7 +1331,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             handoff_t = float(event.get("t") or 0)
             later = recorder.events_for_run(recorder.run_id)
             if any(
-                item.get("type") in {"agent_prompt", "agent_steer"}
+                item.get("type") in {"agent_prompt", "agent_steer", "ai_eval_prompt"}
                 and float(item.get("t") or 0) > handoff_t
                 for item in later
             ):
@@ -3096,8 +3096,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "set_ai_profile":
-            if self._agent_task is not None and not self._agent_task.done():
-                raise RuntimeError("Cannot switch AI model while the agent is running.")
+            # A profile switch changes the provider wire format and the
+            # authoritative shared HEAP.  Treat it like run activation so a
+            # live agent, hardware operation, queued turn, or event
+            # continuation cannot contaminate the current run's cache.
+            self.require_idle_run_switch()
             profile_id = str(message.get("profile_id", "")).strip()
             profile = self.ai.set_profile(profile_id)
             self.now = f"AI model: {profile.get('label') or profile_id}"
@@ -5288,7 +5291,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             state["droplets_cleared"] = True
             state["known_empty"] = True
             state["droplet_created"] = False
-        elif tool == "create_droplet":
+        elif tool == "create_droplet" or (tool == "add_droplets" and arguments.get("droplets")):
             state["droplet_created"] = True
             state["known_empty"] = False
 
@@ -5311,7 +5314,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         # Add the immediate tool contract without silently replacing the
         # agent's ranked selection for subsequent work. Only the normal
         # priority budget may omit the remaining, lower-priority guides.
-        requested = list(dict.fromkeys([*required, *previous]))
+        # MCP accepts at most five guides: preserve required guides first.
+        requested = list(dict.fromkeys([*required, *previous]))[:5]
         reason = f"Required guide context for {tool}."
         try:
             raw_result = await self.call_agent_mcp_tool(
@@ -5685,6 +5689,44 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "alert": "",
             }
             agent_continuity_state: dict[str, Any] = {}
+
+            async def refresh_live_before_next_model(*, force_plan_refresh: bool = False, reason: str = "agent_round") -> None:
+                """Publish a fresh hardware/plan observation before model context is built."""
+                if not self.mcp.running:
+                    return
+                try:
+                    self.live = await self.collect_live_snapshot(
+                        include_state=True,
+                        include_streamer_frame=False,
+                        prefer_scene_file=True,
+                        force_plan_refresh=force_plan_refresh,
+                    )
+                    await self.broadcast_live_json({"type": "live", "live": self.live})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self.record(
+                        "live_poll_error",
+                        level="warning",
+                        source="agent_current_state_refresh",
+                        reason=reason,
+                        message=str(exc),
+                    )
+
+            async def refresh_live_after_agent_tool(tool: str) -> None:
+                # Read-only status tools already provide their historical result
+                # to the model. Mutations must be followed by a new live poll so
+                # the next CURRENT_STATE cannot inherit a pre-mutation plan.
+                status_tools = {
+                    "plan_summary", "timeline_status", "execution_status_summary",
+                    "executor_status", "runtime_status", "state_summary",
+                    "read_state", "matrix_summary", "matrix_voltage_status",
+                    "droplets_summary", "visualizer_status", "dashboard_scene",
+                }
+                await refresh_live_before_next_model(
+                    force_plan_refresh=tool not in status_tools,
+                    reason=f"after_{tool}",
+                )
 
             async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
                 if tool == VISUALIZER_CAPTURE_TOOL:
@@ -6102,6 +6144,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             "call_event_id": call_event.get("t"),
                         },
                     )
+                    from backend.execution_payloads import execution_result_for_model
+                    model_result = execution_result_for_model(
+                        tool, model_result,
+                        detail_ref={"path": "events.jsonl", "event_type": "mcp_tool_result",
+                                    "tool": tool, "call_event_id": call_event.get("t")},
+                    )
                     ok = mcp_tool_call_succeeded(result)
                     plan_observation = (await self.observe_current_plan_after_tool(result, not_before=tool_started_at)
                                         if ok else None)
@@ -6136,6 +6184,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         call_event_id=call_event.get("t"),
                         via="agent",
                     )
+                    await refresh_live_after_agent_tool(tool)
                     return model_result
                 except asyncio.CancelledError:
                     raise
@@ -6456,6 +6505,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 / "responses"
                 / f"{safe_filename(profile_id)}.json"
             )
+            # The model must receive a state snapshot whose plan comes from
+            # DropLogic itself, even when no timeline recording was started.
+            await refresh_live_before_next_model(force_plan_refresh=True, reason="before_initial_model_round")
             response = await turn_ai.ask_with_tools(
                 prompt,
                 model_context.events,

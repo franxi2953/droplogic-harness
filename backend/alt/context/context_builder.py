@@ -422,6 +422,24 @@ def build_authoritative_current_state(
                 if root_name == "visualizers":
                     set_section("visualizers", unwrap_tool_result(root), live_event, "dashboard_live_snapshot:visualizers")
                 capture_executed_inventory(root, live_event, f"dashboard_live_snapshot:{root_name}:executed")
+            # A plan_summary poll is separate from dashboard_scene: the latter
+            # may have no timeline because recording was never started or because
+            # its event tail is sparse. Consume the MCP observation only when the
+            # poll succeeded; a degraded poll stays explicitly stale/unknown.
+            live_plan = live_snapshot.get("plan")
+            live_plan_observation = live_snapshot.get("plan_observation")
+            if isinstance(live_plan, dict) and (
+                not isinstance(live_plan_observation, dict)
+                or live_plan_observation.get("status") == "fresh"
+            ):
+                plan_at = (
+                    live_plan.get("dashboard_live_captured_at")
+                    or live_plan_observation.get("observed_at")
+                    if isinstance(live_plan_observation, dict)
+                    else None
+                ) or live_at
+                plan_event = {"ts": plan_at, "t": None, "tool": "plan_summary"}
+                capture_sections(live_plan, plan_event, "dashboard_live_snapshot:plan_summary")
     if executed_inventory is not None:
         state_sections["droplets"] = executed_inventory
     unknown = [name for name in ("mcp_running", "system_loaded", "loaded_system", "timeline_paused") if name not in known]
@@ -488,6 +506,23 @@ def build_authoritative_current_state(
         last_completed,
         ("observed_at", "tool", "ok"),
     ) if isinstance(last_completed, dict) else None
+    live_observation = (
+        {
+            "observed_at": str(live_snapshot.get("updated_at") or "") or None,
+            "degraded": bool(live_snapshot.get("live_poll_degraded")),
+            "error": short_text(str(live_snapshot.get("live_poll_error") or ""), 800) or None,
+        }
+        if isinstance(live_snapshot, dict) and live_snapshot
+        else None
+    )
+    plan_observation = live_snapshot.get("plan_observation") if isinstance(live_snapshot, dict) else None
+    if isinstance(plan_observation, dict):
+        live_observation = live_observation or {}
+        live_observation["plan"] = {
+            key: plan_observation.get(key)
+            for key in ("status", "source", "observed_at", "complete", "degraded", "error")
+            if plan_observation.get(key) is not None
+        }
     return {
         "schema_version": 5,
         "section": "CURRENT_STATE",
@@ -502,11 +537,7 @@ def build_authoritative_current_state(
             "HARDWARE": {name: section for name, section in state_sections.items()
                          if name not in {"plan", "executor", "droplets", "routine", "temperature_routine", "execution_wait"}},
             "TIMELINE": build_current_timeline(state_sections),
-            "live_observation": {
-                "observed_at": str(live_snapshot.get("updated_at") or "") or None,
-                "degraded": bool(live_snapshot.get("live_poll_degraded")),
-                "error": short_text(str(live_snapshot.get("live_poll_error") or ""), 800) or None,
-            } if isinstance(live_snapshot, dict) and live_snapshot else None,
+            "live_observation": live_observation,
         },
         "COMPLETED_STEPS": {
             "count": len(completed_steps),
@@ -2643,7 +2674,7 @@ def build_run_memory(events: list[dict[str, Any]]) -> dict[str, Any]:
     for index, event in enumerate(events):
         event_type = str(event.get("type") or "event")
         type_counts[event_type] = type_counts.get(event_type, 0) + 1
-        if event_type in {"agent_prompt", "agent_steer"} and event.get("prompt"):
+        if event_type in {"agent_prompt", "agent_steer", "ai_eval_prompt"} and event.get("prompt"):
             prompts.append(str(event.get("prompt")))
         if event_type == "agent_response" and (event.get("text") or event.get("error")):
             responses.append(str(event.get("text") or event.get("error")))
