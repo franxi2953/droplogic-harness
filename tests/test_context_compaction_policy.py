@@ -163,7 +163,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
              "result": {"executor": {"frames_executed": 117, "total_frames": 117, "is_executing": False}}},
             {"type": "mcp_tool_result", "tool": "pause_timeline", "ok": True, "t": 3, "result": {"ok": True}},
         ]
-        state = build_authoritative_current_state(events)
+        state = build_authoritative_current_state(events, {"updated_at": "2026-10-13T00:00:00Z",
+            "runtime": {"executor": {"frames_executed": 117, "is_executing": False}}})
         self.assertEqual(state["RUN_CONTEXT"]["run_id"], "new-run")
         self.assertEqual(state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "inherited_or_unattributed")
         self.assertFalse(state["RUN_CONTEXT"]["completed_execution_in_current_run"])
@@ -174,7 +175,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             {"type": "mcp_tool_result", "tool": "load_system", "call_event_id": 1, "t": 2, "ok": True,
              "result": {"executor": {"is_executing": False, "frames_executed": 0}, "plan": {"frame_count": 1}}},
         ]
-        reset = build_authoritative_current_state(events)
+        reset = build_authoritative_current_state(events, {"updated_at": "2026-10-13T00:00:00Z",
+            "runtime": {"executor": {"frames_executed": 0, "is_executing": False}}})
         self.assertEqual(reset["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "current_run_reset")
         self.assertFalse(reset["RUN_CONTEXT"]["completed_execution_in_current_run"])
         events.extend([
@@ -183,7 +185,8 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             {"type": "execution_wait_finished", "t": 4, "operation_id": "new-op", "source": "execution_wait",
              "state": {"ok": True, "completed": True, "executor_status": {"frames_executed": 20}}},
         ])
-        executed = build_authoritative_current_state(events)
+        executed = build_authoritative_current_state(events, {"updated_at": "2026-10-13T00:00:01Z",
+            "runtime": {"executor": {"frames_executed": 20, "is_executing": False}}})
         self.assertEqual(executed["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["EXECUTOR"]["work_scope"], "current_run")
         self.assertTrue(executed["RUN_CONTEXT"]["completed_execution_in_current_run"])
 
@@ -275,139 +278,29 @@ class ContextCompactionPolicyTests(unittest.TestCase):
             "40/41/40/39 V",
         )
 
-    def test_current_state_supersedes_run_start_false_after_successful_load(self) -> None:
-        events = [
-            {
-                "type": "timeline_default_off",
-                "t": 1.0,
-                "ts": "2026-09-13T13:54:58+00:00",
-                "reason": "mcp_not_running",
-                "system_loaded": False,
-            },
-            {
-                "type": "mcp_tool_call",
-                "t": 2.0,
-                "ts": "2026-09-13T13:57:23+00:00",
-                "tool": "load_system",
-                "arguments": {"system": "boxmini", "reset_matrix": True},
-            },
-            {
-                "type": "mcp_tool_result",
-                "t": 3.0,
-                "ts": "2026-09-13T13:57:24+00:00",
-                "tool": "load_system",
-                "call_event_id": 2.0,
-                "ok": True,
-                "result": {"ok": True},
-            },
-        ]
-        for index in range(140):
-            events.append(
-                {
-                    "type": "agent_note",
-                    "t": 4.0 + index,
-                    "ts": f"2026-09-13T14:{index // 60:02d}:{index % 60:02d}+00:00",
-                    "message": "long-running protocol step " + ("x" * 300),
-                }
-            )
-
-        compacted = build_model_context(events, target_chars=20_000, recent_event_target=20)
+    def test_agent_load_result_does_not_supply_current_hardware_state(self) -> None:
+        events = [{"type": "mcp_tool_result", "tool": "load_system", "ok": True,
+                   "arguments": {"system": "boxmini"}, "result": {"ok": True}}]
         current = build_authoritative_current_state(events)
-        historical = build_historical_timeline(events)
+        self.assertNotIn("system_loaded", current["CURRENT_STATE_ESSENTIAL"]["facts"])
+        self.assertFalse(current["CURRENT_STATE_ESSENTIAL"]["lifecycle"]["do_not_repeat_initialization"])
 
-        self.assertTrue(compacted.compacted)
-        essential = current["CURRENT_STATE_ESSENTIAL"]
-        self.assertIs(essential["facts"]["system_loaded"]["value"], True)
-        self.assertEqual(essential["facts"]["loaded_system"]["value"], "boxmini")
-        self.assertEqual(essential["facts"]["system_loaded"]["source"], "successful_tool:load_system")
-        self.assertEqual(
-            essential["lifecycle"],
-            {
-                "initialization_completed": True,
-                "initialized_at": "2026-09-13T13:57:24+00:00",
-                "initialized_in_current_run": True,
-                "initialization_tool": "load_system",
-                "system": "boxmini",
-                "matrix_reset_confirmed": True,
-                "do_not_repeat_initialization": True,
-            },
-        )
-        run_start = next(
-            event for event in historical["events"]
-            if event.get("type") == "timeline_default_off"
-        )
-        self.assertEqual(run_start["_temporal_semantics"], "past_event")
-        self.assertEqual(run_start["_state_relevance"], "superseded_historical_state")
-        self.assertEqual(run_start["_superseded_by"]["tool"], "load_system")
+    def test_dashboard_observation_is_not_replaced_by_newer_agent_result(self) -> None:
+        events = [{"type": "mcp_tool_result", "tool": "load_system", "ok": True,
+                   "ts": "2099-01-01T00:00:00Z", "result": {"system": {"loaded": True}}}]
+        live = {"updated_at": "2026-10-13T00:00:00Z", "runtime": {"system": {"loaded": False}}}
+        current = build_authoritative_current_state(events, live)
+        self.assertFalse(current["CURRENT_STATE_ESSENTIAL"]["facts"]["system_loaded"]["value"])
 
-    def test_older_live_snapshot_cannot_override_newer_confirmed_tool_result(self) -> None:
-        events = [
-            {
-                "type": "mcp_tool_call",
-                "t": 1.0,
-                "ts": "2026-09-13T15:36:26+00:00",
-                "tool": "load_system",
-                "arguments": {"system": "boxmini"},
-            },
-            {
-                "type": "mcp_tool_result",
-                "t": 2.0,
-                "ts": "2026-09-13T15:36:27+00:00",
-                "tool": "load_system",
-                "call_event_id": 1.0,
-                "ok": True,
-                "result": {"ok": True},
-            },
-        ]
-        stale_live = {
-            "updated_at": "2026-09-13T15:36:20+00:00",
-            "runtime": {"system_loaded": False},
-            "scene": {"timeline": {"paused": True}},
-        }
-
-        current = build_authoritative_current_state(events, stale_live)
-
-        essential = current["CURRENT_STATE_ESSENTIAL"]
-        self.assertIs(essential["facts"]["system_loaded"]["value"], True)
-        self.assertEqual(essential["facts"]["system_loaded"]["observed_at"], "2026-09-13T15:36:27+00:00")
-        self.assertEqual(essential["live_observation"]["observed_at"], "2026-09-13T15:36:20+00:00")
-
-    def test_degraded_live_snapshot_cannot_replace_confirmed_state(self) -> None:
-        events = [
-            {
-                "type": "mcp_tool_call",
-                "t": 1.0,
-                "ts": "2026-09-13T15:36:26+00:00",
-                "tool": "load_system",
-                "arguments": {"system": "boxmini", "reset_matrix": True},
-            },
-            {
-                "type": "mcp_tool_result",
-                "t": 2.0,
-                "ts": "2026-09-13T15:36:27+00:00",
-                "tool": "load_system",
-                "call_event_id": 1.0,
-                "ok": True,
-                "result": {"ok": True, "plan": {"available": True, "frame_count": 400}},
-            },
-        ]
-        degraded_live = {
-            "updated_at": "2026-09-13T15:40:00+00:00",
-            "live_poll_degraded": True,
-            "live_poll_error": "runtime status timed out",
-            "runtime": {
-                "system": {"loaded": False},
-                "plan": {"available": False, "frame_count": 0},
-            },
-        }
-
-        current = build_authoritative_current_state(events, degraded_live)
-        essential = current["CURRENT_STATE_ESSENTIAL"]
-
-        self.assertTrue(essential["facts"]["system_loaded"]["value"])
-        self.assertEqual(essential["TIMELINE"]["PLAN"]["value"]["total_frames"], 400)
-        self.assertTrue(essential["live_observation"]["degraded"])
-        self.assertEqual(essential["live_observation"]["error"], "runtime status timed out")
+    def test_degraded_read_does_not_fall_back_to_confirmed_tool_result(self) -> None:
+        events = [{"type": "mcp_tool_result", "tool": "load_system", "ok": True,
+                   "result": {"system": {"loaded": True}, "plan": {"frame_count": 400}}}]
+        live = {"updated_at": "2026-10-13T00:00:00Z", "live_poll_degraded": True,
+                "live_poll_error": "runtime status timed out", "runtime": {"system": {"loaded": False}}}
+        current = build_authoritative_current_state(events, live)
+        self.assertNotIn("system_loaded", current["CURRENT_STATE_ESSENTIAL"]["facts"])
+        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"], {})
+        self.assertTrue(current["CURRENT_STATE_ESSENTIAL"]["live_observation"]["degraded"])
 
     def test_current_state_projects_live_progress_without_historical_mcp_envelopes(self) -> None:
         events = [
@@ -630,7 +523,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         self.assertNotIn("Old reasoning", json.dumps(ledger))
         self.assertLess(len(json.dumps(ledger)), 15_000)
         self.assertLess(len(json.dumps(ledger["last"])), 650)
-        self.assertEqual(current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["PLAN"]["value"]["total_frames"], 20_000)
+        self.assertNotIn("PLAN", current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"])
 
     def test_latest_tool_error_keeps_retry_instructions_without_duplicate_envelope(self) -> None:
         events = [
@@ -661,9 +554,7 @@ class ContextCompactionPolicyTests(unittest.TestCase):
         encoded = json.dumps(latest)
 
         self.assertFalse(latest["ok"])
-        self.assertEqual(latest["result"]["reason"], "footprint_collision")
-        self.assertEqual(latest["result"]["required_next_tool"]["tool"], "update_droplet_target")
-        self.assertEqual(latest["result"]["recommended_status_call"]["tool"], "droplets_summary")
+        self.assertNotIn("result", latest)
         self.assertNotIn("duplicatedduplicated", encoded)
 
     def test_execute_segment_latest_result_keeps_wait_contract_without_snapshots(self) -> None:

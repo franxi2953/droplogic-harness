@@ -86,7 +86,7 @@ def test_inventory_unavailable_cannot_be_mistaken_for_known_empty(available, exp
     current = state(runtime={"state_views": {"executed": {"inventory_available": available,
                                                            "droplets": [], "active_droplet_ids": []}}})
     inventory = model_view(current)["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["DROPLETS"]
-    assert inventory["active_droplets"] == expected
+    assert inventory["members"] == expected
     assert "inventory_available" not in inventory
     assert "inventory_count" not in inventory
 
@@ -113,12 +113,12 @@ def test_wait_keeps_event_filter_expiry_and_remaining_triggers_without_internal_
         "expires_at": 9999999999, "remaining_triggers": 3}]
 
 
-def test_projection_keeps_failed_call_diagnostics_and_does_not_mutate_internal_observations():
+def test_projection_keeps_failed_call_in_history_and_does_not_mutate_observations():
     current = state(events=[{"type": "mcp_tool_result", "tool": "move_stage", "ok": False,
         "error": "Stage unavailable", "result": {"required_next_tool": "health_check"},
         "ts": "2026-10-12T16:00:00Z"}])
     before = deepcopy(current)
     view = current_state_for_model(current)
-    assert view["LATEST_TOOL_RESULT"]["error"] == "Stage unavailable"
-    assert view["LATEST_TOOL_RESULT"]["result"]["required_next_tool"] == "health_check"
+    assert "LATEST_TOOL_RESULT" not in view
+    assert current["LATEST_TOOL_RESULT"]["ok"] is False
     assert current == before

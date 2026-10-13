@@ -28,46 +28,78 @@ LIVE_PLAN_POLL_MIN_INTERVAL_SECONDS = 0.75
 
 
 class LiveSnapshotMixin:
-    async def observe_current_plan_after_tool(self, result: Any, *, not_before: float) -> dict[str, Any] | None:
-        """Resolve sparse mutation counts to real plan events before the next inference.
+    async def collect_current_state_snapshot(self) -> dict[str, Any]:
+        """Read authoritative DropLogic state silently at an inference boundary.
 
-        The dashboard's scene publisher and MCP mutation replies are separate
-        transports. A scene may still contain the previous plan when a reply
-        arrives. Never attach that older index to the reply's new frame count.
-        This read is observation only, not another agent tool invocation.
+        This snapshot is private to CURRENT_STATE compilation: no agent tool
+        event, tool result message, cached scene or previous-turn result is used.
+        Separate read failures leave only the affected surface unknown.
         """
-        payload = compact_tool_payload(result)
-        plan = find_named_mapping(payload, "plan")
-        if not isinstance(plan, dict) or any(isinstance(plan.get(key), (list, tuple))
-                                            for key in ("events", "actions", "recent_events", "event_index", "tasks")):
-            return None
-        live = getattr(self, "live", None) or {}
-        try:
-            scene = await self.read_dashboard_scene_snapshot_async(
-                runtime_session_id=live_runtime_session_id(live.get("runtime")),
-            )
-            scene_plan = scene.get("plan") if isinstance(scene, dict) else None
-            captured = number_or_none(scene.get("updated_at")) if isinstance(scene, dict) else None
-            if (scene.get("available") and captured is not None and captured >= not_before
-                    and isinstance(scene_plan, dict)
-                    and scene_plan.get("frame_count") == plan.get("frame_count")
-                    and scene_plan.get("event_count") == plan.get("event_count")):
-                projected = project_current_state_section("plan", scene_plan)
-                if projected and projected.get("task_index_available"):
-                    return projected
-        except Exception:
-            # An observation failure must not turn a successful mutation into
-            # a failed tool call (which might then be repeated).
-            pass
-        try:
-            inspected = await self.mcp.call_tool("plan_summary", {"detail": "full"}, read_timeout_seconds=5.0)
-            full_plan = compact_tool_payload(inspected)
-            projected = project_current_state_section("plan", full_plan)
-            if projected and projected.get("task_index_available"):
-                return projected
-        except Exception:
-            pass
-        return None
+        started_at = datetime.now(timezone.utc).isoformat()
+        snapshot: dict[str, Any] = {"updated_at": started_at, "state_observations": {}}
+        observations = snapshot["state_observations"]
+        errors = []
+
+        async def read(name: str, tool: str, arguments=None):
+            result = await self.safe_tool(tool, arguments or {}, timeout_seconds=5.0,
+                                          via="dashboard_current_state")
+            payload = compact_tool_payload(result)
+            ok = (result.get("ok") is True and isinstance(payload, dict)
+                  and not payload.get("isError") and payload.get("ok") is not False
+                  and not payload.get("error"))
+            observation = {"status": "fresh" if ok else "degraded", "source": tool,
+                           "observed_at": datetime.now(timezone.utc).isoformat()}
+            if ok:
+                snapshot[name] = payload
+            else:
+                error = str(result.get("error") or (payload.get("error") if isinstance(payload, dict) else None)
+                            or "Invalid state readout")
+                observation["error"] = error
+                errors.append(f"{tool}: {error}")
+            observations[name] = observation
+            return payload if ok else None
+
+        if not self.mcp.running:
+            snapshot["runtime"] = {"system": {"loaded": False}}
+            snapshot["mcp_running"] = False
+            observations["runtime"] = {"status": "fresh", "source": "dashboard_mcp_lifecycle",
+                                       "observed_at": started_at}
+        else:
+            snapshot["mcp_running"] = True
+            runtime = await read("runtime", "runtime_status")
+            system = find_named_mapping(runtime, "system")
+            # A failed runtime read must not resurrect cached state or prevent
+            # independent surfaces from reporting their own fresh observations.
+            loaded = system.get("loaded") if isinstance(system, dict) else None
+            if loaded is not False:
+                await asyncio.gather(
+                    read("state", "state_summary"),
+                    read("voltage", "matrix_voltage_status"),
+                    read("execution", "execution_status_summary", {"include_visualizers": True}),
+                    read("registered", "droplets_summary", {"detail": "full", "active_only": False}),
+                    read("plan", "plan_summary", {"detail": "full"}),
+                    read("temperature_routine", "temperature_routine_status"),
+                )
+                state = snapshot.get("state")
+                voltage = snapshot.get("voltage")
+                # Carry voltage failures explicitly; never substitute configured
+                # voltage for measured channel values.
+                if observations.get("voltage", {}).get("status") != "fresh":
+                    voltage = {"ok": False, "error": observations["voltage"].get("error")}
+                snapshot["state"] = attach_matrix_voltage_status(state, voltage)
+                execution = snapshot.get("execution") or {}
+                if isinstance(execution.get("visualizers"), dict):
+                    snapshot["visualizers"] = execution["visualizers"]
+                    observations["visualizers"] = observations["execution"]
+                if "registered" in snapshot:
+                    snapshot["registered"] = {"droplets": snapshot["registered"]}
+                if "plan" in snapshot:
+                    snapshot["plan"] = {"plan": snapshot["plan"]}
+            snapshot["plan_observation"] = observations.get("plan")
+        snapshot["live_poll_degraded"] = bool(errors)
+        snapshot["live_poll_error"] = "; ".join(errors) if errors else None
+        snapshot["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return snapshot
 
     _BOXMINI_INITIALIZATION_PHASES = (
         ("BOXMini initialization started", 5, "Starting BoxMini initialization"),

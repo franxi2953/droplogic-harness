@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import re
 import json
+import inspect
 import time
 from math import ceil
 from collections.abc import AsyncIterable, Awaitable, Callable
@@ -50,6 +51,7 @@ RETRY_PAYLOAD_EVENT_LOG_TARGET_CHARS = 70_000
 RETRY_PAYLOAD_MIN_EVENT_LOG_TARGET_CHARS = 16_000
 RETRY_PAYLOAD_MIN_TOOL_OUTPUT_CHARS = 1_500
 MODEL_ATTACHMENTS_KEY = "_cockpit_model_attachments"
+TOOL_CALL_EVENT_ID_KEY = "_cockpit_call_event_id"
 RECENT_INPUT_TOOL_PAIRS_KEEP = 2
 RECENT_INPUT_TOOL_RESULT_WINDOW = 8
 MAX_ACTIVE_TOOL_OUTPUT_CHARS = 2_500
@@ -69,6 +71,57 @@ RESPONSE_CONTEXT_SCHEMA_VERSION = 2
 MAX_RESPONSE_CONTEXT_CHARS = 100_000
 MIN_RESPONSE_CONTEXT_CHARS = 20_000
 ContextCaptureCallback = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any] | None]]
+
+
+async def resolve_current_state(provider, events=None):
+    """Support synchronous test/legacy callbacks and silent async state readers."""
+    if provider is None:
+        return build_authoritative_current_state(events or [])
+    state = provider()
+    return await state if inspect.isawaitable(state) else state
+
+
+async def refresh_request_current_state(payload, state_provider, events, conversation_turn,
+                                        objective_reference, prompt=None):
+    if state_provider is None:
+        return None
+    current = await resolve_current_state(state_provider, events)
+    items = payload.get("input", payload.get("messages", []))
+    if prompt is not None:
+        if "system" in payload and "messages" in payload:
+            refresh_cached_active_goal(items, current)
+            _, objective_reference = objective_context_messages(current, prompt)
+        else:
+            objective_reference = replace_objective_context_messages(items, current, prompt, append_only=True)
+    text = current_state_message(current, conversation_turn=conversation_turn,
+                                 objective_reference=objective_reference)["content"]
+    for item in items:
+        if isinstance(item.get("content"), str) and is_dashboard_current_state_message(item):
+            item["content"] = text
+        elif isinstance(item.get("content"), list):
+            for block in item["content"]:
+                if str(block.get("text", "")).startswith(DASHBOARD_CURRENT_STATE_PREFIX):
+                    block["text"] = text
+    return current
+
+
+def tool_history_metadata(result, tool, session=None):
+    """Track recorder identity and observation time, never infer live state."""
+    call_event_id = None
+    if isinstance(result, dict):
+        call_event_id = result.pop(TOOL_CALL_EVENT_ID_KEY, None)
+        if call_event_id is None:
+            reference = result.get("evidence_ref") or result.get("result_detail")
+            if isinstance(reference, dict):
+                call_event_id = reference.get("call_event_id")
+    if session is not None and call_event_id is not None:
+        identifier = str(call_event_id)
+        if identifier not in session.represented_call_ids:
+            session.represented_call_ids.append(identifier)
+    return {"LATEST_TOOL_RESULT": {"tool": tool, "observed_at": time.time(),
+                                   "call_event_id": call_event_id}}
+
+
 DASHBOARD_CONTEXT_PREFIX = "Curated dashboard event log JSON for model context:\n"
 DASHBOARD_CURRENT_STATE_PREFIX = "CURRENT_STATE (authoritative, replaceable):\n"
 DASHBOARD_HISTORICAL_PREFIX = "HISTORICAL_TIMELINE (past events only, compactable):\n"
@@ -83,8 +136,8 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "For hardware actions, proceed carefully, report errors, and do not claim success "
     "unless the tool result confirms it. CURRENT_STATE is the only authoritative state block; "
     "read it in order as CURRENT_STATE_ESSENTIAL, COMPLETED_STEPS, PENDING_OBJECTIVE, RUN_CONTEXT, ACTIVE_EVENT_WAITS, "
-    "and LATEST_TOOL_RESULT. CURRENT_STATE_ESSENTIAL describes what is true now. "
-    "The dashboard rebuilds CURRENT_STATE immediately before each model round from the latest live snapshot and run events; "
+    "which describe current observations and this run. Tool outcomes remain in the transcript. "
+    "The dashboard rebuilds CURRENT_STATE immediately before each model round from silent authoritative DropLogic reads; "
     "treat fields present there as the current observation and do not re-query them just to rediscover them. "
     "Query again only when a field is missing, marked degraded or stale, or a hardware action needs newer confirmation. "
     "CURRENT_STATE_ESSENTIAL.HARDWARE contains selected module state, including matrix.voltage_values. "
@@ -94,7 +147,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "When known, frames after that cursor through planned_through remain unexecuted. tasks=null means the index is unknown. "
     "omitted_prefix omits only older task descriptions, never plan frames. Planning success, targets_reached "
     "and executor progress alone do not prove the plan's pending tail executed. "
-    "Use HARDWARE, TIMELINE and LATEST_TOOL_RESULT before repeating a status query, but prefer a newer "
+    "Use HARDWARE and TIMELINE before repeating a status query, but prefer a newer "
     "CURRENT_STATE_ESSENTIAL observation for live hardware decisions. COMPLETED_STEPS is a "
     "compact ledger of confirmed successful calls in this run; bounded arguments and outcomes are "
     "historical evidence, not proof that planned work executed. Continue from that ledger rather "
@@ -107,15 +160,14 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "ACTIVE_EVENT_WAITS lists all pending event-driven continuations for this run; do not arm duplicates. "
     "ACTIVE_EVENT_WAITS is a list; matching future events resume the saved context, and [] means no continuation is armed. "
     "state_error means live observation failed; confirm relevant state before hardware action. "
-    "The TIMELINE.DROPLETS includes a refreshed compact active_droplets inventory with IDs, origin/top-left "
+    "The TIMELINE.DROPLETS includes a refreshed compact members inventory with IDs, origin/top-left "
     "positions, targets, geometry, status, names, descriptions, parent IDs and verified state when supplied by MCP. "
     "In that field true means the last visual check found it, false means it did not, and null means unchecked or "
     "invalidated. Use that "
     "inventory before calling droplets_summary; request droplets_summary(droplet_ids=[...]) or droplet_info for "
     "specific missing or historical details. "
     "CURRENT_STATE is replaced after each MCP round and between dashboard conversation turns. Within one turn, read later "
-    "RECENT_TOOL_TRANSCRIPT results in order: they supersede snapshot facts only when they explicitly "
-    "report a newer value. HISTORICAL_TIMELINE contains timestamped past events only "
+    "RECENT_TOOL_TRANSCRIPT results in order as historical evidence; they never replace current state. HISTORICAL_TIMELINE contains timestamped past events only "
     "and must never override CURRENT_STATE. Narrative memory is orientation only. If a fact needed "
     "for a lifecycle or hardware action is unknown in CURRENT_STATE, query the relevant status tool "
     "instead of inferring it from history. Assistant tool calls and their paired results form the "
@@ -1382,7 +1434,7 @@ class AiProvider:
                    "on_reasoning": tracked_reasoning, "on_context_capture": tracked_capture})
             all_calls.extend(result.get("tool_calls") or [])
             all_reasoning.extend(result.get("reasoning") or [])
-            current = options["current_state_provider"]() if options.get("current_state_provider") else {}
+            current = await resolve_current_state(options.get("current_state_provider"))
             objective = current.get("PENDING_OBJECTIVE") or {}
             waits = current.get("ACTIVE_EVENT_WAITS") or {}
             visible = strip_next_guides_metadata(str(result.get("text") or ""))
@@ -1431,7 +1483,7 @@ class AiProvider:
         response_session_path: str | Path | None = None,
         response_session_profile_id: str | None = None,
         response_context_max_chars: int | None = None,
-        current_state_provider: Callable[[], dict[str, Any]] | None = None,
+        current_state_provider: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -1488,7 +1540,7 @@ class AiProvider:
 
         current, history, _request = dashboard_context_sections(events, prompt)
         if current_state_provider is not None:
-            current = current_state_provider()
+            current = await resolve_current_state(current_state_provider)
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         response_tools = mcp_tools_to_response_tools(tools)
@@ -1579,6 +1631,8 @@ class AiProvider:
         if compaction_details is not None and on_context_compacted is not None:
             await on_context_compacted(compaction_details)
 
+        current = await refresh_request_current_state(payload, current_state_provider, state_events,
+                                                      conversation_turn, objective_reference, prompt) or current
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "responses")
         request_started = time.monotonic()
         data, recovered_capture = await self._post_response_with_tool_history_recovery(
@@ -1645,6 +1699,7 @@ class AiProvider:
                 name = call["name"]
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
+                metadata = tool_history_metadata(result, name, response_session)
                 result, attachments = pop_model_attachments(result)
                 synthetic_event = {
                     "type": "mcp_tool_result",
@@ -1655,19 +1710,9 @@ class AiProvider:
                     "ts": time.time(),
                 }
                 state_events.append(synthetic_event)
-                current = (
-                    current_state_provider()
-                    if current_state_provider is not None
-                    else build_authoritative_current_state(state_events)
-                )
-                latest = current.get("LATEST_TOOL_RESULT") or {}
-                if response_session and latest.get("tool") == name and latest.get("call_event_id") is not None:
-                    call_event_id = str(latest["call_event_id"])
-                    if call_event_id not in response_session.represented_call_ids:
-                        response_session.represented_call_ids.append(call_event_id)
                 compacted_result = annotate_recent_tool_result(
                     compact_chat_tool_result(result, round_tool_output_chars, tool=name),
-                    current,
+                    metadata,
                     name,
                     conversation_turn=conversation_turn,
                     mcp_round=round_index + 1,
@@ -1748,6 +1793,8 @@ class AiProvider:
             if compaction_details is not None and on_context_compacted is not None:
                 await on_context_compacted(compaction_details)
             round_index += 1
+            current = await refresh_request_current_state(followup, current_state_provider, state_events,
+                                                          conversation_turn, objective_reference, prompt) or current
             context_capture = await capture_context_payload(on_context_capture, followup, round_index, "responses")
             request_started = time.monotonic()
             data, recovered_capture = await self._post_response_with_tool_history_recovery(
@@ -1858,7 +1905,7 @@ class AiProvider:
         session_key: str | None = None,
         session_path: str | Path | None = None,
         session_profile_id: str | None = None,
-        current_state_provider: Callable[[], dict[str, Any]] | None = None,
+        current_state_provider: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -1870,7 +1917,7 @@ class AiProvider:
     ) -> dict[str, Any]:
         current, history, _request = dashboard_context_sections(events, prompt)
         if current_state_provider is not None:
-            current = current_state_provider()
+            current = await resolve_current_state(current_state_provider)
         state_events = list(events)
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         stable_pinned, selected_guides, guide_feedback = turn_scoped_context(pinned_context)
@@ -1904,6 +1951,8 @@ class AiProvider:
         compaction_details = self.enforce_context_budget(payload, "chat_completions")
         if compaction_details is not None and on_context_compacted is not None:
             await on_context_compacted(compaction_details)
+        current = await refresh_request_current_state(payload, current_state_provider, state_events,
+                                                      conversation_turn, objective_reference, prompt) or current
         context_capture = await capture_context_payload(on_context_capture, payload, 0, "chat_completions")
         request_started = time.monotonic()
         data = await self._post_chat_completion(
@@ -1959,9 +2008,9 @@ class AiProvider:
                 arguments = call["arguments"]
                 result = await call_tool(name, arguments)
                 result, attachments = pop_model_attachments(result)
-                # Build a replaceable state block from the latest successful
-                # result.  It is refreshed before the next model request; it
-                # never competes with stale historical events.
+                metadata = tool_history_metadata(result, name, session)
+                # Tool replies remain historical evidence. The dashboard state
+                # reader independently refreshes CURRENT_STATE for the next request.
                 synthetic_event = {
                     "type": "mcp_tool_result",
                     "tool": name,
@@ -1971,17 +2020,9 @@ class AiProvider:
                     "ts": time.time(),
                 }
                 state_events.append(synthetic_event)
-                current = (
-                    current_state_provider()
-                    if current_state_provider is not None
-                    else build_authoritative_current_state(state_events)
-                )
-                latest = current.get("LATEST_TOOL_RESULT") or {}
-                if session and latest.get("tool") == name and latest.get("call_event_id") is not None:
-                    session.represented_call_ids.append(str(latest["call_event_id"]))
                 image_messages.extend(chat_attachment_messages(name, call["call_id"], attachments))
                 compacted_result = annotate_recent_tool_result(
-                    compact_chat_tool_result(result, round_tool_output_chars, tool=name), current, name
+                    compact_chat_tool_result(result, round_tool_output_chars, tool=name), metadata, name
                 )
                 tool_calls.append({"name": name, "arguments": arguments, "result": compacted_result})
                 messages.append(
@@ -2033,6 +2074,8 @@ class AiProvider:
             if compaction_details is not None and on_context_compacted is not None:
                 await on_context_compacted(compaction_details)
             round_index += 1
+            current = await refresh_request_current_state(followup, current_state_provider, state_events,
+                                                          conversation_turn, objective_reference, prompt) or current
             context_capture = await capture_context_payload(on_context_capture, followup, round_index, "chat_completions")
             request_started = time.monotonic()
             data = await self._post_chat_completion(
@@ -2114,7 +2157,7 @@ class AiProvider:
         tools: list[dict[str, Any]],
         call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
         pinned_context: str | None = None,
-        current_state_provider: Callable[[], dict[str, Any]] | None = None,
+        current_state_provider: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -2144,7 +2187,7 @@ class AiProvider:
         tools: list[dict[str, Any]],
         call_tool: Callable[[str, dict[str, Any]], Awaitable[Any]],
         pinned_context: str | Callable[[], str] | None = None,
-        current_state_provider: Callable[[], dict[str, Any]] | None = None,
+        current_state_provider: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
         on_reasoning: Callable[[str, int], Awaitable[None]] | None = None,
         on_text: Callable[[str, int], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -2160,7 +2203,7 @@ class AiProvider:
         """Cache conversation evidence with one replaceable, authoritative state."""
         current, history, _ = dashboard_context_sections(events, prompt)
         if current_state_provider is not None:
-            current = current_state_provider()
+            current = await resolve_current_state(current_state_provider)
         state_events = list(events)
 
         def initial_messages(memory: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2259,7 +2302,7 @@ class AiProvider:
 
         while True:
             if current_state_provider is not None:
-                current = current_state_provider()
+                current = await resolve_current_state(current_state_provider)
             refresh_cached_active_goal(messages, current)
             pinned = pinned_context() if callable(pinned_context) else pinned_context or ""
             stable_pinned, turn_guides = split_pinned_context(pinned)
@@ -2270,8 +2313,8 @@ class AiProvider:
                 "authoritative CURRENT_STATE. Read that block "
                 "first on every round. CURRENT_OPERATING_GUIDES immediately before current state contains only "
                 "the currently selected detailed guides. Tool results, assistant reasoning and narrative "
-                "memory in the transcript are ordered causal evidence. Later tool results in the same "
-                "conversation turn supersede snapshot facts only when they explicitly report a newer value. "
+                "memory in the transcript are ordered causal evidence. Tool results never replace the "
+                "dashboard's independently refreshed current state. "
                 "The dashboard replaces current state and guide selection; it does not retain old copies."
             )
             objective_input, objective_reference = objective_context_messages(current, prompt)
@@ -2362,6 +2405,8 @@ class AiProvider:
                 await compact_prefix(force=True)
                 capture = await capture_context_payload(on_context_capture, payload, round_index, "anthropic_messages")
 
+            current = await refresh_request_current_state(payload, current_state_provider, state_events,
+                                                          conversation_turn, objective_reference, prompt) or current
             capture = await capture_context_payload(on_context_capture, payload, round_index, "anthropic_messages")
             started = time.monotonic()
             data = await self._post_anthropic_message(
@@ -2434,20 +2479,16 @@ class AiProvider:
                 name, arguments = call["name"], call["arguments"]
                 result = await call_tool(name, arguments)
                 ok = not (isinstance(result, dict) and (result.get("ok") is False or result.get("isError")))
+                metadata = tool_history_metadata(result, name, session)
                 result, attachments = pop_model_attachments(result)
                 state_events.append({
                     "type": "mcp_tool_result", "tool": name, "ok": ok,
                     "result": deepcopy(result), "arguments": arguments, "ts": time.time(),
                 })
-                current = (current_state_provider() if current_state_provider is not None
-                           else build_authoritative_current_state(state_events))
-                latest = current.get("LATEST_TOOL_RESULT") or {}
-                if session and latest.get("tool") == name and latest.get("call_event_id") is not None:
-                    session.represented_call_ids.append(str(latest["call_event_id"]))
                 next_image_blocks.extend(anthropic_attachment_blocks(name, call["call_id"], attachments))
                 compacted = annotate_recent_tool_result(
                     compact_chat_tool_result(result, output_limit, tool=name),
-                    current,
+                    metadata,
                     name,
                     conversation_turn=conversation_turn,
                     mcp_round=round_index + 1,
@@ -4256,6 +4297,7 @@ def mixed_tool_result_chars(content: Any) -> int:
 def pop_model_attachments(result: Any) -> tuple[Any, list[dict[str, Any]]]:
     if not isinstance(result, dict):
         return result, []
+    result.pop(TOOL_CALL_EVENT_ID_KEY, None)
     attachments = result.pop(MODEL_ATTACHMENTS_KEY, [])
     if not isinstance(attachments, list):
         attachments = []

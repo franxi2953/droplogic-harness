@@ -29,7 +29,7 @@ AGENT_VISUALIZER_JPEG_QUALITY = 82
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, TOOL_CALL_EVENT_ID_KEY
     from backend.context_stack import build_context_stack
     from backend.agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
@@ -90,7 +90,7 @@ if __package__ in {None, ""}:
         visualizer_attachment_label,
     )
 else:
-    from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, TOOL_CALL_EVENT_ID_KEY
     from .context_stack import build_context_stack
     from .agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
@@ -5690,45 +5690,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             }
             agent_continuity_state: dict[str, Any] = {}
 
-            async def refresh_live_before_next_model(*, force_plan_refresh: bool = False, reason: str = "agent_round") -> None:
-                """Publish a fresh hardware/plan observation before model context is built."""
-                if not self.mcp.running:
-                    return
-                try:
-                    self.live = await self.collect_live_snapshot(
-                        include_state=True,
-                        include_streamer_frame=False,
-                        prefer_scene_file=True,
-                        force_plan_refresh=force_plan_refresh,
-                    )
-                    await self.broadcast_live_json({"type": "live", "live": self.live})
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    await self.record(
-                        "live_poll_error",
-                        level="warning",
-                        source="agent_current_state_refresh",
-                        reason=reason,
-                        message=str(exc),
-                    )
-
-            async def refresh_live_after_agent_tool(tool: str) -> None:
-                # Read-only status tools already provide their historical result
-                # to the model. Mutations must be followed by a new live poll so
-                # the next CURRENT_STATE cannot inherit a pre-mutation plan.
-                status_tools = {
-                    "plan_summary", "timeline_status", "execution_status_summary",
-                    "executor_status", "runtime_status", "state_summary",
-                    "read_state", "matrix_summary", "matrix_voltage_status",
-                    "droplets_summary", "visualizer_status", "dashboard_scene",
-                }
-                await refresh_live_before_next_model(
-                    force_plan_refresh=tool not in status_tools,
-                    reason=f"after_{tool}",
-                )
-
-            async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+            async def dispatch_logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
                 if tool == VISUALIZER_CAPTURE_TOOL:
                     call_event = await self.record(
                         "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
@@ -6078,7 +6040,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 stage_motion_invoked = False
                 try:
                     tool_started = time.monotonic()
-                    tool_started_at = time.time()
                     mcp_auto_started = await self.ensure_mcp_started_for_tool(
                         via="agent",
                         tool=tool,
@@ -6151,8 +6112,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                     "tool": tool, "call_event_id": call_event.get("t")},
                     )
                     ok = mcp_tool_call_succeeded(result)
-                    plan_observation = (await self.observe_current_plan_after_tool(result, not_before=tool_started_at)
-                                        if ok else None)
                     result_fields = {
                         "tool": tool,
                         "ok": ok,
@@ -6161,8 +6120,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         "via": "agent",
                         **tool_context_metrics(model_result),
                     }
-                    if plan_observation is not None:
-                        result_fields["current_state_plan"] = plan_observation
                     dashboard_timing = self.dashboard_tool_timing(
                         result=result,
                         call_event=call_event,
@@ -6184,7 +6141,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         call_event_id=call_event.get("t"),
                         via="agent",
                     )
-                    await refresh_live_after_agent_tool(tool)
                     return model_result
                 except asyncio.CancelledError:
                     raise
@@ -6206,6 +6162,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         via="agent",
                     )
                     return {"error": str(exc), "isError": True}
+
+            async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+                before = len(agent_recorder.events_for_run(target_run_id))
+                result = await dispatch_logged_tool_call(tool, arguments)
+                if isinstance(result, dict):
+                    for event in reversed(agent_recorder.events_for_run(target_run_id)[before:]):
+                        if (event.get("type") in {"mcp_tool_result", "dashboard_tool_result"}
+                                and event.get("tool") == tool and event.get("via") == "agent"
+                                and event.get("call_event_id") is not None):
+                            result = {**result, TOOL_CALL_EVENT_ID_KEY: event["call_event_id"]}
+                            break
+                return result
 
             async def logged_reasoning(text: str, round_index: int) -> None:
                 await self.apply_agent_guide_declaration(
@@ -6469,25 +6437,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 return {"revision": guide_context_state["revision"], "guides": guides,
                         "memory": self.long_term_memory.context_text()[0]}
 
-            def fresh_current_state() -> dict[str, Any]:
+            async def fresh_current_state() -> dict[str, Any]:
+                # All provider/context engines await this callback before each
+                # inference. Reads are silent and independent of agent results.
+                live_for_state = await self.collect_current_state_snapshot()
                 latest_goal = self.goal_status()
                 is_active = latest_goal.get("status") == "active" and latest_goal.get("objective")
-                # Tool results can arrive before the background live poll has
-                # merged the scene file. Read the producer's atomic scene
-                # snapshot at the inference boundary so a just-created plan
-                # contributes its authoritative actions/frame spans in this
-                # very round. Session matching prevents a previous MCP
-                # process from reappearing after a restart.
-                live_for_state = self.live if isinstance(self.live, dict) else None
-                if isinstance(live_for_state, dict) and hasattr(self, "read_dashboard_scene_snapshot"):
-                    runtime = live_for_state.get("runtime")
-                    runtime_session_id = live_runtime_session_id(runtime)
-                    scene = self.read_dashboard_scene_snapshot(runtime_session_id=runtime_session_id)
-                    if isinstance(scene, dict) and scene.get("available"):
-                        live_for_state = self.merge_live_scene(live_for_state, scene)
                 state = build_authoritative_current_state(
-                    self.recorder.events_for_run(active_run_id),
-                    live_for_state,
+                    self.recorder.events_for_run(active_run_id), live_for_state,
                     objective=str(latest_goal["objective"]) if is_active else str(prompt or ""),
                     objective_source="active_goal" if is_active else "current_user_request",
                 )
@@ -6505,9 +6462,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 / "responses"
                 / f"{safe_filename(profile_id)}.json"
             )
-            # The model must receive a state snapshot whose plan comes from
-            # DropLogic itself, even when no timeline recording was started.
-            await refresh_live_before_next_model(force_plan_refresh=True, reason="before_initial_model_round")
             response = await turn_ai.ask_with_tools(
                 prompt,
                 model_context.events,

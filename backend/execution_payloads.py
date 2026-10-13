@@ -54,26 +54,9 @@ def _queue_summary(value: Any) -> Any:
 
 
 def _unwrap(value: Any) -> Any:
-    """Read common MCP envelopes without changing the recorded raw result."""
-    if isinstance(value, dict):
-        structured = value.get('structuredContent')
-        if isinstance(structured, dict):
-            return _unwrap(structured.get('result', structured))
-        content = value.get('content')
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get('text'), str):
-                    try:
-                        return _unwrap(__import__('json').loads(part['text']))
-                    except (ValueError, TypeError):
-                        pass
-        return value.get('result', value)
-    if isinstance(value, str) and value.lstrip().startswith(('{', '[')):
-        try:
-            return __import__('json').loads(value)
-        except ValueError:
-            pass
-    return value
+    """Use the common MCP decoder; application result fields have siblings."""
+    from .tool_payloads import canonical_tool_payload
+    return canonical_tool_payload(value)
 
 
 def _pick(value: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -98,12 +81,12 @@ def _shape(value: Any) -> Any:
     return {'cells': deepcopy(value)}
 
 
-def _droplet_rows(value: Any, *, include_description: bool = True) -> list[dict[str, Any]]:
+def _droplet_members(value: Any, *, include_description: bool = True) -> list[dict[str, Any]] | None:
     if not isinstance(value, dict):
-        return []
-    candidates = value.get('droplets') or value.get('active_droplets') or []
-    if not isinstance(candidates, list):
-        return []
+        return None
+    candidates = value.get('droplets', value.get('active_droplets'))
+    if not isinstance(candidates, list) or value.get('inventory_available') is False:
+        return None
     rows = []
     for item in candidates:
         if not isinstance(item, dict) or item.get('active') is False:
@@ -234,7 +217,8 @@ def _compact_status(tool: str, payload: dict[str, Any], ref: dict[str, Any]) -> 
                           'recommended_wait_seconds', 'job_id', 'routine_id', 'operation_id',
                           'execution_id', 'running', 'completed', 'cancel_requested',
                           'timed_out', 'current_frame', 'total_frames', 'frames_executed',
-                          'progress', 'breakpoint_reached', 'frame_count', 'planning_success')))
+                          'progress', 'breakpoint_reached', 'frame_count', 'planning_success',
+                          'updated', 'droplet_id', 'target', 'target_validation', 'updated_targets')))
     system = payload.get('system')
     if isinstance(system, dict):
         out['system'] = _pick(system, ('loaded', 'system', 'name', 'session_id', 'last_error'))
@@ -266,7 +250,7 @@ def _compact_status(tool: str, payload: dict[str, Any], ref: dict[str, Any]) -> 
             **_pick(droplets, ('active_droplet_ids', 'inventory_available', 'position_semantics',
                                'frame_index', 'planned_frame_index', 'inventory_complete',
                                'inventory_omitted_ids')),
-            'rows': _droplet_rows(droplets, include_description=tool != 'execution_status_summary'),
+            'members': _droplet_members(droplets, include_description=tool != 'execution_status_summary'),
         }
     if tool == 'execution_status_summary':
         views = payload.get('state_views')

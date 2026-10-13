@@ -15,7 +15,13 @@ def result(tool, value, seconds=0):
 
 
 def timeline(events=(), live=None):
-    return build_authoritative_current_state(list(events), live)["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
+    if live is None and events:
+        observed = events[-1]["result"]
+        tool = events[-1]["tool"]
+        live = {"updated_at": events[-1]["ts"],
+                "runtime": observed if tool == "execution_status_summary" else {},
+                "plan": {"plan": observed} if tool == "plan_summary" else None}
+    return build_authoritative_current_state([], live)["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
 
 
 def test_state_panel_modules_are_separate_from_plan_and_executor():
@@ -106,51 +112,24 @@ def test_fifteen_complete_tasks_are_retained_even_when_over_old_char_budget():
     assert plan["total_frames"] == 60
 
 
-@pytest.mark.parametrize("refresh", [
-    {"frame_count": 60, "event_count": 20},
-    {"frame_count": 60, "event_count": 20, "events_omitted": 14,
-     "recent_events": plan_with_tasks()["events"][-6:]},
-])
-def test_sparse_status_refresh_preserves_matching_complete_task_index(refresh):
-    state = timeline([result("plan_summary", plan_with_tasks()),
-                      result("execution_status_summary", {"plan": refresh}, 1)])
-    assert len(state["PLAN"]["value"]["tasks"]) == 15
-    assert state["PLAN"]["value"]["omitted_prefix"]["task_count"] == 5
+def test_old_plan_events_do_not_fill_missing_fresh_plan_index():
+    old = result("plan_summary", plan_with_tasks())
+    current = build_authoritative_current_state([old], {"updated_at": "2026-10-12T14:00:01Z",
+        "runtime": {"plan": {"frame_count": 10}}})
+    plan = current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["PLAN"]["value"]
+    assert plan["total_frames"] == 10 and plan["task_index_available"] is False
 
 
-@pytest.mark.parametrize("tool,refresh", [
-    ("clear_plan", {"plan": {"frame_count": 60}}),
-    ("plan_move", {"plan": {"frame_count": 60}}),
-    ("execution_status_summary", {"plan": {"frame_count": 10}}),
-    ("load_system", {"plan": {"frame_count": 60}}),
-])
-def test_reset_mutation_or_changed_plan_does_not_reuse_old_tasks(tool, refresh):
-    plan = timeline([result("plan_summary", plan_with_tasks()), result(tool, refresh, 1)])["PLAN"]["value"]
-    if tool in {"clear_plan", "load_system"}:
-        assert plan["tasks"] == [] and plan["task_index_available"] is False
-        return
-    assert plan["tasks"] and plan["task_index_available"] is True
-    assert plan["index_refresh_pending"]["total_frames"] == refresh["plan"]["frame_count"]
+def test_attached_mutation_plan_is_historical_only():
+    event = result("create_droplet", {"plan": {"frame_count": 2}}, 1)
+    event["current_state_plan"] = plan_with_tasks()
+    current = build_authoritative_current_state([event])
+    assert current["CURRENT_STATE_ESSENTIAL"]["TIMELINE"] == {}
 
 
-def test_sparse_mutation_result_uses_authoritative_plan_index_when_attached():
-    event = result("create_droplet", {"plan": {"frame_count": 2, "event_count": 2}}, 1)
-    event["current_state_plan"] = {
-        "frame_count": 2,
-        "event_count": 2,
-        "events": [[0, "init", {"frame_span": [0, 0]}],
-                   [1, "create_droplet", {"frame_span": [1, 1], "new_droplet_id": 1}]],
-    }
-    plan = timeline([event])["PLAN"]["value"]
-    assert plan["tasks"] == [
-        {"action": "init", "frames": [0, 0]},
-        {"action": "create_droplet", "frames": [1, 1], "droplet_ids": [1]},
-    ]
-
-
-def test_module_status_can_come_from_targeted_state_tool():
-    current = build_authoritative_current_state([result("state_summary", {
-        "path": "microscope_settings", "value": {"current_channel": "DNA", "exposure_time": 1000}})])
+def test_module_status_comes_from_dashboard_state_read():
+    current = build_authoritative_current_state([], {"updated_at": "2026-10-12T14:00:00Z",
+        "state": {"value": {"microscope_settings": {"current_channel": "DNA", "exposure_time": 1000}}}})
     assert current["CURRENT_STATE_ESSENTIAL"]["HARDWARE"]["microscope"]["value"]["current_channel"] == "DNA"
 
 
@@ -187,11 +166,11 @@ def test_heap_wire_preserves_new_state_and_internal_turn_identity(transport, mon
     provider = AiProvider(AiConfig(context_engine="heap", wire_api=transport, model="offline-test",
                                   api_key="offline-test", base_url="https://example.invalid/v1"))
     requests = []
-    current = build_authoritative_current_state([result("execution_status_summary", {
+    current = build_authoritative_current_state([], {"updated_at": "2026-10-12T14:00:00Z", "runtime": {
         "plan": {"frame_count": 11, **plan_with_tasks(3)},
         "executor": {"last_applied_frame": {"index": 7}},
         "system": {"loaded": True},
-    })])
+    }})
 
     async def post(payload, **kwargs):
         requests.append(deepcopy(payload))

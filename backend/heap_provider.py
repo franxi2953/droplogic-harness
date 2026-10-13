@@ -449,9 +449,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             catalog[t['name']] = t
     if session.system_token_limit is None:
         initial_state = (
-            options['current_state_provider']()
-            if options.get('current_state_provider') else
-            ap.build_authoritative_current_state(events)
+            await ap.resolve_current_state(options.get('current_state_provider'), events)
         )
         initial_goal = ap.active_goal_text(initial_state)
         budget = fixed_system_budget(config, initial_goal)
@@ -479,8 +477,8 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
     round_index = 0
     limit = options.get('max_tool_rounds')
 
-    def get_state():
-        state = deepcopy(options['current_state_provider']()) if options.get('current_state_provider') else ap.build_authoritative_current_state(events)
+    async def get_state():
+        state = deepcopy(await ap.resolve_current_state(options.get('current_state_provider'), events))
         # A result lives once in the HEAP. The suffix gives observation freshness
         # and points to it rather than repeating its body.
         state.pop('LATEST_TOOL_RESULT', None)
@@ -629,7 +627,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             required_resources.add(key)
         selection_revision = revision
         session.save()
-        state = get_state()
+        state = await get_state()
         if refresh_system_goal(session, state):
             session.save()
         payload, hints = make_payload(state)
@@ -663,7 +661,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 await options['on_context_compacted']({'scope': 'heap_epoch', 'epoch': session.epoch, 'before_tokens_estimate': tokens,
                     'removed_entries': candidate['removed_entries'], 'checkpoint_tokens_estimate': token_estimate(summary),
                     'retained_resources': len(session.base), 'message': 'HEAP compacted at a complete causal boundary.'})
-            payload, hints = make_payload(get_state())
+            payload, hints = make_payload(await get_state())
             after = ap.count_input_images(payload) * 1600 + token_estimate(ap.redact_image_wire_payload(payload))
             if after >= threshold:
                 raise RuntimeError('HEAP compaction could not fit the protected context; no further provider request was sent.')
@@ -700,8 +698,9 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             if options.get('on_text'):
                 await options['on_text'](text, round_index)
         if not calls:
-            objective = get_state().get('PENDING_OBJECTIVE') or {}
-            waits = get_state().get('ACTIVE_EVENT_WAITS') or {}
+            latest_state = await get_state()
+            objective = latest_state.get('PENDING_OBJECTIVE') or {}
+            waits = latest_state.get('ACTIVE_EVENT_WAITS') or {}
             if objective.get('status') == 'active' and not waits.get('count') and not waits.get('waits'):
                 if semantic_retries >= 2:
                     raise RuntimeError('Harness ended an active objective without completion, wait or handoff after two continuation requests.')

@@ -6,6 +6,44 @@ state suffix; Responses and Chat Completions use the same replaceable current
 state suffix after each tool round. See
 [Claude caching](anthropic-prompt-caching.md) for ordering, compaction and billing.
 
+## Authoritative state refresh
+
+Immediately before each model inference, the dashboard awaits an independent,
+read-only DropLogic polling pass. It works for every provider and both context
+engines. These reads are silent: no agent tool event, result message or full
+payload is appended to the conversation. Only the selected CURRENT_STATE fields
+are sent. MCP is not started automatically by observation.
+
+| Source | Selected state |
+| --- | --- |
+| `runtime_status()` | System load/name, timeline paused state, queue health |
+| `state_summary()` | `system.state`: stage, matrix, imaging, lights, temperature |
+| `matrix_voltage_status()` | Measured matrix voltage channels |
+| `execution_status_summary(include_visualizers=True)` | Executor applied cursor/footprints, planning job, execution wait, visualizers |
+| `droplets_summary(detail="full", active_only=False)` | Fresh registry identities, geometry, registered positions and requested targets |
+| `plan_summary(detail="full")` | Current full plan events and inclusive frame spans; projected to 15 tasks / 800 chars |
+| `temperature_routine_status()` | Current thermal routine |
+
+`system.state` does not contain the logical plan, droplet registry or executor;
+those belong to `system.advanced_drop`. Cached scenes, recording timelines, agent
+tool results and attached `current_state_plan` event fields are not fallback
+sources at inference boundaries. Partial read failures set `state_error` and
+leave affected values absent/unknown; healthy independent surfaces remain usable.
+No old cached plan or empty synthetic inventory replaces a failed read.
+
+`DROPLETS.members` contains applied footprints when available, augmented with
+fresh `registered_position` and `registered_target`. `planned_target` is the
+endpoint of the existing plan, which can differ from a newly registered request.
+`registered_members` exposes registered/planned droplets without applied
+footprints. `members=null` means applied inventory unavailable; `members=[]`
+means a confirmed empty inventory. Applied footprints are digital twin
+predictions, not camera detections.
+
+Run objectives, armed waits and historical work provenance still come from
+Harness lifecycle events. They describe this run, not current physical state.
+The refactor does not change conversation compaction, discovery or providers'
+model/tool selection.
+
 ## Priority order
 
 Each reasoning round must interpret these sections in priority order. This is
@@ -41,13 +79,12 @@ positions and statuses supersede older snapshots.
      `[]` means no automatic continuation is armed.
    - Interpretation belongs in permanent Harness instructions; count, listening
      timestamps and explanatory semantics are not repeated in every snapshot.
-5. `LATEST_TOOL_RESULT`
-   - Legacy transports keep the last tool/status, plus failure diagnostics when
-     needed. HEAP transports omit it; each full paired result exists once in the HEAP.
+Tool outcomes and failure diagnostics stay in paired conversation/HEAP results.
+They are not copied into CURRENT_STATE or used to reconstruct its live values.
 
 ## Selected model state and internal observations
 
-The internal schema-5 state retains timestamps, sources, availability and cursor
+The internal schema-6 state retains timestamps, sources, availability and cursor
 flags to reconcile observations, reject older data and distinguish unknown from
 empty. `current_state_for_model` explicitly selects the facts sent to the model.
 It does not alter raw MCP state, event logs, tool results, compaction or UI state.
@@ -69,7 +106,8 @@ to BoxMini, not every temperature controller.
 ## Plan and execution boundaries
 
 `TIMELINE.PLAN.tasks` is a deterministic index from existing event/action metadata.
-It retains the last 15 complete tasks without a character cap reducing that count.
+It retains up to 15 recent complete tasks within an 800-character index,
+including any omitted-prefix metadata.
 Each has `action`, inclusive zero-based `frames=[start,end]` and any droplet IDs.
 `omitted_prefix` omits older descriptions, never actual plan frames. Unknown
 upstream omitted ranges remain null. `tasks=null` means no index was supplied;
@@ -89,10 +127,10 @@ The permanent instructions explain this and warn that a null cursor does not pro
 completion, planning success does not prove execution, and old progress can refer
 to an earlier segment.
 
-`DROPLETS.active_droplets=null` means unavailable; [] means known empty. Records
+`DROPLETS.members=null` means unavailable; [] means known empty. Records
 retain identity, meaningful geometry, applied/registered positions and planned
 targets, without duplicate active ID lists, inventory counts or budgets. Missing
-rows are identified by `missing_ids`. Applied positions predict plan execution,
+members are identified by `missing_ids`. Applied positions predict plan execution,
 not camera detection. Compact last verification retains its position/frame and
 whether it was simulated; the permanent guide explains its scope.
 
@@ -163,8 +201,7 @@ active. Model requests, captures, usage and retry attempts remain recorded.
   "current_time": "2026-10-12T16:00:00Z",
   "CURRENT_STATE_ESSENTIAL": {
     "HARDWARE": {
-      "system": {"mcp_running": true, "loaded": true, "name": "boxmini",
-                 "initialized_in_current_run": true, "matrix_reset_confirmed": true},
+      "system": {"mcp_running": true, "loaded": true, "name": "boxmini"},
       "stage": {"position": {"X": 1200, "Y": 800}},
       "matrix": {"shape": [128, 128], "active_count": 4, "voltage_values": [60, 56, 0]},
       "temperature": {"current": 29.54, "target": null}
@@ -179,8 +216,8 @@ active. Model requests, captures, usage and retry attempts remain recorded.
         "work_scope": "current_run"
       },
       "DROPLETS": {
-        "active_droplets": [{"id": 5, "executed_position": [60, 60],
-                             "planned_target": [60, 80], "shape_dimensions": [2, 2], "name": "template"}],
+        "members": [{"id": 5, "executed_position": [60, 60],
+                             "registered_target": [60, 90], "planned_target": [60, 80], "shape_dimensions": [2, 2], "name": "template"}],
         "work_scope": "current_run"
       }
     }
