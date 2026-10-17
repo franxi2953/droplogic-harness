@@ -38,7 +38,7 @@ def event(tool, result, timestamp="2026-10-09T07:00:00Z"):
 
 
 def inventory(state):
-    return state["CURRENT_STATE_ESSENTIAL"]["machine"]["droplets"]["value"]
+    return state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]["DROPLETS"]["value"]
 
 
 def test_live_snapshot_selects_applied_ingredients_over_future_registry():
@@ -62,7 +62,7 @@ def test_newer_registry_planning_does_not_overwrite_applied_state():
     state = build_authoritative_current_state([
         event("execution_status_summary", runtime_state()),
         event("droplets_summary", runtime_state()["droplets"], "2026-10-09T07:00:01Z"),
-    ])
+    ], {"updated_at": "2026-10-09T07:00:02Z", "runtime": runtime_state()})
     assert inventory(state)["active_droplets"][0]["executed_position"] == [60, 70]
 
 
@@ -73,7 +73,7 @@ def test_newer_applied_snapshot_replaces_position_and_verification():
     state = build_authoritative_current_state([
         event("execution_status_summary", runtime_state()),
         event("execution_status_summary", new, "2026-10-09T07:00:01Z"),
-    ])
+    ], {"updated_at": "2026-10-09T07:00:02Z", "runtime": new})
     assert inventory(state)["frame_index"] == 180
     assert inventory(state)["active_droplets"][0]["executed_position"] == [60, 71]
 
@@ -82,11 +82,11 @@ def test_scene_list_is_an_applied_inventory_only_with_applied_frame_source():
     scene = {"frame": {"index": 2, "source": "executor_last_applied_frame"},
              "droplets": [{"id": 8, "active": True, "position": [10, 11], "target": [20, 21],
                            "shape": [[0, 0]], "shape_size": 1}]}
-    state = build_authoritative_current_state([event("execution_scene", scene)])
+    state = build_authoritative_current_state([], {"updated_at": "2026-10-09T07:00:00Z", "scene": scene})
     assert inventory(state)["active_droplets"][0]["executed_position"] == [10, 11]
     scene["frame"]["source"] = "current_plan"
-    state = build_authoritative_current_state([event("execution_scene", scene)])
-    assert "droplets" not in state["CURRENT_STATE_ESSENTIAL"]["machine"]
+    state = build_authoritative_current_state([], {"updated_at": "2026-10-09T07:00:00Z", "scene": scene})
+    assert "DROPLETS" not in state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
 
 
 def test_reset_discards_old_executed_inventory():
@@ -94,12 +94,12 @@ def test_reset_discards_old_executed_inventory():
         event("execution_status_summary", runtime_state()),
         event("clear_droplet_state", {"ok": True}, "2026-10-09T07:00:01Z"),
     ])
-    assert "droplets" not in state["CURRENT_STATE_ESSENTIAL"]["machine"]
+    assert "DROPLETS" not in state["CURRENT_STATE_ESSENTIAL"]["TIMELINE"]
 
 
 class HeapAppliedStateTest(unittest.IsolatedAsyncioTestCase):
     async def test_real_heap_request_preserves_scoped_applied_state(self):
-        state = build_authoritative_current_state([event("execution_status_summary", runtime_state())])
+        state = build_authoritative_current_state([], {"updated_at": "2026-10-09T07:00:00Z", "runtime": runtime_state()})
         provider = AiProvider(AiConfig(context_engine="heap", wire_api="responses", model="offline-test",
                                       api_key="offline-test", base_url="https://example.invalid/v1"))
         requests = []
@@ -118,7 +118,9 @@ class HeapAppliedStateTest(unittest.IsolatedAsyncioTestCase):
                 response_session_path=Path(directory) / "session.json",
                 current_state_provider=lambda: deepcopy(state))
         wire = json.dumps(requests[0]["input"][-1])
-        assert "applied_plan_prediction_not_camera_detection" in wire
+        assert "applied_plan_prediction_not_camera_detection" not in wire
+        assert "inventory_available" not in wire
+        assert "observed_at" not in wire
         assert "executed_position" in wire
         assert "planned_target" in wire
         assert "last_verification" in wire

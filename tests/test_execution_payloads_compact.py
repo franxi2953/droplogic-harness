@@ -24,9 +24,9 @@ def test_execution_summary_has_one_compact_inventory_and_keeps_coordinate_semant
     result = execution_result_for_model("execution_status_summary", raw, detail_ref=REF)
     assert raw == saved
     assert result["executor"]["last_applied_frame"]["index"] == 3
-    assert result["droplets"]["rows"][0]["current_position"] == [2, 3]
-    assert result["droplets"]["rows"][0]["planned_target"] == [4, 5]
-    assert result["droplets"]["rows"][0]["shape"] == {"rectangle": [1, 2], "offset": [0, 0]}
+    assert result["droplets"]["members"][0]["current_position"] == [2, 3]
+    assert result["droplets"]["members"][0]["planned_target"] == [4, 5]
+    assert result["droplets"]["members"][0]["shape"] == {"rectangle": [1, 2], "offset": [0, 0]}
     assert result["evidence_ref"] == REF
 
 
@@ -45,6 +45,21 @@ def test_thermal_projection_keeps_last_hold_warning_and_one_capture_path():
 def test_failure_and_unknown_payloads_are_not_compacted():
     for payload in ({"ok": False, "error": "failed"}, {"ok": True, "outcome_unknown": True, "error": "lost"}):
         assert execution_result_for_model("execution_status_summary", payload, detail_ref=REF) is payload
+
+
+def test_aggregate_droplet_summary_is_unknown_details_not_an_empty_list():
+    result = execution_result_for_model("update_droplet_target", {
+        "ok": True, "updated": True, "target": [10, 15], "target_validation": {"ok": True},
+        "droplets": {"active_droplet_ids": [1]}}, detail_ref=REF)
+    assert result["droplets"]["members"] is None
+    assert result["updated"] is True and result["target"] == [10, 15]
+
+
+def test_planning_job_application_result_does_not_hide_sibling_fields():
+    result = execution_result_for_model("planning_job_status", {
+        "job_id": "j1", "running": False, "completed": True, "ok": True,
+        "result": {"planning_success": True}}, detail_ref=REF)
+    assert result["job_id"] == "j1" and result["completed"] is True
 
 
 def test_execute_segment_projection_omits_repeated_snapshots_and_keeps_continuation_contract():

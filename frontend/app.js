@@ -9485,7 +9485,16 @@ function timelineXForFrame(layout, frame) {
 
 function timelineFrameForX(layout, x) {
   if (layout?.scaleMode === "frames") {
-    return clamp(layout.frameStart + ((Number(x) - layout.left) / Math.max(1, layout.trackWidth)) * (layout.frameEndExclusive - layout.frameStart), 0, Math.max(0, layout.count - 1));
+    // The final frame occupies the interval [count - 1, count). Keep the
+    // visual coordinate at the exclusive endpoint so the cursor can reach
+    // the right edge while selection still clamps to the last real frame.
+    return clamp(
+      layout.frameStart
+        + ((Number(x) - layout.left) / Math.max(1, layout.trackWidth))
+          * (layout.frameEndExclusive - layout.frameStart),
+      layout.frameStart,
+      Math.max(layout.frameStart, layout.frameEndExclusive),
+    );
   }
   return timelineFrameForTime(layout, timelineTimeForX(layout, x));
 }

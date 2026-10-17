@@ -29,7 +29,7 @@ AGENT_VISUALIZER_JPEG_QUALITY = 82
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, TOOL_CALL_EVENT_ID_KEY
     from backend.context_stack import build_context_stack
     from backend.agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
@@ -60,7 +60,7 @@ if __package__ in {None, ""}:
         goal_status_from_events,
         normalize_goal_max_chars,
     )
-    from backend.live_snapshot import LiveSnapshotMixin
+    from backend.live_snapshot import LiveSnapshotMixin, live_runtime_session_id
     from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from backend.mcp_client import McpStdioClient
     from backend.next_guides import parse_next_guides_text, strip_next_guides_metadata
@@ -90,7 +90,7 @@ if __package__ in {None, ""}:
         visualizer_attachment_label,
     )
 else:
-    from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY
+    from .ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, TOOL_CALL_EVENT_ID_KEY
     from .context_stack import build_context_stack
     from .agent_tools import (
         DASHBOARD_CANCEL_EVENT_WAKE_TOOL,
@@ -121,7 +121,7 @@ else:
         goal_status_from_events,
         normalize_goal_max_chars,
     )
-    from .live_snapshot import LiveSnapshotMixin
+    from .live_snapshot import LiveSnapshotMixin, live_runtime_session_id
     from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
     from .mcp_client import McpStdioClient
     from .next_guides import parse_next_guides_text, strip_next_guides_metadata
@@ -536,7 +536,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def dashboard_user_tool_timeout_seconds(tool: str, arguments: dict[str, Any]) -> float:
         tool = str(tool or "")
         if tool in {"load_system", "restart_system"}:
-            return 180.0
+            return 300.0
         if tool in {"close_system", "capture_droplet_images", "measure_droplet_volumes", "verify_droplets"}:
             return 120.0
         if tool in {
@@ -1207,7 +1207,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if clients:
             await self.broadcast_to_clients(clients, {"type": "event", "event": event}, timeout_seconds=5.0)
         await self._dispatch_event_wakeups(event)
-        if event.get("type") in {"agent_prompt", "agent_steer"}:
+        if event.get("type") in {"agent_prompt", "agent_steer", "ai_eval_prompt"}:
             reminder = self._webhook_handoff_tasks.pop(recorder.run_id, None)
             if reminder is not None and not reminder.done():
                 reminder.cancel()
@@ -1220,7 +1220,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     @staticmethod
     def _protocol_name_from_events(events: list[dict[str, Any]], fallback: str = "DropLogic protocol") -> str:
         for event in events:
-            if event.get("type") not in {"goal_set", "goal_updated", "agent_prompt", "agent_steer"}:
+            if event.get("type") not in {"goal_set", "goal_updated", "agent_prompt", "agent_steer", "ai_eval_prompt"}:
                 continue
             text = str(event.get("objective") or event.get("prompt") or "").strip()
             if text:
@@ -1331,7 +1331,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             handoff_t = float(event.get("t") or 0)
             later = recorder.events_for_run(recorder.run_id)
             if any(
-                item.get("type") in {"agent_prompt", "agent_steer"}
+                item.get("type") in {"agent_prompt", "agent_steer", "ai_eval_prompt"}
                 and float(item.get("t") or 0) > handoff_t
                 for item in later
             ):
@@ -3096,8 +3096,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "set_ai_profile":
-            if self._agent_task is not None and not self._agent_task.done():
-                raise RuntimeError("Cannot switch AI model while the agent is running.")
+            # A profile switch changes the provider wire format and the
+            # authoritative shared HEAP.  Treat it like run activation so a
+            # live agent, hardware operation, queued turn, or event
+            # continuation cannot contaminate the current run's cache.
+            self.require_idle_run_switch()
             profile_id = str(message.get("profile_id", "")).strip()
             profile = self.ai.set_profile(profile_id)
             self.now = f"AI model: {profile.get('label') or profile_id}"
@@ -5288,7 +5291,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             state["droplets_cleared"] = True
             state["known_empty"] = True
             state["droplet_created"] = False
-        elif tool == "create_droplet":
+        elif tool == "create_droplet" or (tool == "add_droplets" and arguments.get("droplets")):
             state["droplet_created"] = True
             state["known_empty"] = False
 
@@ -5311,7 +5314,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         # Add the immediate tool contract without silently replacing the
         # agent's ranked selection for subsequent work. Only the normal
         # priority budget may omit the remaining, lower-priority guides.
-        requested = list(dict.fromkeys([*required, *previous]))
+        # MCP accepts at most five guides: preserve required guides first.
+        requested = list(dict.fromkeys([*required, *previous]))[:5]
         reason = f"Required guide context for {tool}."
         try:
             raw_result = await self.call_agent_mcp_tool(
@@ -5686,7 +5690,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             }
             agent_continuity_state: dict[str, Any] = {}
 
-            async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+            async def dispatch_logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
                 if tool == VISUALIZER_CAPTURE_TOOL:
                     call_event = await self.record(
                         "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
@@ -6101,6 +6105,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             "call_event_id": call_event.get("t"),
                         },
                     )
+                    from backend.execution_payloads import execution_result_for_model
+                    model_result = execution_result_for_model(
+                        tool, model_result,
+                        detail_ref={"path": "events.jsonl", "event_type": "mcp_tool_result",
+                                    "tool": tool, "call_event_id": call_event.get("t")},
+                    )
                     ok = mcp_tool_call_succeeded(result)
                     result_fields = {
                         "tool": tool,
@@ -6152,6 +6162,18 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         via="agent",
                     )
                     return {"error": str(exc), "isError": True}
+
+            async def logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+                before = len(agent_recorder.events_for_run(target_run_id))
+                result = await dispatch_logged_tool_call(tool, arguments)
+                if isinstance(result, dict):
+                    for event in reversed(agent_recorder.events_for_run(target_run_id)[before:]):
+                        if (event.get("type") in {"mcp_tool_result", "dashboard_tool_result"}
+                                and event.get("tool") == tool and event.get("via") == "agent"
+                                and event.get("call_event_id") is not None):
+                            result = {**result, TOOL_CALL_EVENT_ID_KEY: event["call_event_id"]}
+                            break
+                return result
 
             async def logged_reasoning(text: str, round_index: int) -> None:
                 await self.apply_agent_guide_declaration(
@@ -6415,12 +6437,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 return {"revision": guide_context_state["revision"], "guides": guides,
                         "memory": self.long_term_memory.context_text()[0]}
 
-            def fresh_current_state() -> dict[str, Any]:
+            async def fresh_current_state() -> dict[str, Any]:
+                # All provider/context engines await this callback before each
+                # inference. Reads are silent and independent of agent results.
+                live_for_state = await self.collect_current_state_snapshot()
                 latest_goal = self.goal_status()
                 is_active = latest_goal.get("status") == "active" and latest_goal.get("objective")
                 state = build_authoritative_current_state(
-                    self.recorder.events_for_run(active_run_id),
-                    self.live if isinstance(self.live, dict) else None,
+                    self.recorder.events_for_run(active_run_id), live_for_state,
                     objective=str(latest_goal["objective"]) if is_active else str(prompt or ""),
                     objective_source="active_goal" if is_active else "current_user_request",
                 )

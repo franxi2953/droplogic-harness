@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DROPLOGIC_ROOT
+from .context_builder import find_named_mapping, project_current_state_section
 from .tool_payloads import compact_tool_payload, image_payload_for_ui
 from .tool_origin import tool_provenance
 
@@ -21,9 +22,85 @@ LIVE_SCENE_SESSION_FALLBACK_MAX_AGE_SECONDS = 5.0
 LIVE_SCENE_SNAPSHOT_MAX_AGE_SECONDS = 10.0
 LIVE_VISUALIZER_FRAME_TIMEOUT_SECONDS = 2.0
 LIVE_DASHBOARD_SCENE_TIMEOUT_SECONDS = 2.0
+LIVE_PLAN_SUMMARY_TIMEOUT_SECONDS = 5.0
+LIVE_PLAN_EVENT_SAMPLE_LIMIT = 64
+LIVE_PLAN_POLL_MIN_INTERVAL_SECONDS = 0.75
 
 
 class LiveSnapshotMixin:
+    async def collect_current_state_snapshot(self) -> dict[str, Any]:
+        """Read authoritative DropLogic state silently at an inference boundary.
+
+        This snapshot is private to CURRENT_STATE compilation: no agent tool
+        event, tool result message, cached scene or previous-turn result is used.
+        Separate read failures leave only the affected surface unknown.
+        """
+        started_at = datetime.now(timezone.utc).isoformat()
+        snapshot: dict[str, Any] = {"updated_at": started_at, "state_observations": {}}
+        observations = snapshot["state_observations"]
+        errors = []
+
+        async def read(name: str, tool: str, arguments=None):
+            result = await self.safe_tool(tool, arguments or {}, timeout_seconds=5.0,
+                                          via="dashboard_current_state")
+            payload = compact_tool_payload(result)
+            ok = (result.get("ok") is True and isinstance(payload, dict)
+                  and not payload.get("isError") and payload.get("ok") is not False
+                  and not payload.get("error"))
+            observation = {"status": "fresh" if ok else "degraded", "source": tool,
+                           "observed_at": datetime.now(timezone.utc).isoformat()}
+            if ok:
+                snapshot[name] = payload
+            else:
+                error = str(result.get("error") or (payload.get("error") if isinstance(payload, dict) else None)
+                            or "Invalid state readout")
+                observation["error"] = error
+                errors.append(f"{tool}: {error}")
+            observations[name] = observation
+            return payload if ok else None
+
+        if not self.mcp.running:
+            snapshot["runtime"] = {"system": {"loaded": False}}
+            snapshot["mcp_running"] = False
+            observations["runtime"] = {"status": "fresh", "source": "dashboard_mcp_lifecycle",
+                                       "observed_at": started_at}
+        else:
+            snapshot["mcp_running"] = True
+            runtime = await read("runtime", "runtime_status")
+            system = find_named_mapping(runtime, "system")
+            # A failed runtime read must not resurrect cached state or prevent
+            # independent surfaces from reporting their own fresh observations.
+            loaded = system.get("loaded") if isinstance(system, dict) else None
+            if loaded is not False:
+                await asyncio.gather(
+                    read("state", "state_summary"),
+                    read("voltage", "matrix_voltage_status"),
+                    read("execution", "execution_status_summary", {"include_visualizers": True}),
+                    read("registered", "droplets_summary", {"detail": "full", "active_only": False}),
+                    read("plan", "plan_summary", {"detail": "full"}),
+                    read("temperature_routine", "temperature_routine_status"),
+                )
+                state = snapshot.get("state")
+                voltage = snapshot.get("voltage")
+                # Carry voltage failures explicitly; never substitute configured
+                # voltage for measured channel values.
+                if observations.get("voltage", {}).get("status") != "fresh":
+                    voltage = {"ok": False, "error": observations["voltage"].get("error")}
+                snapshot["state"] = attach_matrix_voltage_status(state, voltage)
+                execution = snapshot.get("execution") or {}
+                if isinstance(execution.get("visualizers"), dict):
+                    snapshot["visualizers"] = execution["visualizers"]
+                    observations["visualizers"] = observations["execution"]
+                if "registered" in snapshot:
+                    snapshot["registered"] = {"droplets": snapshot["registered"]}
+                if "plan" in snapshot:
+                    snapshot["plan"] = {"plan": snapshot["plan"]}
+            snapshot["plan_observation"] = observations.get("plan")
+        snapshot["live_poll_degraded"] = bool(errors)
+        snapshot["live_poll_error"] = "; ".join(errors) if errors else None
+        snapshot["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return snapshot
+
     _BOXMINI_INITIALIZATION_PHASES = (
         ("BOXMini initialization started", 5, "Starting BoxMini initialization"),
         ("Initializing serial connections", 18, "Initializing serial connections"),
@@ -216,7 +293,8 @@ class LiveSnapshotMixin:
                     await self.broadcast_live_json({
                         "type": "live_state",
                         "live": {key: outbound.get(key) for key in (
-                            "updated_at", "runtime", "state", "visualizers", "live_poll_degraded", "live_poll_error"
+                            "updated_at", "runtime", "state", "visualizers", "plan", "plan_observation",
+                            "live_poll_degraded", "live_poll_error"
                         )},
                     })
                 else:
@@ -419,11 +497,170 @@ class LiveSnapshotMixin:
             state["emitted"] = True
         states[key] = state
 
+    @staticmethod
+    def _live_plan_mapping(value: Any) -> dict[str, Any] | None:
+        """Find a DropLogic plan payload in a scene or plan-summary envelope."""
+        if not isinstance(value, dict):
+            return None
+        candidates = [
+            value,
+            value.get("plan"),
+            value.get("value"),
+            value.get("result"),
+            value.get("structuredContent"),
+        ]
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            nested = candidate.get("plan")
+            if isinstance(nested, dict):
+                return nested
+            if any(key in candidate for key in (
+                "available", "frame_count", "total_frames", "planning_success",
+                "events", "event_index", "recent_events", "actions", "tasks",
+            )):
+                return candidate
+        return None
+
+    @classmethod
+    def _live_plan_index_complete(cls, value: Any) -> bool:
+        """Whether a plan contains enough metadata to build its task index.
+
+        A frame count without events/tasks is intentionally incomplete. This is
+        the case produced when the UI has not started timeline recording or when
+        a sparse scene omitted the plan tail.
+        """
+        plan = cls._live_plan_mapping(value)
+        if not isinstance(plan, dict):
+            return False
+        if plan.get("available") is False:
+            # DropLogic explicitly reports that no plan exists. That is a
+            # complete empty observation, unlike a missing plan object.
+            return True
+        total = plan.get("frame_count", plan.get("total_frames"))
+        if isinstance(total, bool) or not isinstance(total, (int, float)):
+            return False
+        if total < 0:
+            return False
+        sources = ("events", "event_index", "recent_events", "actions", "tasks")
+        source = next((key for key in sources if isinstance(plan.get(key), list)), None)
+        if source is None:
+            return total == 0
+        # ``events_sampled`` means this host fetched the full plan and bounded
+        # only the copy kept in the live snapshot. The task index is still a
+        # valid current observation; ``events_omitted`` remains visible so the
+        # model knows that older descriptions are outside the compact window.
+        if plan.get("events_sampled") is True:
+            return True
+        return not bool(plan.get("events_omitted"))
+
+    @staticmethod
+    def _compact_live_plan_payload(value: Any) -> dict[str, Any] | None:
+        """Bound a plan-summary result before storing it in the live snapshot."""
+        plan = LiveSnapshotMixin._live_plan_mapping(value)
+        if not isinstance(plan, dict):
+            return None
+        compact: dict[str, Any] = {}
+        for key in (
+            "available", "plan_id", "frame_count", "total_frames", "planning_success",
+            "active_droplet_ids", "targets_reached", "event_count", "conflicts_resolved",
+            "transport_warnings", "error", "message", "reason",
+        ):
+            if key in plan:
+                compact[key] = plan[key]
+        for key in ("events", "event_index", "recent_events", "actions", "tasks"):
+            items = plan.get(key)
+            if not isinstance(items, list):
+                continue
+            compact[key] = items[-LIVE_PLAN_EVENT_SAMPLE_LIMIT:]
+            if len(items) > LIVE_PLAN_EVENT_SAMPLE_LIMIT:
+                compact["events_omitted"] = max(
+                    int(plan.get("events_omitted") or 0),
+                    len(items) - LIVE_PLAN_EVENT_SAMPLE_LIMIT,
+                )
+                if not plan.get("events_omitted"):
+                    compact["events_sampled"] = True
+            break
+        if "events_omitted" in plan and "events_omitted" not in compact:
+            compact["events_omitted"] = plan["events_omitted"]
+        # Always wrap the value under plan so the context builder can distinguish
+        # it from the observation metadata.
+        return {"plan": compact}
+
+    async def refresh_live_plan_observation(
+        self,
+        scene: dict[str, Any] | None,
+        previous: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Refresh DropLogic's logical plan before a model sees CURRENT_STATE.
+
+        This is a host-side read-only MCP call. It never records an agent tool
+        call and never promotes the reply into causal history. A complete scene
+        plan is reused; an absent or incomplete plan triggers ``plan_summary``.
+        """
+        previous_plan = previous.get("plan") if isinstance(previous, dict) else None
+        previous_observation = previous.get("plan_observation") if isinstance(previous, dict) else None
+        scene_plan = self._live_plan_mapping(scene)
+        previous_complete = self._live_plan_index_complete(previous_plan)
+        scene_complete = self._live_plan_index_complete(scene_plan)
+        now = time.monotonic()
+        previous_polled = number_or_none(
+            previous_observation.get("polled_monotonic")
+            if isinstance(previous_observation, dict) else None
+        )
+        if not force and (scene_complete or (previous_complete and scene_plan is not None)):
+            if isinstance(previous_observation, dict):
+                return previous_plan, previous_observation
+            return previous_plan, {
+                "status": "fresh" if scene_complete else "unknown",
+                "source": "dashboard_live_snapshot:scene_plan",
+                "observed_at": datetime.now(timezone.utc).isoformat() if scene_complete else None,
+                "degraded": not scene_complete,
+            }
+        if not force and previous_polled is not None and now - previous_polled < LIVE_PLAN_POLL_MIN_INTERVAL_SECONDS:
+            if isinstance(previous_observation, dict):
+                return previous_plan, previous_observation
+        started = time.monotonic()
+        captured_at = datetime.now(timezone.utc).isoformat()
+        result = await self.safe_tool(
+            "plan_summary",
+            {"detail": "full"},
+            timeout_seconds=LIVE_PLAN_SUMMARY_TIMEOUT_SECONDS,
+            via="dashboard_live_poll",
+        )
+        elapsed = round(max(0.0, time.monotonic() - started), 3)
+        payload = compact_tool_payload(result)
+        compact = self._compact_live_plan_payload(payload)
+        ok = bool(result.get("ok")) and isinstance(compact, dict)
+        error = None
+        if not ok:
+            error = str(result.get("error") or "DropLogic plan_summary did not return a plan")
+        observation = {
+            "status": "fresh" if ok else "degraded",
+            "source": "dashboard_live_poll:plan_summary",
+            "observed_at": captured_at,
+            "polled_monotonic": now,
+            "elapsed_seconds": elapsed,
+            "degraded": not ok,
+            "complete": bool(ok and self._live_plan_index_complete(compact)),
+            "error": error,
+        }
+        if ok:
+            compact["dashboard_live_captured_at"] = captured_at
+            compact["dashboard_live_captured_ts"] = time.time()
+            return compact, observation
+        # Keep the old value for UI continuity, but its observation is marked
+        # degraded so CURRENT_STATE never treats it as a fresh poll.
+        return previous_plan, observation
+
     async def collect_live_snapshot(
         self,
         include_state: bool = True,
         include_streamer_frame: bool = True,
         prefer_scene_file: bool = False,
+        force_plan_refresh: bool = False,
     ) -> dict[str, Any]:
         previous = self.live or {}
         runtime = previous.get("runtime")
@@ -483,6 +720,13 @@ class LiveSnapshotMixin:
                 runtime=runtime,
             )
         scene = self.compact_live_scene(scene)
+        if include_state or force_plan_refresh:
+            plan_payload, plan_observation = await self.refresh_live_plan_observation(
+                scene, previous, force=force_plan_refresh,
+            )
+        else:
+            plan_payload = previous.get("plan")
+            plan_observation = previous.get("plan_observation")
 
         streamer_options = getattr(self, "streamer_frame_options", {}) or {}
         streamer_full_resolution = bool(streamer_options.get("full_resolution"))
@@ -517,6 +761,11 @@ class LiveSnapshotMixin:
             "state": state,
             "visualizers": visualizer_status,
             "scene": scene,
+            # This is a dashboard-owned read-only observation. It is deliberately
+            # separate from the agent event log and LATEST_TOOL_RESULT. The
+            # context builder consumes it only when the observation is fresh.
+            "plan": plan_payload,
+            "plan_observation": plan_observation,
             "frames": frames,
         }
         return self.merge_newer_live_frames(snapshot, self.live or {})
