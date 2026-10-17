@@ -350,3 +350,17 @@ hidden reasoning or estimate usage from visible text.
 - Official CLI supervision: `researcher/harness.py`
 - Container lifecycle and bind mounts: `scripts/start_researcher.py`
 - Browser client: `frontend/js/results-analysis.js`
+## Core Researcher scientific guidelines
+
+The shared context lives in `researcher/context/core_researcher/` in the Harness
+repository. `manifest.json` defines its attachment order. `researcher/guidelines.py`
+loads the full role, figure style, scientific reporting rules, and editable JSON
+palette. `Runtime.run_task` prepends this stable context to the native harness
+instructions before experiment-specific paths, permissions, and goals, for both
+new and resumed turns. It applies to direct requests and `researcher_submit`
+delegations; it does not alter BoxMini operator context.
+
+The Docker build includes these files. The existing launcher hashes them and
+rebuilds/restarts Researcher when idle; it preserves active jobs and session data.
+The paper repository remains a source of experiment inputs and results, not the
+owner of these shared agent guidelines.

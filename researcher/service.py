@@ -17,6 +17,7 @@ import tomllib
 from urllib.parse import parse_qs, urlparse
 import uuid
 
+from .guidelines import load_core_researcher_context
 from .harness import Harness
 from .profiles import supported_profiles
 
@@ -302,7 +303,7 @@ class Runtime:
                 goal_context = f"\nPersistent analysis goal: {goal['text']}\nUse each turn to advance this goal and state clearly what remains."
             elif goal["status"] == "paused":
                 goal_context = f"\nPaused analysis goal (context only; do not advance unless asked): {goal['text']}"
-            instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
+            instructions = load_core_researcher_context() + "\n\n" + f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
 Harness experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
 Publish the operator-facing final report and key figures directly in the top level of {folder / 'artifacts'}.
 Use clear names such as `results_summary.md`, `scientific_report.pdf`, `incubation_fluorescence.svg`,
@@ -323,7 +324,7 @@ inventory. If the user request asks for per-ID plots, exhaustive audits or machi
 that requirement under `technical/`, `data/`, `figures/` or an appendix while keeping aggregate, condition-level
 figures and conclusions at the artifact root. Keep electrode coordinates, droplet IDs, tool calls, queue details
 and per-file audit counts out of the opening narrative unless they change the scientific conclusion.
-Use Matplotlib, Seaborn or an equivalent publication-quality plotting library. Produce compact, legible figures
+Use Python with Matplotlib and the Core Researcher figure style and palette above. Produce compact, legible figures
 that can be used in a paper: fluorescence growth over incubation time, melting fluorescence versus temperature,
 and derivative or peak plots when the measurements support them. Prefer one comparison figure per scientific
 question over dozens of nearly identical panels. Open or render every key figure after creating it and inspect
