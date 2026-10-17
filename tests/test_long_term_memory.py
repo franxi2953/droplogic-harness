@@ -18,14 +18,14 @@ class LongTermMemoryTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.store = LongTermMemoryStore(Path(self.temporary.name) / "Experiments")
 
-    def test_notes_persist_and_are_rendered_as_bounded_context(self):
+    def test_notes_persist_without_entering_the_active_context(self):
         result = self.store.write_note("ivt-calculation", "Confirmed: 457 nM DNA stock requires 0.219 uL for 10 nM in 10 uL.")
         self.assertTrue(result["ok"])
         read = self.store.read_note("ivt-calculation")
         self.assertEqual(read["content"], "Confirmed: 457 nM DNA stock requires 0.219 uL for 10 nM in 10 uL.")
         context, metadata = self.store.context_text()
         self.assertIn("LONG_TERM_MEMORY", context)
-        self.assertIn("ivt-calculation", context)
+        self.assertNotIn("ivt-calculation", context)
         self.assertEqual(metadata["note_count"], 1)
         self.assertLessEqual(metadata["bytes"], MAX_MEMORY_TOTAL_BYTES)
 
@@ -85,16 +85,24 @@ class LongTermMemoryTests(unittest.TestCase):
         restored.edit("", result["revision"])
         self.assertIn("(empty)", LongTermMemoryStore(self.store.runs_dir).context_text()[0])
 
-    def test_edit_consolidates_legacy_notes_without_restoring_them_on_clear(self):
+    def test_edit_preserves_legacy_notes_without_attaching_them(self):
         self.store.directory.mkdir(parents=True)
         legacy_path = self.store.directory / "decision.md"
         legacy_path.write_text("Original durable fact.", encoding="utf-8")
         revision = self.store.context_text()[1]["revision"]
         edited = self.store.edit("Replacement durable fact.", revision)
         self.assertNotIn("Original durable fact.", self.store.context_text()[0])
-        self.assertEqual(legacy_path.read_text(encoding="utf-8"), "Original durable fact.")
+        self.assertEqual(self.store.read_note("decision")["content"], "Original durable fact.")
         self.store.edit("", edited["revision"])
         self.assertNotIn("Original durable fact.", self.store.context_text()[0])
+        self.assertEqual(self.store.read_note("decision")["content"], "Original durable fact.")
+
+    def test_note_updates_preserve_active_scratchpad(self):
+        revision = self.store.context_text()[1]["revision"]
+        self.store.edit("Keep this in the active scratchpad.", revision)
+        self.store.write_note("archive", "Keep this cold.")
+        self.assertIn("Keep this in the active scratchpad.", self.store.context_text()[0])
+        self.assertNotIn("Keep this cold.", self.store.context_text()[0])
 
 
 if __name__ == "__main__":

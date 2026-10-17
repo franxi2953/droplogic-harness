@@ -526,8 +526,12 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         if memory_wire:
             key = 'input' if transport == 'responses' else 'messages'
             index = len(payload[key]) - 2
+            # Keep the mutable scratchpad immediately before CURRENT_STATE, but
+            # in the cacheable HEAP region.  An unchanged scratchpad can then
+            # be a provider cache boundary; editing it invalidates only this
+            # small tail and the live state that follows it.
             memory_hint = {'category': 'memory', 'label': 'Persistent memory',
-                           'region': 'messages_suffix', 'entry_id': 'long-term-memory'}
+                           'region': 'messages_heap', 'entry_id': 'long-term-memory'}
             item = payload[key][index]
             if isinstance(item.get('content'), list):
                 projected_hints[f'{key}/{index}/content/0'] = memory_hint

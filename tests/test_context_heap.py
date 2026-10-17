@@ -327,7 +327,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Confirmed operator constraint.', memory_text)
                 self.assertEqual(manifest['entries'][-2]['category'], 'memory')
                 self.assertEqual(manifest['entries'][-1]['category'], 'current_state')
-                self.assertEqual(manifest['entries'][-2]['region'], 'messages_suffix')
+                self.assertEqual(manifest['entries'][-2]['region'], 'messages_heap')
                 if previous:
                     self.assertGreater(manifest['prefix']['entries'], 0)
                     if manifest['prefix']['tokens_estimate'] < previous['prefix']['tokens_estimate']:
