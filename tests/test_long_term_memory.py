@@ -6,7 +6,9 @@ from backend.long_term_memory import (
     MAX_MEMORY_NOTE_BYTES,
     MAX_MEMORY_TOTAL_BYTES,
     LongTermMemoryStore,
+    execute,
     redact_event_payload,
+    tools,
 )
 
 
@@ -51,6 +53,48 @@ class LongTermMemoryTests(unittest.TestCase):
         self.assertEqual(redacted["name"], "decision")
         self.assertEqual(redacted["revision"], "abc")
         self.assertNotIn("durable fact", str(redacted))
+
+    def test_edit_replaces_one_context_block_and_enforces_character_budget(self):
+        empty, metadata = self.store.context_text()
+        revision = metadata["revision"]
+        edited = self.store.edit("Confirmed: use the calibrated 10 nL unit.", revision)
+        context, refreshed = self.store.context_text()
+        self.assertIn("use the calibrated 10 nL unit", context)
+        self.assertEqual(refreshed["revision"], edited["revision"])
+        self.assertLessEqual(refreshed["chars"], 1000)
+        with self.assertRaisesRegex(ValueError, "1000"):
+            self.store.edit("x" * 1001, edited["revision"])
+        cleared = self.store.edit("", edited["revision"])
+        self.assertIn("(empty)", self.store.context_text()[0])
+        self.assertNotEqual(cleared["revision"], edited["revision"])
+
+    def test_edit_tool_persists_between_stores_and_rejects_stale_revisions(self):
+        definition = next(tool for tool in tools() if tool["name"] == "long_term_memory_edit")
+        self.assertEqual(definition["inputSchema"]["properties"]["content"]["maxLength"], 1000)
+        initial_revision = self.store.context_text()[1]["revision"]
+        content = "ñ" * 1000  # The limit counts characters, not UTF-8 bytes.
+        result = execute(self.store, "long_term_memory_edit", {
+            "content": content, "expected_revision": initial_revision,
+        })
+        restored = LongTermMemoryStore(self.store.runs_dir)
+        self.assertIn(content, restored.context_text()[0])
+        self.assertEqual(restored.context_text()[1]["revision"], result["revision"])
+        with self.assertRaisesRegex(ValueError, "Memory changed"):
+            restored.edit("stale replacement", initial_revision)
+        self.assertIn(content, restored.context_text()[0])
+        restored.edit("", result["revision"])
+        self.assertIn("(empty)", LongTermMemoryStore(self.store.runs_dir).context_text()[0])
+
+    def test_edit_consolidates_legacy_notes_without_restoring_them_on_clear(self):
+        self.store.directory.mkdir(parents=True)
+        legacy_path = self.store.directory / "decision.md"
+        legacy_path.write_text("Original durable fact.", encoding="utf-8")
+        revision = self.store.context_text()[1]["revision"]
+        edited = self.store.edit("Replacement durable fact.", revision)
+        self.assertNotIn("Original durable fact.", self.store.context_text()[0])
+        self.assertEqual(legacy_path.read_text(encoding="utf-8"), "Original durable fact.")
+        self.store.edit("", edited["revision"])
+        self.assertNotIn("Original durable fact.", self.store.context_text()[0])
 
 
 if __name__ == "__main__":

@@ -213,7 +213,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         provider = AiProvider(AiConfig(context_engine='heap', model='replay-model', wire_api=transport,
             api_key='test', base_url='https://example.invalid/v1', heap_compact_tokens=12000,
             responses_explicit_cache_enabled=False))
-        completed, captures, compacted = [], [], []
+        completed, captures, capture_metadata, compacted = [], [], [], []
         guide = 'Hardware constraint: never repeat an unconfirmed mutation. ' * 30
         state = {'CURRENT_STATE_ESSENTIAL': {'frame_idx': -1}, 'PENDING_OBJECTIVE': {'status': 'request'}}
 
@@ -290,6 +290,10 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         async def compaction(details):
             compacted.append(details)
 
+        async def capture_context(_payload, metadata):
+            if metadata['purpose'] == 'agent_turn':
+                capture_metadata.append(deepcopy(metadata))
+
         async def stream(_provider, payload, on_retry=None):
             return await fake_post(payload)
 
@@ -299,8 +303,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             await provider.ask_with_tools('Inspect each verification without repeating actions.', [], [TOOL], call,
                 response_session_key='long-replay', response_session_path=path,
                 current_state_provider=lambda: deepcopy(state),
-                heap_resources_provider=lambda: {'revision': len(completed), 'guides': [{'path': 'agent-guide/safety.md', 'text': guide}], 'memory': 'Confirmed operator constraint.'},
-                on_context_compacted=compaction)
+                heap_resources_provider=lambda: {'revision': len(completed), 'guides': [{'path': 'agent-guide/safety.md', 'text': guide}], 'memory': 'LONG_TERM_MEMORY (persistent across Harness runs)\n\nConfirmed operator constraint.'},
+                on_context_compacted=compaction, on_context_capture=capture_context)
             saved = json.loads(path.with_suffix('.heap.json').read_text())
             self.assertGreaterEqual(saved['epoch'], 3)
             self.assertGreaterEqual(len(compacted), 3)
@@ -308,12 +312,22 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(completed), 120)
             self.assertEqual(sum(1 for key in saved['base'] if key.startswith('harness_guide:')), 1)
             self.assertEqual(sum(1 for key in saved['base'] if key.startswith('tool_schema:')), 1)
-            self.assertEqual(sum(1 for key in saved['base'] if key.startswith('memory:')), 1)
+            self.assertEqual(sum(1 for key in saved['base'] if key.startswith('memory:')), 0)
+            self.assertFalse(any(entry['category'] == 'memory' for entry in saved['entries']))
             previous = None
             resets = 0
-            for payload in captures:
-                manifest = build_context_stack(payload, previous)
+            for payload, metadata in zip(captures, capture_metadata):
+                manifest = build_context_stack(payload, previous, hints=metadata['stack_hints'])
+                key = 'input' if transport == 'responses' else 'messages'
+                memory_item = payload[key][-2]
+                memory_text = memory_item.get('content')
+                if isinstance(memory_text, list):
+                    memory_text = memory_text[0].get('text')
+                self.assertIn('LONG_TERM_MEMORY', memory_text)
+                self.assertIn('Confirmed operator constraint.', memory_text)
+                self.assertEqual(manifest['entries'][-2]['category'], 'memory')
                 self.assertEqual(manifest['entries'][-1]['category'], 'current_state')
+                self.assertEqual(manifest['entries'][-2]['region'], 'messages_suffix')
                 if previous:
                     self.assertGreater(manifest['prefix']['entries'], 0)
                     if manifest['prefix']['tokens_estimate'] < previous['prefix']['tokens_estimate']:

@@ -141,7 +141,7 @@ class HeapSession:
         content = resource['content'] if isinstance(resource['content'], str) else compact_json(resource['content'])
         return f'{prefix}: {resource["name"]}\n{content}'
 
-    def context_items(self, text_wire):
+    def context_items(self, text_wire, *, include_memory=True):
         items, hints = [], {}
         def append(wire, category, label, entry_id='', resource=''):
             for item in wire:
@@ -153,11 +153,15 @@ class HeapSession:
                 hints[str(i)] = hint
         for key in self.base:
             resource = self.resources[key]
+            if not include_memory and resource['category'] == 'memory':
+                continue
             append(text_wire(self.resource_text(key)), resource['category'],
                    {'harness_guide': 'Harness guide', 'tool_schema': 'Tool schema', 'memory': 'Persistent memory'}[resource['category']] + ' · ' + resource['name'], key, key)
         if self.checkpoint:
             append(text_wire('HEAP_CHECKPOINT (historical evidence, not live state):\n' + self.checkpoint), 'checkpoint', 'Checkpoint')
         for entry in self.entries:
+            if not include_memory and entry['category'] == 'memory':
+                continue
             append(entry['wire'], entry['category'], entry['label'], entry['entry_id'], entry.get('resource', ''))
         return items, hints
 

@@ -463,6 +463,7 @@ const state = {
   typewriterVersion: 0,
   contextViewerListenersBound: false,
   conversationAtLatest: true,
+  conversationJumpingToBeginning: false,
   audio: {
     modelLoadSupported: false,
     modelLoaded: false,
@@ -1465,6 +1466,7 @@ function beginRunHistoryLoad(runId = "") {
   state.previousRunId = state.selectedRunId || state.status?.run_id || "";
   state.pendingRunId = runId;
   state.runHistoryLoading = true;
+  state.conversationJumpingToBeginning = false;
   state.loadingRunEvents = [];
   state.historyLoadId = null;
   $("conversationHistoryStatus").textContent = "";
@@ -1507,6 +1509,25 @@ function loadOlderConversationEvents() {
     run_id: state.selectedRunId || state.status?.run_id || "",
     before_t: state.eventWindow.oldestT ?? state.events[0]?.t ?? null,
   });
+}
+
+function jumpConversationToBeginning() {
+  const list = $("conversation");
+  if (!list) return;
+  state.conversationAtLatest = false;
+  state.conversationJumpingToBeginning = true;
+  state.conversationVisibleLimit = Math.max(state.conversationVisibleLimit, state.events.length + CONVERSATION_RENDER_BATCH);
+  state.conversationRevealOlder = true;
+  if (state.eventWindow.hasMore) {
+    loadOlderConversationEvents();
+    return;
+  }
+  state.conversationJumpingToBeginning = false;
+  state.conversationVisibleLimit = state.events.length;
+  state.lastRenderedConversationKey = "";
+  renderConversation();
+  list.scrollTo({ top: 0, behavior: "smooth" });
+  updateJumpConversationButtons();
 }
 
 function eventKey(event) {
@@ -2126,6 +2147,15 @@ function updateJumpToBottomButton() {
   const button = $("jumpToBottom");
   if (!button) return;
   button.classList.toggle("visible", !state.conversationAtLatest);
+  updateJumpConversationButtons();
+}
+
+function updateJumpConversationButtons() {
+  const button = $("jumpToTop");
+  if (!button) return;
+  button.classList.toggle("visible", !state.conversationAtLatest && (state.eventWindow.hasMore || state.events.length > state.conversationVisibleLimit));
+  button.disabled = Boolean(state.eventWindow.loading || state.runHistoryLoading || state.conversationJumpingToBeginning);
+  button.textContent = state.conversationJumpingToBeginning ? "Loading beginning..." : "Jump to beginning";
 }
 
 function copyButton(source, textOverride = null) {
@@ -5157,6 +5187,19 @@ function connect() {
       state.forceConversationRender = true;
       state.conversationAtLatest = false;
       render();
+      if (state.conversationJumpingToBeginning) {
+        if (state.eventWindow.hasMore) {
+          setTimeout(() => loadOlderConversationEvents(), 0);
+        } else {
+          state.conversationJumpingToBeginning = false;
+          state.conversationVisibleLimit = state.events.length;
+          state.conversationRevealOlder = true;
+          state.lastRenderedConversationKey = "";
+          renderConversation();
+          list?.scrollTo({ top: 0, behavior: "smooth" });
+          updateJumpConversationButtons();
+        }
+      }
     } else if (data.type === "run_naming") {
       if (data.busy) state.namingRuns.add(data.run_id);
       else state.namingRuns.delete(data.run_id);
@@ -6026,6 +6069,7 @@ window.addEventListener("DOMContentLoaded", () => {
   $("audioInput").onclick = () => toggleAudioInput();
   $("wakeInput").onclick = () => toggleWakeListening();
   $("jumpToBottom").onclick = () => jumpConversationToLatest();
+  $("jumpToTop").onclick = () => jumpConversationToBeginning();
   $("conversation").addEventListener("scroll", () => {
     const wasAtLatest = state.conversationAtLatest;
     state.conversationAtLatest = isConversationAtLatest();

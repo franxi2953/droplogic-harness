@@ -79,13 +79,13 @@ class AgentInstructionContractTests(unittest.TestCase):
     def test_long_term_memory_is_small_and_cross_run(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS
         self.assertIn("LONG_TERM_MEMORY", instructions)
-        self.assertIn("long_term_memory_write", instructions)
+        self.assertIn("long_term_memory_edit", instructions)
         self.assertIn("never store live state, plans", instructions)
         from pathlib import Path
 
         guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("persistent scratchpad shared by every Harness run", guide)
-        self.assertIn("6,000 bytes total", guide)
+        self.assertIn("1,000 characters", guide)
 
     def test_droplet_identity_and_active_goal_continuation_are_pinned(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS

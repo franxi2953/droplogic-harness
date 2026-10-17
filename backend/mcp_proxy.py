@@ -37,8 +37,12 @@ Use the exposed DropLogic tools normally. This proxy forwards calls to the real
 DropLogic MCP server, records the run, and renders the matrix/streamer visualizers
 in the Harness browser. In Harness mode, OpenCV visualizer windows are disabled;
 use execution_status_summary and visualizer_frame for visual feedback. A bounded
-LONG_TERM_MEMORY scratchpad is available through the long_term_memory_* tools;
-use it only for durable, high-value facts and keep notes very short.
+LONG_TERM_MEMORY scratchpad is available through long_term_memory_edit. It is
+shared across Harness runs, attached before CURRENT_STATE on every model turn,
+and limited to 1,000 characters. Use it only for short durable facts, decisions,
+preferences, or stable constraints. Pass the revision from the latest memory
+block to replace it; empty content clears it. Live state and newer user
+instructions take precedence.
 """.strip()
 
 

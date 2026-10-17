@@ -458,25 +458,103 @@ def current_run_work_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
     scope = {name: "inherited_or_unattributed" for name in ("plan", "executor", "droplets")}
     scope["completed_execution"] = False
     calls = tool_call_arguments_by_event_id(events)
-    execution_started = False
+    active_execution: dict[str, Any] | None = None
+
+    def executor_state(result: dict[str, Any]) -> dict[str, Any]:
+        for key in ("execution_status", "executor_status"):
+            if isinstance(result.get(key), dict):
+                return result[key]
+        # Direct start_plan/resume_plan results put the executor at the root.
+        return result
+
+    def execution_ids(root: dict[str, Any], executor: dict[str, Any]) -> dict[str, str]:
+        operation = root.get("dashboard_operation") or {}
+        wait = root.get("wait_status") or {}
+        return {
+            "execution_id": str(executor.get("execution_id") or root.get("execution_id") or ""),
+            "operation_id": str(root.get("operation_id") or operation.get("operation_id") or ""),
+            "wait_id": str(root.get("wait_id") or wait.get("wait_id") or ""),
+        }
+
+    def matches_active(root: dict[str, Any], executor: dict[str, Any]) -> bool:
+        if active_execution is None:
+            return False
+        observed = execution_ids(root, executor)
+        compared = False
+        for key in ("execution_id", "operation_id"):
+            expected = active_execution.get(key)
+            actual = observed.get(key)
+            if expected and actual:
+                if expected != actual:
+                    return False
+                compared = True
+        if compared:
+            return True
+        expected_wait = active_execution.get("wait_id")
+        if expected_wait and observed.get("wait_id"):
+            return expected_wait == observed["wait_id"]
+        # Legacy logs without identities retain their sequential wait semantics.
+        return not any(active_execution.values())
+
+    def applied_to_end(executor: dict[str, Any]) -> bool:
+        total = executor.get("total_frames") or 0
+        applied = executor.get("frames_executed", executor.get("current_frame", 0)) or 0
+        last = executor.get("last_frame") or {}
+        return (executor.get("is_executing") is False and total > 0 and applied >= total
+                and not last.get("error"))
+
     for event in events:
-        if event.get("type") == "execution_wait_finished" and execution_started:
+        if event.get("type") == "cockpit_run_created":
+            active_execution = None
+            scope = {name: "inherited_or_unattributed" for name in ("plan", "executor", "droplets")}
+            scope["completed_execution"] = False
+            continue
+        if event.get("type") in {"execution_wait_finished", "execution_finished"}:
             state = event.get("state") or {}
-            executor = state.get("executor_status") or {}
-            if state.get("ok") is True and state.get("completed") is True and executor.get("frames_executed", 0) > 0:
+            executor = executor_state(state)
+            if not matches_active({**state, **event}, executor):
+                continue
+            if event.get("ok") is False or event.get("error") or state.get("error") or state.get("cancel_requested"):
+                continue
+            if event["type"] == "execution_wait_finished":
+                completed = (state.get("ok") is True and state.get("completed") is True
+                             and executor.get("frames_executed", 0) > 0)
+            else:
+                completed = (event.get("ok") is True and event.get("completed") is True
+                             and applied_to_end(executor))
+            if completed:
                 scope["completed_execution"] = True
             continue
-        if event.get("type") != "mcp_tool_result" or not successful_tool_event(event):
+        if event.get("type") != "mcp_tool_result":
             continue
         tool = event.get("tool")
         result = unwrap_tool_result(event.get("result"))
         if not isinstance(result, dict):
             continue
+        if tool in {"execution_wait_status", "executor_status", "execution_status_summary"}:
+            executor = result.get("executor") or executor_state(result)
+            # A background wait can time out while the executor subsequently
+            # finishes. Its refreshed, matching executor is still direct proof
+            # of applied work; the wait timeout is not a playback failure.
+            wait_timed_out = (tool == "execution_wait_status" and result.get("timed_out") is True
+                             and result.get("completed") is True)
+            if (successful_tool_event(event) or wait_timed_out) and not (
+                event.get("error") or result.get("error") or result.get("cancel_requested")
+            ) and matches_active(result, executor) and applied_to_end(executor):
+                scope["completed_execution"] = True
+            continue
+        if not successful_tool_event(event):
+            continue
         arguments = calls.get(str(event.get("call_event_id") or ""), event.get("arguments") or {})
-        if tool in {"load_system", "restart_system"} and arguments.get("reset_matrix") is True:
+        if (tool in {"load_system", "restart_system"} and arguments.get("reset_matrix") is True
+                or tool in {"clear_droplet_state", "clear_plan", "reset_plan", "close_system"}):
             scope.update({name: "current_run_reset" for name in ("plan", "executor", "droplets")})
             scope["completed_execution"] = False
-            execution_started = False
+            active_execution = None
+        elif tool in {"stop_plan", "emergency_stop"}:
+            active_execution = None
+            # A stop prevents an unfinished operation from claiming a later
+            # completion; it does not erase playback that already completed.
         elif tool in {"add_droplets", "create_droplet", "clear_plan", "reset_plan"} or (
             str(tool).startswith("plan_") and tool not in STATE_SNAPSHOT_TOOLS
         ):
@@ -484,12 +562,12 @@ def current_run_work_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
                 scope["plan"] = "current_run"
         elif tool in {"start_plan", "resume_plan", "execute_segment_to_breakpoint"}:
             # An already-complete/status-only response does not perform work.
-            executor = result.get("execution_status") or result.get("executor_status") or {}
+            executor = executor_state(result)
             action = result.get("action")
             if action in {"start_plan", "resume_plan"} or (
                 tool in {"start_plan", "resume_plan"} and executor.get("is_executing") is True
             ):
-                execution_started = True
+                active_execution = execution_ids(result, executor)
                 scope["executor"] = scope["droplets"] = "current_run"
                 scope["completed_execution"] = False
                 wait = result.get("wait_status") or {}

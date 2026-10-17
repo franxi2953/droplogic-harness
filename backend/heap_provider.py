@@ -475,7 +475,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
     outputs, reasoning, visible_text = [], [], ''
     semantic_retries = 0
     selection_revision = None
-    current_memory_key = None
+    current_memory_text = ''
     round_index = 0
     limit = options.get('max_tool_rounds')
 
@@ -490,7 +490,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
     def make_payload(state):
         api_tools = request_tool_catalog(session, catalog, full_tools)
         api_system = session.system + (DGX_EAGER_TOOL_INSTRUCTIONS if full_tools else '')
-        items, hints = session.context_items(lambda text: text_wire(transport, text))
+        items, hints = session.context_items(lambda text: text_wire(transport, text), include_memory=False)
         items = project_heap_objectives(items, state)
         pending = state.get('PENDING_OBJECTIVE') if isinstance(state, dict) else {}
         objective_reference = None
@@ -505,23 +505,36 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             conversation_turn=session.turn,
             objective_reference=objective_reference,
         )['content']
+        memory_wire = text_wire(transport, current_memory_text) if current_memory_text else []
         if transport == 'responses':
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_response_tools(api_tools),
                        'input': [{'role': 'developer', 'content': [{'type': 'input_text', 'text': api_system}]},
-                                 *items, {'role': 'user', 'content': [{'type': 'input_text', 'text': suffix}]}]}
+                                 *items, *memory_wire,
+                                 {'role': 'user', 'content': [{'type': 'input_text', 'text': suffix}]}]}
             ap.apply_reasoning_options(payload, config)
             if config.responses_prompt_cache_key_enabled:
                 payload['prompt_cache_key'] = identity['session_key'] or session.system[:32]
         elif transport == 'chat_completions':
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_chat_tools(api_tools),
-                       'messages': [{'role': 'system', 'content': api_system}, *items, {'role': 'user', 'content': suffix}]}
+                       'messages': [{'role': 'system', 'content': api_system}, *items, *memory_wire, {'role': 'user', 'content': suffix}]}
             ap.apply_chat_options(payload, config)
         else:
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_anthropic_tools(api_tools),
                        'system': [{'type': 'text', 'text': api_system}],
-                       'messages': [*items, {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}], 'max_tokens': 8192}
+                       'messages': [*items, *memory_wire,
+                                    {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}], 'max_tokens': 8192}
             ap.apply_anthropic_options(payload, config)
         projected_hints = stack_hints(payload, items, hints, transport)
+        if memory_wire:
+            key = 'input' if transport == 'responses' else 'messages'
+            index = len(payload[key]) - 2
+            memory_hint = {'category': 'memory', 'label': 'Persistent memory',
+                           'region': 'messages_suffix', 'entry_id': 'long-term-memory'}
+            item = payload[key][index]
+            if isinstance(item.get('content'), list):
+                projected_hints[f'{key}/{index}/content/0'] = memory_hint
+            else:
+                projected_hints[f'{key}/{index}/content'] = memory_hint
         if transport == 'responses':
             payload['input'], mapping = project_response_items(payload['input'], session.responses_replay_mode)
             projected_hints = remap_response_hints(projected_hints, mapping)
@@ -619,14 +632,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 session.add('harness_guide', text_wire(transport, session.resource_text(key)), resource=key, label='Harness guide · ' + resource['path'])
             required_resources.add(key)
         memory = selection.get('memory') if isinstance(selection, dict) else None
-        if isinstance(memory, str):
-            key = 'memory:persistent:' + resource_hash(memory)
-            if key != current_memory_key:
-                key, _ = session.register('memory', 'persistent', memory)
-                if key not in session.active_resource_keys():
-                    session.add('memory', text_wire(transport, session.resource_text(key)), resource=key, label='Persistent memory snapshot')
-                current_memory_key = key
-            required_resources.add(key)
+        current_memory_text = memory if isinstance(memory, str) else ''
         selection_revision = revision
         session.save()
         state = get_state()

@@ -68,10 +68,12 @@ The static tools/system cache can survive this history rebuild. Signed thinking
 in retained exchanges is preserved verbatim. The target after compaction is at
 most 70% of the hard ceiling where protected content permits it.
 
-`LONG_TERM_MEMORY` is deliberately bounded and lives in the shared runs root.
-It is placed in the stable pinned context so compatible providers can cache it;
-individual memory notes are never copied into the event log unless the agent
-explicitly reads or writes one.
+`LONG_TERM_MEMORY` lives in the shared runs root and holds at most 1,000
+characters of short durable phrases. In HEAP mode its current content is a
+replaceable suffix immediately before `CURRENT_STATE`, so edits preserve the
+stable tools/system/history prefix. Use `long_term_memory_edit` with the current
+revision to replace it; empty content clears it. Memory text is redacted from
+dashboard event logs; native tool exchanges remain in the model transcript.
 
 After three eligible warm Claude rounds with less than 10% reported cache reuse,
 the harness records a cache warning. Cache misses alone do not trigger

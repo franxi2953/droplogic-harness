@@ -3113,6 +3113,11 @@ code {
   display: block;
 }
 
+.jump-top {
+  right: 12px;
+  left: auto;
+}
+
 .conversation li {
   position: relative;
   /* Conversation entries may contain expanded thinking/details blocks.  Do

@@ -57,13 +57,16 @@ positions and statuses supersede older snapshots.
 ## Long-term memory
 
 `LONG_TERM_MEMORY` is a small persistent block shared by all Harness runs.
-It is reserved for durable, high-value facts such as confirmed calculations,
-operator decisions, and stable constraints. The agent must keep notes to a few
-factual lines and must not store live state, plans, routine observations,
-transcripts, or debug logs. The block is part of the stable pinned context and
-may be reused by provider prompt caching; live MCP state always wins when they
-conflict. The `long_term_memory_*` tools are explicit and should be used
-sparingly, with revision checks for updates and deletion.
+Its replaceable content is limited to 1,000 characters and is attached just
+before `CURRENT_STATE`. `long_term_memory_edit` replaces the complete block
+using the displayed revision (empty content clears it); it does not rewrite the
+HEAP, system instructions, tool schemas, or live state.
+It is for short, standalone durable phrases such as confirmed calculations,
+operator preferences, decisions, and stable constraints. It is attached in the
+replaceable suffix immediately before `CURRENT_STATE`, not embedded in the
+stable prefix or append-only HEAP. The agent must not store live state, plans,
+routine observations, transcripts, or debug logs. Current state, active goals,
+and newer user instructions take priority over memory.
 
 ## DGX round summaries
 

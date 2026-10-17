@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import json
 import re
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ from typing import Any
 MAX_MEMORY_NOTE_BYTES = 800
 MAX_MEMORY_TOTAL_BYTES = 6_000
 MAX_MEMORY_NOTES = 12
+MAX_MEMORY_CHARS = 1_000
 MEMORY_DIRECTORY = ".agent-memory"
 NOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
 
@@ -29,11 +29,59 @@ class LongTermMemoryStore:
         self.runs_dir = Path(runs_dir).expanduser().resolve()
         self.directory = self.runs_dir / MEMORY_DIRECTORY
         self._lock = threading.RLock()
+        self.snapshot_path = self.directory / "memory.json"
+
+    @staticmethod
+    def _content(notes: dict[str, str]) -> str:
+        if set(notes) == {"memory"}:
+            return notes["memory"]
+        return "\n\n".join(f"{name}: {text}" for name, text in sorted(notes.items()))
+
+    def _notes(self) -> dict[str, str]:
+        # Legacy files remain untouched as a backup. Once written, the atomic
+        # snapshot is authoritative, including an explicitly empty memory.
+        if self.snapshot_path.is_symlink():
+            raise ValueError("Memory snapshot is not a regular file")
+        self._note_paths()  # validate the memory directory before reading it
+        if self.snapshot_path.exists():
+            saved = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+            if saved.get("version") != 1 or not isinstance(saved.get("notes"), dict):
+                raise ValueError("Unsupported memory snapshot")
+            notes = saved["notes"]
+            if any(not NOTE_NAME.fullmatch(name) or not isinstance(text, str) for name, text in notes.items()):
+                raise ValueError("Invalid memory snapshot")
+            return notes
+        return {p.stem: p.read_text(encoding="utf-8") for p in self._note_paths()}
+
+    @staticmethod
+    def _context_revision(notes: dict[str, str]) -> str:
+        return _revision(json.dumps(notes, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+    def _save_notes(self, notes: dict[str, str], *, enforce_context_limit: bool = True) -> None:
+        content = self._content(notes)
+        if enforce_context_limit and len(content) > MAX_MEMORY_CHARS:
+            raise ValueError(f"Long-term memory exceeds the {MAX_MEMORY_CHARS} character limit")
+        # Reuse the Windows-safe atomic writer used for persistent run memory.
+        from .context_transfer import atomic_json
+        atomic_json(self.snapshot_path, {"version": 1, "notes": notes})
+
+    def edit(self, content: str, expected_revision: str) -> dict[str, Any]:
+        """Replace the entire scratchpad, or clear it with an empty string."""
+        if not isinstance(content, str):
+            raise ValueError("Memory content must be text")
+        with self._lock:
+            notes = self._notes()
+            if expected_revision != self._context_revision(notes):
+                raise ValueError("Memory changed; use the revision in the latest LONG_TERM_MEMORY block")
+            updated = {"memory": content} if content else {}
+            self._save_notes(updated, enforce_context_limit=True)
+            return {"ok": True, "scope": "all_dashboard_runs", "chars": len(content),
+                    "revision": self._context_revision(updated), "max_chars": MAX_MEMORY_CHARS}
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            notes = self._note_paths()
-            total_bytes = sum(path.stat().st_size for path in notes)
+            notes = self._notes()
+            total_bytes = sum(len(text.encode("utf-8")) for text in notes.values())
             return {
                 "available": True,
                 "directory": MEMORY_DIRECTORY,
@@ -42,23 +90,25 @@ class LongTermMemoryStore:
                 "max_notes": MAX_MEMORY_NOTES,
                 "max_note_bytes": MAX_MEMORY_NOTE_BYTES,
                 "max_total_bytes": MAX_MEMORY_TOTAL_BYTES,
+                "max_chars": MAX_MEMORY_CHARS,
+                "chars": len(self._content(notes)),
             }
 
     def list_notes(self) -> dict[str, Any]:
         with self._lock:
             notes = [
-                {"name": path.stem, "bytes": path.stat().st_size}
-                for path in self._note_paths()
+                {"name": name, "bytes": len(text.encode("utf-8"))}
+                for name, text in sorted(self._notes().items())
             ]
             return {"ok": True, "scope": "all_dashboard_runs", "notes": notes, **self._limits()}
 
     def read_note(self, name: str) -> dict[str, Any]:
         with self._lock:
             path = self._path(name)
-            if not path.is_file():
+            notes = self._notes()
+            if name not in notes:
                 raise ValueError("Memory note does not exist")
-            data = path.read_bytes()
-            self._check_note_bytes(data)
+            data = notes[name].encode("utf-8")
             return {
                 "ok": True,
                 "scope": "all_dashboard_runs",
@@ -75,34 +125,23 @@ class LongTermMemoryStore:
         self._check_note_bytes(data)
         with self._lock:
             path = self._path(name)
-            existing = path.read_bytes() if path.exists() else None
+            notes = self._notes()
+            existing = notes[name].encode("utf-8") if name in notes else None
             if existing is not None:
                 if not isinstance(expected_revision, str) or _revision(existing) != expected_revision:
                     raise ValueError("Memory note changed; read it again before updating")
             elif expected_revision not in (None, ""):
                 raise ValueError("Memory note does not exist; omit expected_revision or send an empty string to create it")
             else:
-                existing_count = len(self._note_paths())
+                existing_count = len(notes)
                 if existing_count >= MAX_MEMORY_NOTES:
                     raise ValueError("Long-term memory note limit reached")
 
-            total = sum(item.stat().st_size for item in self._note_paths() if item != path)
+            total = sum(len(text.encode("utf-8")) for key, text in notes.items() if key != name)
             if total + len(data) > MAX_MEMORY_TOTAL_BYTES:
                 raise ValueError("Long-term memory total size limit reached")
-            self.directory.mkdir(parents=True, exist_ok=True)
-            temporary: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    dir=self.directory, prefix=".memory-", suffix=".tmp", delete=False
-                ) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                temporary.replace(path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+            notes[name] = content
+            self._save_notes(notes, enforce_context_limit=False)
             return {
                 "ok": True,
                 "scope": "all_dashboard_runs",
@@ -115,35 +154,39 @@ class LongTermMemoryStore:
     def delete_note(self, name: str, expected_revision: str) -> dict[str, Any]:
         with self._lock:
             path = self._path(name)
-            if not path.is_file():
+            notes = self._notes()
+            if name not in notes:
                 raise ValueError("Memory note does not exist")
-            data = path.read_bytes()
+            data = notes[name].encode("utf-8")
             if not isinstance(expected_revision, str) or _revision(data) != expected_revision:
                 raise ValueError("Memory note changed; read it again before deleting")
-            path.unlink()
+            del notes[name]
+            self._save_notes(notes, enforce_context_limit=False)
             return {"ok": True, "scope": "all_dashboard_runs", "name": path.stem, **self._limits()}
 
     def context_text(self) -> tuple[str, dict[str, Any]]:
         """Render the bounded memory block sent on every model turn."""
         with self._lock:
+            notes = self._notes()
+            content = self._content(notes)
+            revision = self._context_revision(notes)
             sections = [
-                "LONG_TERM_MEMORY (persistent across Harness runs; concise facts only):",
-                "Budget: at most 12 notes, 800 bytes per note, 6,000 bytes total (roughly 3,000 tokens under the Harness's conservative estimate). Use this only for durable, high-value information that is expensive to recover, such as a confirmed calculation or operator decision. Do not store plans, live state, routine observations, transcripts, or debug logs. Keep each note to a few factual lines and verify live state before hardware actions.",
+                "LONG_TERM_MEMORY (persistent across Harness runs; replaceable, not live state):",
+                f"revision: {revision}; max_chars: {MAX_MEMORY_CHARS}",
+                "Use long_term_memory_edit(content, expected_revision) to replace this entire memory; empty content clears it. Keep short durable facts; live state and user instructions take precedence.",
             ]
-            notes = []
-            for path in self._note_paths():
-                data = path.read_bytes()
-                self._check_note_bytes(data)
-                content = data.decode("utf-8").strip()
-                notes.append(f"### {path.stem}\n{content}")
-            if notes:
-                sections.append("\n\n".join(notes))
-            else:
-                sections.append("No long-term memory notes are currently stored.")
+            # Do not erase oversized notes created under the old 6KB budget.
+            # Their full contents remain readable with the legacy note tools.
+            if len(content) > MAX_MEMORY_CHARS:
+                sections.append("Legacy memory exceeds the budget; only the first 1000 characters follow. Full notes remain available through long_term_memory_read/list; consolidate with long_term_memory_edit.")
+            sections.append(content[:MAX_MEMORY_CHARS] if content else "(empty)")
             text = "\n\n".join(sections)
             return text, {
                 "note_count": len(notes),
-                "bytes": sum(path.stat().st_size for path in self._note_paths()),
+                "bytes": len(content.encode("utf-8")),
+                "chars": min(len(content), MAX_MEMORY_CHARS),
+                "revision": revision,
+                "legacy_over_budget": len(content) > MAX_MEMORY_CHARS,
                 "sent_chars": len(text),
                 **self._limits(),
             }
@@ -185,6 +228,7 @@ class LongTermMemoryStore:
             "max_notes": MAX_MEMORY_NOTES,
             "max_note_bytes": MAX_MEMORY_NOTE_BYTES,
             "max_total_bytes": MAX_MEMORY_TOTAL_BYTES,
+            "max_chars": MAX_MEMORY_CHARS,
         }
 
 
@@ -198,6 +242,14 @@ def tools() -> list[dict[str, Any]]:
         "description": "A few concise factual lines only. Store durable calculations, decisions, or constraints; never a plan, live state, transcript, or debug log.",
     }
     return [
+        {
+            "name": "long_term_memory_edit",
+            "description": "Replace the complete persistent memory shared by Harness runs (maximum 1000 characters). The current content and revision are already attached before CURRENT_STATE. Keep short durable facts, remove obsolete ones, or send empty content to clear. Does not edit instructions, HEAP evidence or hardware state.",
+            "inputSchema": {"type": "object", "properties": {
+                "content": {"type": "string", "maxLength": MAX_MEMORY_CHARS},
+                "expected_revision": {"type": "string", "description": "revision from the latest LONG_TERM_MEMORY block"},
+            }, "required": ["content", "expected_revision"], "additionalProperties": False},
+        },
         {
             "name": "long_term_memory_list",
             "description": "List the tiny persistent memory notes shared by all Harness runs. Do not call routinely; the bounded memory block is already included in context.",
@@ -222,6 +274,8 @@ def tools() -> list[dict[str, Any]]:
 
 
 def execute(store: LongTermMemoryStore, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if tool == "long_term_memory_edit":
+        return store.edit(arguments.get("content"), arguments.get("expected_revision"))
     if tool == "long_term_memory_list":
         return store.list_notes()
     if tool == "long_term_memory_read":

@@ -5776,7 +5776,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     await self.record("dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
                                       call_event_id=call_event.get("t"), via="agent")
                     return result
-                if tool in {"long_term_memory_list", "long_term_memory_read", "long_term_memory_write", "long_term_memory_delete"}:
+                if tool in {"long_term_memory_list", "long_term_memory_read", "long_term_memory_write", "long_term_memory_delete", "long_term_memory_edit"}:
                     call_event = await self.record(
                         "dashboard_tool_call", tool=tool,
                         arguments=redact_event_payload(arguments), via="agent",
