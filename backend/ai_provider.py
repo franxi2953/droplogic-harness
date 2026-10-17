@@ -215,7 +215,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "1,000-character limit, and accepts empty content to clear it; use the revision attached to the latest "
     "LONG_TERM_MEMORY block. Store only short, standalone durable phrases; never store live state, plans, routine observations, transcripts, or debug logs. "
     "Treat live MCP state as authoritative when it conflicts with memory. "
-    "Persistent notes are a separate, optional cold archive. Use persistent_note_list/read/write/delete for named durable facts that need more detail; these notes are shared across runs but are not attached automatically. Do not list or read them routinely. "
+    ""
     "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
     "Provide both at creation or derivation; if either is missing or becomes clearer later, call "
     "set_droplet_metadata immediately. Derived droplets need their own name and description. "

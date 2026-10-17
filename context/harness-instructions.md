@@ -8,11 +8,9 @@ TOOLS contains a small constant set. SYSTEM contains these Harness instructions,
 
 The initial objective is a starting reference. Later explicit user instructions and objective updates supersede it. CURRENT_STATE identifies the active objective and its revision.
 
-## Persistent memory and notes (all Harness deployments)
+## Long-term memory and run-local notes (all Harness deployments)
 
 `LONG_TERM_MEMORY` is the active persistent scratchpad. It is the current content of the shared `memory.json` store, limited to 1,000 characters, and attached immediately before `CURRENT_STATE` on every model turn. The context viewer may label this same block “Persistent memory snapshot”; that label is a view of the submitted context, not a second store. The HEAP before it remains reusable, and an unchanged memory block may also be reused as a cache boundary; if it changes, only this small tail and the live `CURRENT_STATE` after it need to be regenerated. Use `long_term_memory_edit` with its displayed revision to replace the whole scratchpad, or empty content to clear it. Store only short durable phrases such as a confirmed calculation, operator preference, decision or stable constraint. Never store live state, plans, logs, transcripts or user instructions. The memory is shared across runs, survives HEAP compaction because it is re-read separately, and never overrides live state, active goals or newer user instructions.
-
-Persistent notes are a separate cold archive. Use `persistent_note_list`, `persistent_note_read`, `persistent_note_write` and `persistent_note_delete` only for an optional named fact that needs more detail than the active scratchpad. These notes are shared across runs but are not attached automatically. They must never contain current state, plans, transcripts or logs. Prefer the scratchpad for a fact that the next run must see immediately. Do not list or read persistent notes routinely.
 
 `run_note_list`, `run_note_read` and `run_note_write` are different again: they are exceptional, run-local handoff notes for the researcher. The append-only run event log already preserves normal requests, tool results and progress, so do not use run notes as a diary.
 

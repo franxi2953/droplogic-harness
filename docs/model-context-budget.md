@@ -73,9 +73,7 @@ characters of short durable phrases. In HEAP mode its current content is a
 replaceable suffix immediately before `CURRENT_STATE`, so edits preserve the
 stable tools/system/history prefix. Use `long_term_memory_edit` with the current
 revision to replace it; empty content clears it. An unchanged block is eligible
-for a cache boundary; edits keep the preceding HEAP reusable. Named persistent
-notes use `persistent_note_list/read/write/delete` and are read only on demand,
-not attached automatically. Memory text is redacted from
+for a cache boundary; edits keep the preceding HEAP reusable. Memory text is redacted from
 dashboard event logs; native tool exchanges remain in the model transcript.
 
 After three eligible warm Claude rounds with less than 10% reported cache reuse,

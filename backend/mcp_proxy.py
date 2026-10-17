@@ -41,9 +41,7 @@ LONG_TERM_MEMORY scratchpad is available through long_term_memory_edit. It is
 shared across Harness runs, attached before CURRENT_STATE on every model turn,
 and limited to 1,000 characters. Use it only for short durable facts, decisions,
 preferences, or stable constraints. Pass the revision from the latest memory
-block to replace it; empty content clears it. Persistent notes use the separate
-persistent_note_list/read/write/delete tools. They are not attached automatically
-and do not edit LONG_TERM_MEMORY. Live state and newer user instructions take
+block to replace it; empty content clears it. Live state and newer user instructions take
 precedence.
 """.strip()
 

@@ -99,7 +99,6 @@ class AgentInstructionContractTests(unittest.TestCase):
                 for tool in [*tools(), *run_note_tools()]:
                     self.assertIn(tool["name"], guide)
                 self.assertNotIn("long_term_memory_write", guide)
-                self.assertIn("cold archive", guide)
                 self.assertIn("run-local", guide)
                 self.assertIn("1,000 characters", guide)
                 self.assertIn("HEAP compaction", guide)
