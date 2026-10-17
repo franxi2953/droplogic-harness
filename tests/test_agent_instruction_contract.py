@@ -61,8 +61,8 @@ class AgentInstructionContractTests(unittest.TestCase):
         from pathlib import Path
 
         guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
-        self.assertIn("notes are **exceptional**", guide)
-        self.assertIn("Default to no note calls", guide)
+        self.assertIn("exceptional run-local researcher handoffs", guide)
+        self.assertIn("Default to no run-note calls", guide)
         self.assertIn("user explicitly asks", guide)
 
     def test_dashboard_current_state_is_fresh_and_authoritative(self) -> None:
@@ -86,6 +86,23 @@ class AgentInstructionContractTests(unittest.TestCase):
         guide = (Path(__file__).resolve().parents[1] / "context/boxmini/harness-mode.md").read_text(encoding="utf-8")
         self.assertIn("persistent scratchpad shared by every Harness run", guide)
         self.assertIn("1,000 characters", guide)
+
+    def test_both_dashboard_guides_distinguish_all_three_storage_scopes(self) -> None:
+        from pathlib import Path
+        from backend.long_term_memory import tools
+        from backend.run_notes import tools as run_note_tools
+
+        root = Path(__file__).resolve().parents[1]
+        for relative in ("context/harness-instructions.md", "context/boxmini/harness-mode.md"):
+            guide = (root / relative).read_text(encoding="utf-8")
+            with self.subTest(guide=relative):
+                for tool in [*tools(), *run_note_tools()]:
+                    self.assertIn(tool["name"], guide)
+                self.assertNotIn("long_term_memory_write", guide)
+                self.assertIn("cold archive", guide)
+                self.assertIn("run-local", guide)
+                self.assertIn("1,000 characters", guide)
+                self.assertIn("HEAP compaction", guide)
 
     def test_droplet_identity_and_active_goal_continuation_are_pinned(self) -> None:
         instructions = DASHBOARD_AGENT_INSTRUCTIONS

@@ -293,6 +293,26 @@ Run-local artifacts are served from the selected run directory. External capture
 $env:DROPLOGIC_CAPTURE_ROOT="C:\path\to\captures"
 ```
 
+## Dashboard guides, memory and notes
+
+`context/harness-instructions.md` holds general Harness rules and is the HEAP
+engine's instruction source. `context/boxmini/harness-mode.md` is the BoxMini
+operating layer: hardware state, visualizers and dashboard event handoffs. The
+hardware `agent-guide.md` and its shards describe protocols and device tools.
+The memory and notes policy is the same in both dashboard instruction files.
+
+| Feature | Tools | Scope | Included in model context |
+| --- | --- | --- | --- |
+| Active long-term memory | `long_term_memory_edit` | Shared across runs; 1,000 characters | Once, immediately before `CURRENT_STATE`; preserved across compaction |
+| Persistent notes | `persistent_note_list`, `persistent_note_read`, `persistent_note_write`, `persistent_note_delete` | Named facts shared across runs | Only when read explicitly |
+| Run handoff notes | `run_note_list`, `run_note_read`, `run_note_write` | One run; optional researcher handoff | Only when read explicitly |
+
+Editing the active memory preserves archived notes; editing a note preserves
+the active memory. Old `long_term_memory_list/read/write/delete` names are
+accepted for legacy MCP clients but are absent from the discovery catalog.
+New runs discover only the distinct names above. Routine progress and live
+state belong in the saved event trace and `CURRENT_STATE`, not in notes.
+
 ## Context Hygiene
 
 Harness tracks the size of every model request and compacts old context aggressively:

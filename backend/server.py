@@ -61,7 +61,7 @@ if __package__ in {None, ""}:
         normalize_goal_max_chars,
     )
     from backend.live_snapshot import LiveSnapshotMixin, live_runtime_session_id
-    from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
+    from backend.long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, is_memory_tool, redact_event_payload, tools as long_term_memory_tools
     from backend.mcp_client import McpStdioClient
     from backend.next_guides import parse_next_guides_text, strip_next_guides_metadata
     from backend.pinned_context import (
@@ -122,7 +122,7 @@ else:
         normalize_goal_max_chars,
     )
     from .live_snapshot import LiveSnapshotMixin, live_runtime_session_id
-    from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
+    from .long_term_memory import LongTermMemoryStore, execute as execute_long_term_memory, is_memory_tool, redact_event_payload, tools as long_term_memory_tools
     from .mcp_client import McpStdioClient
     from .next_guides import parse_next_guides_text, strip_next_guides_metadata
     from .pinned_context import (
@@ -5780,7 +5780,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     await self.record("dashboard_tool_result", tool=tool, ok=result["ok"], result=result,
                                       call_event_id=call_event.get("t"), via="agent")
                     return result
-                if tool in {"long_term_memory_list", "long_term_memory_read", "long_term_memory_write", "long_term_memory_delete", "long_term_memory_edit"}:
+                if is_memory_tool(tool):
                     call_event = await self.record(
                         "dashboard_tool_call", tool=tool,
                         arguments=redact_event_payload(arguments), via="agent",

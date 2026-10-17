@@ -530,7 +530,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             # in the cacheable HEAP region.  An unchanged scratchpad can then
             # be a provider cache boundary; editing it invalidates only this
             # small tail and the live state that follows it.
-            memory_hint = {'category': 'memory', 'label': 'Persistent memory',
+            memory_hint = {'category': 'memory', 'label': 'Long-term memory scratchpad',
                            'region': 'messages_heap', 'entry_id': 'long-term-memory'}
             item = payload[key][index]
             if isinstance(item.get('content'), list):

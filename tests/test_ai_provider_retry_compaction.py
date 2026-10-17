@@ -536,7 +536,7 @@ class RetryPayloadCompactionTests(unittest.TestCase):
                 else:
                     self.assertEqual(first_system, second_system)
                 self.assertIn("Stable operating rule", str(first_system))
-                self.assertEqual(str(first_system).count("Pinned BoxMini operating context"), 1)
+                self.assertEqual(str(first_system).count("Pinned Harness operating context"), 1)
                 if transport == "anthropic_messages":
                     self.assertNotIn("Guide revision", str(first_system[0]))
                 else:

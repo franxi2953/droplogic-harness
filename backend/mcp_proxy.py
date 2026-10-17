@@ -19,14 +19,14 @@ if __package__ in {None, ""}:
     from backend.server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from backend.tool_payloads import mcp_tool_call_succeeded, canonical_tool_payload, mcp_content_blocks
     from backend.agent_tools import REPORT_GENERATE_TOOL, report_tools, annotate_tool_catalog, filter_agent_tools
-    from backend.long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
+    from backend.long_term_memory import execute as execute_long_term_memory, is_memory_tool, redact_event_payload, tools as long_term_memory_tools
     from backend.reporting import generate_run_report
 else:
     from .config import load_config
     from .server import CockpitApp, MCP_STATEFUL_EXECUTION_TOOLS, start_http_server
     from .tool_payloads import mcp_tool_call_succeeded, canonical_tool_payload, mcp_content_blocks
     from .agent_tools import REPORT_GENERATE_TOOL, report_tools, annotate_tool_catalog, filter_agent_tools
-    from .long_term_memory import execute as execute_long_term_memory, redact_event_payload, tools as long_term_memory_tools
+    from .long_term_memory import execute as execute_long_term_memory, is_memory_tool, redact_event_payload, tools as long_term_memory_tools
     from .reporting import generate_run_report
 
 
@@ -41,8 +41,10 @@ LONG_TERM_MEMORY scratchpad is available through long_term_memory_edit. It is
 shared across Harness runs, attached before CURRENT_STATE on every model turn,
 and limited to 1,000 characters. Use it only for short durable facts, decisions,
 preferences, or stable constraints. Pass the revision from the latest memory
-block to replace it; empty content clears it. Live state and newer user
-instructions take precedence.
+block to replace it; empty content clears it. Persistent notes use the separate
+persistent_note_list/read/write/delete tools. They are not attached automatically
+and do not edit LONG_TERM_MEMORY. Live state and newer user instructions take
+precedence.
 """.strip()
 
 
@@ -100,8 +102,7 @@ async def run_proxy(config_path: str | None = None) -> None:
 
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        memory_tools = {item["name"] for item in long_term_memory_tools()}
-        if name in memory_tools:
+        if is_memory_tool(name):
             call_event = await app.record(
                 "dashboard_tool_call", tool=name,
                 arguments=redact_event_payload(arguments), via="cockpit_proxy",

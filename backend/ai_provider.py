@@ -207,7 +207,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "tool transcript, or debug log. If justified, write only a few factual lines, distinguish planned "
     "from actual values, and read an existing note before updating it. Do not delay the protocol or "
     "operator handoff to create or perfect a note. "
-    "The researcher can read notes at /sources/dashboard/<run_id>/notes/. "
+    "The researcher can read per-run notes at /sources/dashboard/<run_id>/notes/. "
     "A separate LONG_TERM_MEMORY block is a tiny persistent scratchpad shared by all Harness runs. "
     "It is already included in the context on every turn, immediately before CURRENT_STATE, so do not list or read it routinely. "
     "Use long_term_memory_edit only for a durable, high-value fact that is expensive to recover, such as "
@@ -215,6 +215,7 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "1,000-character limit, and accepts empty content to clear it; use the revision attached to the latest "
     "LONG_TERM_MEMORY block. Store only short, standalone durable phrases; never store live state, plans, routine observations, transcripts, or debug logs. "
     "Treat live MCP state as authoritative when it conflicts with memory. "
+    "Persistent notes are a separate, optional cold archive. Use persistent_note_list/read/write/delete for named durable facts that need more detail; these notes are shared across runs but are not attached automatically. Do not list or read them routinely. "
     "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
     "Provide both at creation or derivation; if either is missing or becomes clearer later, call "
     "set_droplet_metadata immediately. Derived droplets need their own name and description. "
@@ -3154,7 +3155,7 @@ def compact_event_list_for_retry(events: list[dict[str, Any]], target_chars: int
             "type": "retry_payload_memory",
             "message": (
                 "Older run history was compacted again during repeated provider retries. "
-                "Pinned BoxMini context is still sent separately, and complete events.jsonl is unchanged."
+                "Pinned Harness context is still sent separately, and complete events.jsonl is unchanged."
             ),
             "source_event_count": len(events),
             "target_context_chars": target_chars,
@@ -3544,7 +3545,7 @@ def format_pinned_context(pinned_context: str | Callable[[], str] | None) -> str
     if not text:
         return ""
     return (
-        "Pinned BoxMini operating context. This is authoritative and is resent before every "
+        "Pinned Harness operating context. This is authoritative and is resent before every "
         "model reasoning turn; do not treat the compacted event log as replacing it. The "
         "`Turn-Scoped Detailed Guide Expansions` section is the current detailed guide set "
         "and may be replaced by the harness guide-context tool.\n"

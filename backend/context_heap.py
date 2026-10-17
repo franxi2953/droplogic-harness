@@ -156,7 +156,7 @@ class HeapSession:
             if not include_memory and resource['category'] == 'memory':
                 continue
             append(text_wire(self.resource_text(key)), resource['category'],
-                   {'harness_guide': 'Harness guide', 'tool_schema': 'Tool schema', 'memory': 'Persistent memory'}[resource['category']] + ' · ' + resource['name'], key, key)
+                   {'harness_guide': 'Harness guide', 'tool_schema': 'Tool schema', 'memory': 'Long-term memory scratchpad'}[resource['category']] + ' · ' + resource['name'], key, key)
         if self.checkpoint:
             append(text_wire('HEAP_CHECKPOINT (historical evidence, not live state):\n' + self.checkpoint), 'checkpoint', 'Checkpoint')
         for entry in self.entries:

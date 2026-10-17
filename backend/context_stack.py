@@ -26,7 +26,7 @@ CATEGORY_LABELS = {
     'objective': 'Active goal', 'checkpoint': 'Checkpoint', 'reasoning': 'Reasoning',
     'user_message': 'User message', 'assistant_message': 'Assistant message',
     'current_state': 'Current state', 'image': 'Image', 'history': 'Historical evidence',
-    'memory': 'Persistent memory', 'artifact': 'Evidence reference',
+    'memory': 'Long-term memory scratchpad', 'artifact': 'Evidence reference',
 }
 
 

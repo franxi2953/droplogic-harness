@@ -7,6 +7,7 @@ from backend.long_term_memory import (
     MAX_MEMORY_TOTAL_BYTES,
     LongTermMemoryStore,
     execute,
+    is_memory_tool,
     redact_event_payload,
     tools,
 )
@@ -103,6 +104,41 @@ class LongTermMemoryTests(unittest.TestCase):
         self.store.write_note("archive", "Keep this cold.")
         self.assertIn("Keep this in the active scratchpad.", self.store.context_text()[0])
         self.assertNotIn("Keep this cold.", self.store.context_text()[0])
+
+    def test_persistent_note_tools_are_separate_and_preserve_the_active_context(self):
+        names = {tool["name"] for tool in tools()}
+        self.assertEqual(names, {
+            "long_term_memory_edit", "persistent_note_list", "persistent_note_read",
+            "persistent_note_write", "persistent_note_delete",
+        })
+        self.assertTrue(all(is_memory_tool(name) for name in names))
+        self.assertFalse(is_memory_tool("run_note_write"))
+        revision = self.store.context_text()[1]["revision"]
+        execute(self.store, "long_term_memory_edit", {
+            "content": "Durable operator preference.", "expected_revision": revision,
+        })
+        active = self.store.context_text()
+        first = execute(self.store, "persistent_note_write", {"name": "calibration", "content": "Archived detail."})
+        self.assertEqual(execute(self.store, "persistent_note_list", {})["notes"], [{"name": "calibration", "bytes": 16}])
+        self.assertEqual(execute(self.store, "persistent_note_read", {"name": "calibration"})["revision"], first["revision"])
+        with self.assertRaisesRegex(ValueError, "read it again"):
+            execute(self.store, "persistent_note_write", {
+                "name": "calibration", "content": "Stale replacement.", "expected_revision": "stale",
+            })
+        updated = execute(self.store, "persistent_note_write", {
+            "name": "calibration", "content": "Updated archive.", "expected_revision": first["revision"],
+        })
+        self.assertEqual(self.store.context_text()[0], active[0])
+        self.assertEqual(self.store.context_text()[1]["revision"], active[1]["revision"])
+        execute(self.store, "persistent_note_delete", {"name": "calibration", "expected_revision": updated["revision"]})
+        self.assertEqual(execute(self.store, "persistent_note_list", {})["notes"], [])
+        self.assertEqual(self.store.context_text(), active)
+
+    def test_legacy_note_tool_names_remain_callable_without_being_advertised(self):
+        first = execute(self.store, "long_term_memory_write", {"name": "old-client", "content": "Old note."})
+        self.assertTrue(is_memory_tool("long_term_memory_read"))
+        self.assertEqual(execute(self.store, "persistent_note_read", {"name": "old-client"})["revision"], first["revision"])
+        self.assertEqual(execute(self.store, "long_term_memory_read", {"name": "old-client"})["content"], "Old note.")
 
 
 if __name__ == "__main__":

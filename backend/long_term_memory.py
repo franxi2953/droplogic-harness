@@ -1,4 +1,4 @@
-"""Small persistent memory shared by Harness runs."""
+"""Active long-term scratchpad and optional archived notes for Harness runs."""
 
 from __future__ import annotations
 
@@ -16,6 +16,31 @@ MAX_MEMORY_NOTES = 12
 MAX_MEMORY_CHARS = 1_000
 MEMORY_DIRECTORY = ".agent-memory"
 NOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
+
+# Keep the active scratchpad and optional archived notes visibly separate in
+# the public tool catalog. Legacy names remain accepted by the dispatcher for
+# older MCP clients, but are not advertised to new model turns.
+ACTIVE_MEMORY_TOOL = "long_term_memory_edit"
+PERSISTENT_NOTE_TOOLS = {
+    "list": "persistent_note_list",
+    "read": "persistent_note_read",
+    "write": "persistent_note_write",
+    "delete": "persistent_note_delete",
+}
+LEGACY_TOOL_ALIASES = {
+    "long_term_memory_list": PERSISTENT_NOTE_TOOLS["list"],
+    "long_term_memory_read": PERSISTENT_NOTE_TOOLS["read"],
+    "long_term_memory_write": PERSISTENT_NOTE_TOOLS["write"],
+    "long_term_memory_delete": PERSISTENT_NOTE_TOOLS["delete"],
+}
+
+
+def canonical_tool_name(name: str) -> str:
+    return LEGACY_TOOL_ALIASES.get(name, name)
+
+
+def is_memory_tool(name: str) -> bool:
+    return canonical_tool_name(name) in {ACTIVE_MEMORY_TOOL, *PERSISTENT_NOTE_TOOLS.values()}
 
 
 def _revision(data: bytes) -> str:
@@ -234,7 +259,7 @@ class LongTermMemoryStore:
 def tools() -> list[dict[str, Any]]:
     name = {
         "type": "string",
-        "description": "Short memory key, such as calibration or ivt-calculation; no path or extension.",
+        "description": "Short persistent-note key, such as calibration or ivt-calculation; no path or extension.",
     }
     content = {
         "type": "string",
@@ -243,45 +268,46 @@ def tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "long_term_memory_edit",
-            "description": "Replace the complete persistent memory shared by Harness runs (maximum 1000 characters). The current content and revision are already attached before CURRENT_STATE. Keep short durable facts, remove obsolete ones, or send empty content to clear. Does not edit instructions, HEAP evidence or hardware state.",
+            "description": "Replace the complete LONG_TERM_MEMORY scratchpad shared by Harness runs (maximum 1000 characters). The current content and revision are already attached before CURRENT_STATE. Keep short durable facts, remove obsolete ones, or send empty content to clear. This edits the active scratchpad only; it does not edit persistent notes, instructions, HEAP evidence or hardware state.",
             "inputSchema": {"type": "object", "properties": {
                 "content": {"type": "string", "maxLength": MAX_MEMORY_CHARS},
                 "expected_revision": {"type": "string", "description": "revision from the latest LONG_TERM_MEMORY block"},
             }, "required": ["content", "expected_revision"], "additionalProperties": False},
         },
         {
-            "name": "long_term_memory_list",
-            "description": "List the tiny named cold notes shared by all Harness runs. Notes are not attached automatically; do not call routinely.",
+            "name": PERSISTENT_NOTE_TOOLS["list"],
+            "description": "List the tiny named persistent notes shared by all Harness runs. They are separate from LONG_TERM_MEMORY and are not attached automatically; do not call routinely.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
-            "name": "long_term_memory_read",
-            "description": "Read one named cold note when a specific archived fact is needed; it is not attached automatically.",
+            "name": PERSISTENT_NOTE_TOOLS["read"],
+            "description": "Read one named persistent note when a specific archived fact is needed. It is separate from LONG_TERM_MEMORY and is not attached automatically.",
             "inputSchema": {"type": "object", "properties": {"name": name}, "required": ["name"], "additionalProperties": False},
         },
         {
-            "name": "long_term_memory_write",
-            "description": "Write one very small named cold note for future Harness runs. Use sparingly; it is not attached automatically. Read an existing note before updating it.",
+            "name": PERSISTENT_NOTE_TOOLS["write"],
+            "description": "Write one very small named persistent note for future Harness runs. It is separate from LONG_TERM_MEMORY and is not attached automatically. Read an existing note before updating it.",
             "inputSchema": {"type": "object", "properties": {"name": name, "content": content, "expected_revision": {"type": "string"}}, "required": ["name", "content"], "additionalProperties": False},
         },
         {
-            "name": "long_term_memory_delete",
-            "description": "Delete one obsolete named cold note after reading it and passing its revision.",
+            "name": PERSISTENT_NOTE_TOOLS["delete"],
+            "description": "Delete one obsolete named persistent note after reading it and passing its revision. This does not edit LONG_TERM_MEMORY.",
             "inputSchema": {"type": "object", "properties": {"name": name, "expected_revision": {"type": "string"}}, "required": ["name", "expected_revision"], "additionalProperties": False},
         },
     ]
 
 
 def execute(store: LongTermMemoryStore, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    if tool == "long_term_memory_edit":
+    tool = canonical_tool_name(tool)
+    if tool == ACTIVE_MEMORY_TOOL:
         return store.edit(arguments.get("content"), arguments.get("expected_revision"))
-    if tool == "long_term_memory_list":
+    if tool == PERSISTENT_NOTE_TOOLS["list"]:
         return store.list_notes()
-    if tool == "long_term_memory_read":
+    if tool == PERSISTENT_NOTE_TOOLS["read"]:
         return store.read_note(arguments.get("name"))
-    if tool == "long_term_memory_write":
+    if tool == PERSISTENT_NOTE_TOOLS["write"]:
         return store.write_note(arguments.get("name"), arguments.get("content"), arguments.get("expected_revision"))
-    if tool == "long_term_memory_delete":
+    if tool == PERSISTENT_NOTE_TOOLS["delete"]:
         return store.delete_note(arguments.get("name"), arguments.get("expected_revision"))
     raise ValueError("Unknown long-term memory tool")
 
@@ -291,5 +317,5 @@ def redact_event_payload(payload: Any) -> Any:
     if not isinstance(payload, dict) or "content" not in payload:
         return payload
     redacted = dict(payload)
-    redacted["content"] = "[redacted from event log; use long_term_memory_read]"
+    redacted["content"] = "[redacted from event log; use LONG_TERM_MEMORY or persistent_note_read]"
     return redacted
