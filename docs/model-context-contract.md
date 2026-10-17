@@ -151,12 +151,6 @@ stable prefix or append-only HEAP. The agent must not store live state, plans,
 routine observations, transcripts, or debug logs. Current state, active goals,
 and newer user instructions take priority over memory.
 
-Persistent notes use `persistent_note_list`, `persistent_note_read`,
-`persistent_note_write` and `persistent_note_delete`. They are named cold
-records shared across runs; they do not enter the active memory block or get
-attached automatically. Per-run researcher handoff notes instead use
-`run_note_list`, `run_note_read` and `run_note_write` and live under that run.
-
 ## DGX round summaries
 
 The DGX gateway may return a descriptive title and one-sentence round summary.
