@@ -31,6 +31,16 @@ For agent or protocol benchmarks, report the scientific task outcome and relevan
 - Do not use causal language when the experiment did not isolate the cause.
 - Do not overload the reader with a chronological diary of a long run.
 
+## LaTeX report workflow
+
+Use Markdown for ordinary analysis reports. When a typeset PDF is requested, write a small, self-contained `.tex` report with the required sections and include the exported Matplotlib PDF or SVG figures. Compile it from the report directory with:
+
+```sh
+latexmk -pdf -interaction=nonstopmode -halt-on-error report.tex
+```
+
+Keep the `.tex` source, the compiled PDF, and the compilation log in the analysis artifacts. Check the rendered PDF for missing glyphs, clipped labels, broken references, and unreadable figures. Use LaTeX for document layout and equations; use Python and Matplotlib for data processing and figures. If compilation fails, keep the source and provide the validated Markdown report with the exact error.
+
 ## Reproducibility
 
 Every reported number must be traceable to a saved file, row, image, or event. Keep raw data unchanged. Store derived tables separately. Record software versions, command lines, configuration, hashes, and analysis decisions. A report is complete only when a second researcher can regenerate its tables and figures from the archived run.

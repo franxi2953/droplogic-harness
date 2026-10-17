@@ -46,8 +46,9 @@ For each analysis, save:
 - analysis-ready CSV or Parquet tables;
 - a machine-readable summary with source paths and hashes;
 - publication-ready figures in PDF and SVG, plus a PNG preview;
-- a human-readable report in Markdown, unless the project explicitly requests LaTeX;
+- a human-readable report in Markdown by default;
+- a LaTeX source and compiled PDF when the user or manuscript workflow requests a scientific PDF report;
 - a quality-control and exclusions table;
 - the exact command, environment, and script version used to generate the outputs.
 
-Use LaTeX only when the manuscript workflow requires it. Do not make LaTeX a prerequisite for ordinary analysis. Figures are generated with Python and Matplotlib.
+Use LaTeX for a report PDF when the user or manuscript workflow requests a typeset scientific report. Keep the `.tex` source and compile with `latexmk -pdf -interaction=nonstopmode -halt-on-error`; keep compilation logs in a technical folder. If compilation fails, preserve the source, report the failure, and provide the Markdown report. Do not make LaTeX a prerequisite for ordinary analysis. Figures are generated with Python and Matplotlib, then included as PDF or SVG assets in the report.
