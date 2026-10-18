@@ -2394,7 +2394,7 @@ function setGoalFromPrompt() {
     });
     return;
   }
-  const maxChars = Number(state.status?.goal?.max_chars || 6000);
+  const maxChars = Number(state.status?.goal?.max_chars || 10000);
   if (trimmed.length > maxChars) {
     appendEvent({
       ts: new Date().toISOString(),

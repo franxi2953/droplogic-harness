@@ -114,7 +114,7 @@ class AiConfig:
     # below the DGX 131,072-token window while leaving gateway/output headroom.
     max_context_tokens: int | None = 130_000
     # Goal input is bounded in characters before it enters SYSTEM.
-    goal_max_chars: int = 6_000
+    goal_max_chars: int = 10_000
     # Base SYSTEM budget. The initial goal's measured tokens are added once at
     # run start and the resulting limit remains fixed for that HEAP session.
     system_token_limit: int = 8_000
@@ -304,7 +304,7 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
                 if ai_raw.get("max_context_tokens") is not None
                 else AiConfig().max_context_tokens
             ),
-            goal_max_chars=int(ai_raw.get("goal_max_chars", 6_000)),
+            goal_max_chars=int(ai_raw.get("goal_max_chars", 10_000)),
             system_token_limit=int(ai_raw.get("system_token_limit", 8_000)),
             max_context_chars=int(ai_raw.get("max_context_chars", 300_000)),
             context_engine=str(ai_raw.get("context_engine", "heap")),
