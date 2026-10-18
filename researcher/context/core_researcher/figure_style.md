@@ -8,7 +8,7 @@ Figures must look like scientific article figures: minimal, precise, readable at
 
 - Use a white or very light background.
 - Use the palette in `palette.json`; define colours once and reuse them across all panels of an analysis.
-- Use a sans-serif font such as DejaVu Sans, Arial, or Helvetica. Keep text live in PDF and SVG (`svg.fonttype='none'`, `pdf.fonttype=42`).
+- Use Helvetica as the default typeface for figures, including titles, axes, tick labels, annotations and legends. Set Matplotlib's sans-serif preference to Helvetica. If Helvetica is unavailable, use its metrically compatible substitute Nimbus Sans and record the substitution in technical provenance. Keep text live in PDF and SVG (`svg.fonttype='none'`, `pdf.fonttype=42`).
 - Use figure dimensions in millimetres and state them in the provenance record. Use the smallest size that keeps labels legible; common starting sizes are 84 x 48 mm for one compact panel and 180 x 90 mm for a multi-panel figure.
 - Use thin axes and tick marks, restrained grid lines, and no top or right spine unless it improves a specific scientific comparison.
 - Use direct labels or a compact legend. Do not repeat the same information in a title, legend, and axis label.
