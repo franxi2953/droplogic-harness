@@ -262,10 +262,10 @@ def add_cache_boundaries(payload, transport, stack, config):
 
     The editable long-term-memory block is deliberately sent immediately before
     ``CURRENT_STATE``.  It is mutable and therefore must not become the explicit
-    provider cache endpoint: doing so makes every following request start at the
-    memory block and throws away the reusable HEAP prefix.  Keep it in the real
-    wire order and in the stack manifest, but place cache breakpoints at the
-    stable HEAP entries before it.
+    provider cache endpoint: appending history before memory means the previous
+    memory-inclusive endpoint is no longer a prefix of the next request. Keep
+    memory in the real wire order and in the stack manifest, but place cache
+    breakpoints at the stable HEAP entries before it.
     """
     candidates = [e for e in stack['entries'] if e['region'] != 'messages_suffix']
     cacheable = [e for e in candidates if e['category'] != 'memory']

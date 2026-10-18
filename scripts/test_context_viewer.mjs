@@ -22,18 +22,19 @@ const artifact = {
     { role: "user", content: "HISTORICAL_TIMELINE (past events only, compactable):\nPast evidence." },
     { type: "function_call", name: "execution_status_summary", call_id: "call-1", arguments: "{}" },
     { type: "function_call_output", call_id: "call-1", output: "{\"ok\":true}" },
+    { role: "user", content: "LONG_TERM_MEMORY\nKeep scientific comparisons concise." },
     { role: "user", content: "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true}}" },
   ],
 };
 const summaryArtifact = { model: "gpt-test", input: [{ role: "user", content: "summary block evidence" }] };
 const nextArtifact = structuredClone(artifact);
-nextArtifact.input.splice(-1, 1,
+nextArtifact.input.splice(-2, 0,
   { type: "function_call", name: "search_tools", call_id: "discovery-2", arguments: '{"query":"verify_droplets"}' },
   { type: "function_call_output", call_id: "discovery-2", output: JSON.stringify({ schemas: [
     { name: "verify_droplets", description: "Verify physical positions.", inputSchema: { type: "object" } },
   ] }) },
-  { role: "user", content: "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true,\"frame_idx\":2}}" },
 );
+nextArtifact.input.at(-1).content = "CURRENT_STATE (authoritative, replaceable):\n{\"CURRENT_STATE_ESSENTIAL\":{\"ready\":true,\"frame_idx\":2}}";
 
 const status = {
   run_id: runId,
@@ -194,6 +195,13 @@ assert.match(await page.locator("#contextViewerTitle").textContent(), /Round 1/)
 await page.waitForFunction(() => document.querySelector("#contextViewerStack .context-stack-region"));
 assert.ok(await page.locator(".context-stack-region-heading").count() >= 3);
 assert.match(await page.locator("#contextViewerStack").textContent(), /UNCHANGED PREFIX/);
+const regionOrder = await page.locator('.context-stack-region').evaluateAll(nodes => nodes.map(node => node.className));
+assert.ok(regionOrder.findIndex(name => name.includes('region-messages_suffix'))
+  < regionOrder.findIndex(name => name.includes('region-long_term_memory')));
+assert.ok(regionOrder.findIndex(name => name.includes('region-long_term_memory'))
+  < regionOrder.findIndex(name => name.includes('region-messages_heap')));
+await page.locator('.region-long_term_memory .context-stack-entry').click();
+assert.match(await page.locator('.context-detail-content').textContent(), /Keep scientific comparisons concise/);
 await page.locator('.context-stack-entry[data-category="current_state"]').click();
 assert.match(await page.locator(".context-detail-content").textContent(), /CURRENT_STATE_ESSENTIAL/);
 await page.locator('[data-context-view="structured"]').click();
@@ -216,7 +224,8 @@ assert.match(inputText, /03 · Active goal/);
 assert.match(inputText, /04 · Historical timeline/);
 assert.match(inputText, /05 · Tool call · execution_status_summary/);
 assert.match(inputText, /06 · Tool result/);
-assert.match(inputText, /07 · Current state/);
+assert.match(inputText, /07 · Long-term memory/);
+assert.match(inputText, /08 · Current state/);
 
 // An appended discovery preserves the prefix and opens its exact schema.
 await page.evaluate(() => openContextViewer(tokenSamples()[1]));

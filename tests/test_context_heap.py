@@ -12,7 +12,7 @@ import httpx  # load the real transport before older tests install optional stub
 from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, count_input_images, responses_cache_wire_payload
 from backend.config import AiConfig
 from backend.context_heap import HeapSession, resource_hash
-from backend.context_stack import build_context_stack, resolve_entry, token_estimate
+from backend.context_stack import build_context_stack, resolve_entry, token_estimate, without_cache_controls
 from backend.heap_provider import add_cache_boundaries, checkpoint_batches, checkpoint_evidence, decode_anthropic_stream, decode_chat_stream, import_event_delta, align_capture_hints, prepare_responses_cache_blocks, text_wire, validate_checkpoint_response
 
 
@@ -21,6 +21,42 @@ TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet posit
 
 
 class StackTests(unittest.TestCase):
+    def test_growing_heap_reuses_marked_endpoint_when_memory_changes(self):
+        for transport in ('responses', 'anthropic_messages'):
+            with self.subTest(transport=transport):
+                config = AiConfig(heap_responses_explicit_cache=True)
+                previous = None
+                previous_payload = None
+                for count, memory in ((1, 'First note'), (2, 'First note'), (2, 'Edited note'), (3, 'Edited note')):
+                    items = []
+                    for i in range(count):
+                        items.extend(text_wire(transport, f'HEAP evidence {i}'))
+                    items.extend(text_wire(transport, 'LONG_TERM_MEMORY\n' + memory))
+                    items.extend(text_wire(transport, 'CURRENT_STATE\n' + str(count)))
+                    if transport == 'responses':
+                        payload = {'model': 'test', 'input': [
+                            {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'SYSTEM'}]}, *items]}
+                        key, heap_start, marker = 'input', 1, 'prompt_cache_breakpoint'
+                    else:
+                        payload = {'model': 'test', 'system': [{'type': 'text', 'text': 'SYSTEM'}], 'messages': items}
+                        key, heap_start, marker = 'messages', 0, 'cache_control'
+                    before = deepcopy(payload)
+                    stack = build_context_stack(payload, previous)
+                    add_cache_boundaries(payload, transport, stack, config)
+                    self.assertEqual(without_cache_controls(payload[key]), before[key])
+                    heap_end = heap_start + count - 1
+                    self.assertIn(marker, payload[key][heap_end]['content'][0])
+                    self.assertNotIn(marker, payload[key][-2]['content'][0])
+                    self.assertNotIn(marker, payload[key][-1]['content'][0])
+                    self.assertEqual([e['region'] for e in stack['entries'][-2:]], ['long_term_memory', 'messages_suffix'])
+                    if previous_payload is not None:
+                        old_heap_end = len(previous_payload[key]) - 3
+                        self.assertIn(marker, payload[key][old_heap_end]['content'][0])
+                        self.assertEqual(without_cache_controls(previous_payload[key][:old_heap_end + 1]),
+                                         without_cache_controls(payload[key][:old_heap_end + 1]))
+                    previous = build_context_stack(payload)
+                    previous_payload = payload
+
     def test_responses_cache_boundary_stays_before_mutable_long_term_memory(self):
         config = AiConfig(heap_responses_explicit_cache=True)
         payload = {'model': 'gpt-test', 'input': [
