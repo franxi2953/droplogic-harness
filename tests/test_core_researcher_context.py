@@ -1,7 +1,9 @@
 """Check actual instruction delivery without starting Docker or a model."""
+import json
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from researcher.guidelines import load_core_researcher_context
@@ -37,14 +39,21 @@ class CoreResearcherContextTests(unittest.TestCase):
                     instructions.append(actual_instructions)
                 status = runtime.store.query("SELECT status FROM tasks WHERE id=?", (tid,))[0]["status"]
                 self.assertEqual(status, "completed")
-            prefix = load_core_researcher_context() + "\n\n"
             for text in instructions:
-                self.assertTrue(text.startswith(prefix))
-                self.assertGreater(text.index("Harness experiment: experiment-a"), len(prefix))
-                self.assertIn("Use Python with Matplotlib", text)
+                self.assertEqual(text, load_core_researcher_context())
                 self.assertIn("Observation:", text)
                 self.assertIn("#0072B2", text)
+                self.assertIn("researcher_request.json", text)
             self.assertEqual(instructions[0], instructions[1])
+
+            request = json.loads((Path(root) / sid / "workspace" / "researcher_request.json").read_text())
+            self.assertEqual(request["run_id"], "experiment-a")
+            self.assertEqual(request["artifacts_path"], str(Path(root) / sid / "artifacts"))
+            self.assertEqual(request["goal"]["status"], "none")
+            self.assertEqual(
+                sorted(path.name for path in (Path(root) / sid / "artifacts").iterdir()),
+                ["data", "figures", "inputs", "report", "tables", "technical"],
+            )
 
 
 if __name__ == "__main__":

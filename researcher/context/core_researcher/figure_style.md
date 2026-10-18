@@ -2,7 +2,7 @@
 
 ## General rule
 
-Figures must look like scientific article figures: minimal, precise, readable at final publication size, and reproducible. Use Python with Matplotlib. Do not use screenshots, interactive-only plots, 3-D effects, decorative gradients, or chart junk.
+Figures must look like scientific article figures: minimal, precise, readable at final publication size, and reproducible. Use Python with Matplotlib. For scientific data figures, do not use screenshots, interactive-only plots, 3-D effects, decorative gradients, or chart junk. A cover illustration follows the separate cover rules in `scientific_reporting.md` and is not a data figure.
 
 ## Defaults
 
@@ -19,9 +19,11 @@ Figures must look like scientific article figures: minimal, precise, readable at
 
 ## Data display
 
+Use the condition labels and colour mapping established in each experiment's opening design table. Use shapes, line styles or short labels for replicate identity, so a reader can follow each condition from the table through the results.
+
 Show individual replicates when the sample count is small. Overlay an aggregate only when it helps interpretation, and state whether it is a mean, median, or another summary. Error bars must state what they represent in the caption or report. Use standard deviation for replicate spread when requested; use standard error or confidence intervals only when explicitly calculated and named.
 
-Do not connect missing observations as if they were measured. Mark missing, excluded, saturated, or interpolated points clearly. Interpolation for visual guidance must be visually distinct and must not enter primary statistics.
+Do not create placeholder plots or elaborate status graphics for endpoints with no observations; use a concise completeness table and statement instead. Do not connect missing observations as if they were measured. Mark missing, excluded, saturated, or interpolated points clearly. Interpolation for visual guidance must be visually distinct and must not enter primary statistics.
 
 For fluorescence and melting data, preserve raw or background-corrected values, state the normalisation baseline, and label measured temperature separately from target temperature. For protocol maps, preserve spatial scale, use a clear legend, and avoid implying an unrecorded trajectory.
 

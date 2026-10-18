@@ -354,16 +354,17 @@ hidden reasoning or estimate usage from visible text.
 
 The shared context lives in `researcher/context/core_researcher/` in the Harness
 repository. `manifest.json` defines its attachment order. `researcher/guidelines.py`
-loads the full role, figure style, scientific reporting rules, and editable JSON
-palette. `Runtime.run_task` prepends this stable context to the native harness
-instructions before experiment-specific paths, permissions, and goals, for both
-new and resumed turns. It applies to direct requests and `researcher_submit`
-delegations; it does not alter BoxMini operator context.
+loads the full role, figure style, reporting rules and editable JSON palette.
+`Runtime.run_task` passes exactly that file content as native harness instructions
+on both new and resumed turns; `service.py` adds no instruction prose. Per-task
+paths, permissions, goal and history are data in `workspace/researcher_request.json`.
+The submitted user message remains unchanged. This applies to direct requests and
+`researcher_submit` delegations and does not alter BoxMini operator context.
 
-The Docker build includes these files and the scientific LaTeX toolchain (`pdflatex`,
-`latexmk`, and common mathematics/science packages). Markdown remains the default
-report format; use LaTeX for requested or manuscript-style PDF reports. The existing
-launcher hashes them and rebuilds/restarts Researcher when idle; it preserves active
-jobs and session data.
-The paper repository remains a source of experiment inputs and results, not the
-owner of these shared agent guidelines.
+Report packages separate `inputs/`, `report/`, `figures/`, `tables/`, `data/` and
+`technical/` below the published session's `artifacts/`. The context defines compact
+condition/composition tables per experiment, a stable colour key, dedicated covers,
+ReportLab PDF generation and rendered-page review. The Docker build includes these
+files and PDF utilities; the launcher hashes them and rebuilds/restarts Researcher
+when idle, preserving active jobs and session data. Existing reports are unchanged.
+The paper repository holds experiment inputs and results, not the shared guidelines.
