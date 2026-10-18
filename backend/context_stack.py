@@ -17,6 +17,7 @@ REGION_LABELS = {
     'tools': 'TOOLS · Constant tools',
     'system': 'SYSTEM · Fixed at run start',
     'messages_heap': 'MESSAGES · Growing HEAP',
+    'long_term_memory': 'LONG-TERM MEMORY · Editable scratchpad',
     'messages_suffix': 'MESSAGES · Temporary suffix',
 }
 CATEGORY_LABELS = {
@@ -130,6 +131,8 @@ def build_context_stack(payload: dict[str, Any], previous: dict[str, Any] | None
         region = hint.get('region', region)
         if kind == 'current_state':
             region = 'messages_suffix'
+        elif kind == 'memory':
+            region = 'long_term_memory'
         identity = compact_json({'role': role, 'header': without_cache_controls(header or {}), 'content': clean})
         name = (clean.get('name') or clean.get('function', {}).get('name')) if isinstance(clean, dict) else None
         if kind == 'tool_response' and isinstance(clean, dict):

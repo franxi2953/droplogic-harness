@@ -21,6 +21,33 @@ TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet posit
 
 
 class StackTests(unittest.TestCase):
+    def test_responses_cache_boundary_stays_before_mutable_long_term_memory(self):
+        config = AiConfig(heap_responses_explicit_cache=True)
+        payload = {'model': 'gpt-test', 'input': [
+            {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Stable Harness instructions'}]},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'HEAP result one'}]},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'LONG_TERM_MEMORY\nKeep this short.'}]},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'CURRENT_STATE\n{"x":1}'}]},
+        ]}
+        first = build_context_stack(payload)
+        add_cache_boundaries(payload, 'responses', first, config)
+        self.assertIn('prompt_cache_breakpoint', payload['input'][1]['content'][0])
+        self.assertNotIn('prompt_cache_breakpoint', payload['input'][2]['content'][0])
+        self.assertNotIn('prompt_cache_breakpoint', payload['input'][3]['content'][0])
+
+        previous = build_context_stack(payload)
+        payload['input'].insert(2, {'role': 'user', 'content': [{'type': 'input_text', 'text': 'HEAP result two'}]})
+        payload['input'][-2]['content'][0]['text'] = 'LONG_TERM_MEMORY\nKeep this short.'
+        payload['input'][-1]['content'][0]['text'] = 'CURRENT_STATE\n{"x":2}'
+        current = build_context_stack(payload, previous)
+        add_cache_boundaries(payload, 'responses', current, config)
+        marked = [index for index, item in enumerate(payload['input'])
+                  if any('prompt_cache_breakpoint' in block for block in item.get('content', []))]
+        self.assertIn(1, marked)
+        self.assertIn(2, marked)
+        self.assertNotIn(3, marked)
+        self.assertNotIn(4, marked)
+
     def test_responses_explicit_cache_marks_previous_and_new_tool_result_boundaries(self):
         config = AiConfig(heap_responses_explicit_cache=True)
         payload = {'model': 'gpt-test', 'input': [
@@ -407,7 +434,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Confirmed operator constraint.', memory_text)
                 self.assertEqual(manifest['entries'][-2]['category'], 'memory')
                 self.assertEqual(manifest['entries'][-1]['category'], 'current_state')
-                self.assertEqual(manifest['entries'][-2]['region'], 'messages_heap')
+                self.assertEqual(manifest['entries'][-2]['region'], 'long_term_memory')
                 if previous:
                     self.assertGreater(manifest['prefix']['entries'], 0)
                     if manifest['prefix']['tokens_estimate'] < previous['prefix']['tokens_estimate']:

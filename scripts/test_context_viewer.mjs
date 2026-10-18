@@ -108,6 +108,7 @@ await page.addInitScript(({ status, artifactPath, nextArtifactPath, summaryArtif
               round: 1,
               transport: "responses",
               preview: "saved context preview",
+              stable_prefix: { available: true, tokens_estimate: 5000 },
             },
           }, {
             type: "agent_model_response",
@@ -115,7 +116,8 @@ await page.addInitScript(({ status, artifactPath, nextArtifactPath, summaryArtif
             t: Date.now() / 1000 + .5,
             input_tokens: 1500, output_tokens: 100, cached_input_tokens: 260,
             context_capture: { artifact_path: nextArtifactPath, previous_artifact_path: artifactPath,
-              bytes: 110, round: 2, transport: "responses", preview: "second context" },
+              bytes: 110, round: 2, transport: "responses", preview: "second context",
+              stable_prefix: { available: true, tokens_estimate: 7000 } },
           }, {
             type: "agent_model_response",
             usage_purpose: "context_summary",
@@ -170,6 +172,21 @@ await page.locator("#contextViewer:not([hidden])").waitFor();
 await page.waitForFunction(() => document.querySelector("#contextViewerSummary")?.textContent?.includes("sections"));
 
 assert.match(await page.locator("#contextViewerContent").textContent(), /summary block evidence/);
+await page.evaluate(() => document.querySelector("#contextViewerClose").click());
+// A normal circle must use the same Y scale as the renderer, including the
+// larger estimated-prefix bars.  This is the regression that previously made
+// hover work while click missed every point.
+const firstPoint = await page.evaluate(() => {
+  const canvas = document.querySelector("#tokenCumulativeChart");
+  const rect = canvas.getBoundingClientRect();
+  const geometry = tokenChartGeometry(tokenSamples(), Math.round(rect.width), Math.round(rect.height));
+  const point = geometry.drawnByIndex.get(0);
+  const y = point.values.find((item) => item.id === "request")?.y ?? point.values[0]?.y;
+  return { x: point.x, y };
+});
+await chart.click({ position: { x: firstPoint.x, y: firstPoint.y }, force: true });
+await page.locator("#contextViewer:not([hidden])").waitFor();
+assert.match(await page.locator("#contextViewerTitle").textContent(), /Round 1/);
 await page.evaluate(() => document.querySelector("#contextViewerClose").click());
 await page.evaluate(() => openContextViewer(tokenSamples()[0]));
 await page.waitForFunction(() => document.querySelector("#contextViewerContent")?.textContent?.includes("Dashboard preface"));

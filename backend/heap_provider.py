@@ -258,12 +258,21 @@ def prepare_responses_cache_blocks(payload):
 
 
 def add_cache_boundaries(payload, transport, stack, config):
-    """Mark immutable base, previous boundary and current HEAP where supported."""
+    """Mark immutable base, previous boundary and the current HEAP where supported.
+
+    The editable long-term-memory block is deliberately sent immediately before
+    ``CURRENT_STATE``.  It is mutable and therefore must not become the explicit
+    provider cache endpoint: doing so makes every following request start at the
+    memory block and throws away the reusable HEAP prefix.  Keep it in the real
+    wire order and in the stack manifest, but place cache breakpoints at the
+    stable HEAP entries before it.
+    """
     candidates = [e for e in stack['entries'] if e['region'] != 'messages_suffix']
+    cacheable = [e for e in candidates if e['category'] != 'memory']
     boundaries = []
     system = [e for e in candidates if e['region'] == 'system']
-    same = [e for e in candidates if e['unchanged']]
-    for group in (system, same, candidates):
+    same = [e for e in cacheable if e['unchanged']]
+    for group in (system, same, cacheable):
         # Top-level system text, a user content block or a tool result are
         # eligible; do not mark opaque reasoning or assistant tool-call blocks.
         eligible = [e for e in group if e['category'] not in {'tool_call', 'reasoning', 'image'}]
@@ -276,7 +285,7 @@ def add_cache_boundaries(payload, transport, stack, config):
         if payload.get('tools'):
             payload['tools'][-1]['cache_control'] = control.copy()
         selected = []
-        for group in (same, candidates):
+        for group in (same, cacheable):
             found = []
             for e in group:
                 path = e['path']
@@ -554,12 +563,11 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         if memory_wire:
             key = 'input' if transport == 'responses' else 'messages'
             index = len(payload[key]) - 2
-            # Keep the mutable scratchpad immediately before CURRENT_STATE, but
-            # in the cacheable HEAP region.  An unchanged scratchpad can then
-            # be a provider cache boundary; editing it invalidates only this
-            # small tail and the live state that follows it.
+            # The editable tail follows the append-only HEAP and precedes
+            # CURRENT_STATE on the wire. Its own region describes that exact
+            # position; explicit cache endpoints stay in the stable HEAP.
             memory_hint = {'category': 'memory', 'label': 'Long-term memory scratchpad',
-                           'region': 'messages_heap', 'entry_id': 'long-term-memory'}
+                           'region': 'long_term_memory', 'entry_id': 'long-term-memory'}
             item = payload[key][index]
             if isinstance(item.get('content'), list):
                 projected_hints[f'{key}/{index}/content/0'] = memory_hint
