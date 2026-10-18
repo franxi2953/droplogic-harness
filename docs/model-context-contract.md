@@ -234,3 +234,21 @@ active. Model requests, captures, usage and retry attempts remain recorded.
 `PENDING_OBJECTIVE.status` is `active` only for an explicit harness goal. A one-off chat prompt uses `request` and does not require `dashboard_complete_goal` or a goal handoff to finish the turn.
 For a one-off prompt matching the current request, `objective_reference` is
 `CURRENT_USER_REQUEST` instead.
+
+## Retained HEAP resources and viewer labels
+
+At each HEAP compaction boundary, retained tool schemas form one contiguous
+block, followed by retained Harness guides. Scores choose the survivors within
+the budgets. Surviving order within each family stays stable; recent native
+exchanges keep their chronological order. No request is rearranged just for the
+viewer. The stack draws that exact submission order from bottom to top.
+
+Retained `TOOL_SCHEMA: <name>` and `HARNESS_GUIDE: <path>` messages retain their
+semantic labels even when the transport uses `role=user`, including older
+captures without HEAP hints. Responses cache fallback captures preserve the
+HEAP metadata, resource scores and conversation identity.
+
+The only shared agent memory is the 1,000-character editable scratchpad.
+Named shared notes have no store API or agent tools and legacy named notes are
+never attached or promoted into the scratchpad. Researcher handoff notes use
+`run_note_*` and stay inside the corresponding run's `notes/` directory.

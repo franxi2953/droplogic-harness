@@ -224,6 +224,35 @@ await page.evaluate(({ payload, previous }) => {
 }, { payload: nextArtifact, previous: artifact });
 assert.match(await page.locator('.region-system').textContent(), /Fixed at run start/);
 assert.match(await page.locator('.region-tools').textContent(), /Constant tools/);
+// Retained resource text from old recovery captures must not look like user
+// speech. Repair labels in both viewers without moving any submitted block.
+await page.evaluate(() => {
+  const payload = { model: 'test', input: [
+    {role: 'user', content: [{type: 'input_text', text: 'TOOL_SCHEMA: verify_droplets\n{"name":"verify_droplets"}'}]},
+    {role: 'user', content: [{type: 'input_text', text: 'HARNESS_GUIDE: agent-guide/08-extraction.md\nRead the reservoir.'}]},
+    {role: 'user', content: [{type: 'input_text', text: 'CURRENT_USER_REQUEST:\nContinue.'}]},
+    {role: 'user', content: [{type: 'input_text', text: 'LONG_TERM_MEMORY\nmax_chars: 1000\nDurable fact.'}]},
+    {role: 'user', content: [{type: 'input_text', text: 'CURRENT_STATE\n{"ready":true}'}]},
+  ]};
+  const manifest = ContextStackViewer.fallback(payload);
+  manifest.engine = 'heap';
+  for (const entry of manifest.entries.slice(0, 2)) {
+    entry.category = 'user_message'; entry.label = 'User message';
+  }
+  ContextStackViewer.render(document.querySelector('#contextViewerStack'), payload, manifest);
+  renderContextInspector(payload);
+});
+assert.deepEqual(await page.locator('.context-stack-entry').evaluateAll(nodes => nodes.map(n => n.dataset.category)),
+  ['current_state', 'memory', 'user_message', 'harness_guide', 'tool_schema']);
+await page.locator('.context-stack-entry[data-category="tool_schema"]').click();
+assert.match(await page.locator('.context-stack-detail').textContent(), /Tool schema · verify_droplets/);
+assert.match(await page.locator('.context-detail-content').textContent(), /TOOL_SCHEMA: verify_droplets/);
+assert.match(await page.locator('.context-section-panel[data-section="input"]').textContent(), /01 · Tool schema · verify_droplets/);
+assert.match(await page.locator('.context-section-panel[data-section="input"]').textContent(), /02 · Harness guide · agent-guide\/08-extraction.md/);
+await page.evaluate(({payload, previous}) => {
+  const manifest = ContextStackViewer.fallback(payload, previous); manifest.engine = 'heap';
+  ContextStackViewer.render(document.querySelector('#contextViewerStack'), payload, manifest, {cachedTokens: 260});
+}, {payload: nextArtifact, previous: artifact});
 await page.evaluate(() => { document.querySelector('#contextViewerStack').scrollTop = 0; });
 await page.screenshot({ path: '/tmp/droplogic-context-stack-desktop.png' });
 await page.setViewportSize({ width: 390, height: 844 });

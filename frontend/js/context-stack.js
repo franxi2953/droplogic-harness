@@ -31,6 +31,7 @@
     if (['thinking', 'reasoning', 'redacted_thinking'].includes(type)) return 'reasoning';
     if (['image', 'input_image', 'image_url'].includes(type)) return 'image';
     const text = String(typeof value === 'string' ? value : value?.text || '').trim();
+    if (text.startsWith('TOOL_SCHEMA:')) return 'tool_schema';
     if (text.startsWith('CURRENT_STATE')) return 'current_state';
     if (/^(CURRENT_OPERATING_GUIDES|HARNESS_GUIDE|# Turn-Scoped|# Harness guide)/.test(text)) return 'harness_guide';
     if (text.startsWith('### Harness guide')) return 'harness_guide';
@@ -51,6 +52,22 @@
     for (const key of entry.path) value = value?.[key];
     return entry.span ? value?.slice(...entry.span) : value;
   }
+  function resourceLabel(value, category) {
+    const text = String(typeof value === 'string' ? value : value?.text || '').trim();
+    const match = text.match(/^(TOOL_SCHEMA|HARNESS_GUIDE):\s*([^\n]+)/);
+    return match && ['tool_schema', 'harness_guide'].includes(category)
+      ? `${typeLabels[category]} · ${match[2].trim()}` : null;
+  }
+  function repairResourceLabels(payload, manifest) {
+    // Older recovery captures lost HEAP hints. Repair display metadata only;
+    // retain the exact saved order, hashes, prefix and provider measurements.
+    return { ...manifest, entries: (manifest.entries || []).map(entry => {
+      if (!['user_message', 'tool_schema', 'harness_guide'].includes(entry.category)) return entry;
+      const value = valueAt(payload, entry), category = classify(value);
+      const label = resourceLabel(value, category);
+      return label ? { ...entry, category, label } : entry;
+    }) };
+  }
   function fallback(payload, previous = null) {
     const entries = [], calls = new Map();
     const add = (value, path, region, role = '', header = {}, span = null, forced = '') => {
@@ -59,7 +76,7 @@
       if (category === 'current_state') region = 'messages_suffix';
       const name = value?.name || value?.function?.name || (category === 'tool_response' ? tool : '');
       const label = typeLabels[category] || category.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase());
-      entries.push({ index: entries.length, path, span, region, category, label: name ? `${label} · ${name}` : label,
+      entries.push({ index: entries.length, path, span, region, category, label: resourceLabel(value, category) || (name ? `${label} · ${name}` : label),
         tokens: category === 'image' ? 1600 : Math.ceil(JSON.stringify({ header, content: value }).length / 4),
         token_method: category === 'image' ? 'media_estimate' : 'chars_estimate',
         fingerprint: JSON.stringify(canonical({ role, header, content: value })) });
@@ -124,7 +141,7 @@
   };
   function render(root, payload, manifest, sample = {}) {
     root.replaceChildren();
-    const data = manifest || fallback(payload);
+    const data = repairResourceLabels(payload, manifest || fallback(payload));
     const regionLabels = { ...labels }, regionDescriptions = { ...descriptions };
     if (data.engine !== 'heap') {
       regionLabels.tools = 'TOOLS'; regionLabels.system = 'SYSTEM';

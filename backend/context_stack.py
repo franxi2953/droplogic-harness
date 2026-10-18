@@ -77,6 +77,8 @@ def category(value: Any, role: str = '', tool: str = '') -> str:
     else:
         text = str(value or '')
     prefix = str(text).strip()
+    if prefix.startswith('TOOL_SCHEMA:'):
+        return 'tool_schema'
     if prefix.startswith('CURRENT_STATE'):
         return 'current_state'
     if prefix.startswith(('CURRENT_OPERATING_GUIDES', 'HARNESS_GUIDE', '# Turn-Scoped', '# Harness guide')):
@@ -133,6 +135,10 @@ def build_context_stack(payload: dict[str, Any], previous: dict[str, Any] | None
         if kind == 'tool_response' and isinstance(clean, dict):
             name = call_names.get(str(clean.get('call_id') or clean.get('tool_use_id') or ''), '')
         text = clean if isinstance(clean, str) else str(clean.get('text') or '') if isinstance(clean, dict) else ''
+        if not name and kind in {'tool_schema', 'harness_guide'}:
+            resource_header = re.match(r'^(?:TOOL_SCHEMA|HARNESS_GUIDE):\s*([^\n]+)', text.strip())
+            if resource_header:
+                name = resource_header[1].strip()
         label = hint.get('label') or (f'{CATEGORY_LABELS.get(kind, kind)} · {name}' if name else CATEGORY_LABELS.get(kind, kind))
         if text.startswith('### '):
             # Human labels use Harness names; the detail panel preserves the real source.

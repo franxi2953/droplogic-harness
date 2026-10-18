@@ -4724,6 +4724,10 @@ function contextSequenceItemName(item, section) {
     : Array.isArray(content) ? content.filter((part) => part?.type === "text" || part?.type === "input_text")
       .map((part) => String(part.text || "")) : typeof item.text === "string" ? [item.text] : [];
   const prefixes = [
+    ["TOOL_SCHEMA:", "Tool schema"],
+    ["HARNESS_GUIDE:", "Harness guide"],
+    ["LONG_TERM_MEMORY", "Long-term memory scratchpad"],
+    ["HEAP_CHECKPOINT", "Checkpoint"],
     ["CURRENT_OPERATING_GUIDES", "Harness guide"],
     ["ACTIVE_GOAL", "Active goal"],
     ["CURRENT_USER_REQUEST", "User request"],
@@ -4735,7 +4739,11 @@ function contextSequenceItemName(item, section) {
     return texts.length > 1 ? "Transcript + current state" : "Current state";
   }
   for (const [prefix, name] of prefixes) {
-    if (texts.some((text) => text.startsWith(prefix))) return name;
+    const text = texts.find((text) => text.startsWith(prefix));
+    if (text !== undefined) {
+      if (["TOOL_SCHEMA:", "HARNESS_GUIDE:"].includes(prefix)) return `${name} · ${text.slice(prefix.length).split("\n")[0].trim()}`;
+      return name;
+    }
   }
   if (Array.isArray(content) && content.some((part) => part?.type === "tool_result")) return "Tool results";
   if (Array.isArray(content) && content.some((part) => ["image", "input_image", "image_url"].includes(part?.type))) return "Image attachment";

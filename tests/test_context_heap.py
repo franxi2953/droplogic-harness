@@ -13,7 +13,7 @@ from backend.ai_provider import AiProvider, MODEL_ATTACHMENTS_KEY, count_input_i
 from backend.config import AiConfig
 from backend.context_heap import HeapSession, resource_hash
 from backend.context_stack import build_context_stack, resolve_entry, token_estimate
-from backend.heap_provider import add_cache_boundaries, checkpoint_batches, checkpoint_evidence, decode_anthropic_stream, decode_chat_stream, import_event_delta, prepare_responses_cache_blocks, text_wire, validate_checkpoint_response
+from backend.heap_provider import add_cache_boundaries, checkpoint_batches, checkpoint_evidence, decode_anthropic_stream, decode_chat_stream, import_event_delta, align_capture_hints, prepare_responses_cache_blocks, text_wire, validate_checkpoint_response
 
 
 TOOL = {'name': 'verify_droplets', 'description': 'Verify physical droplet positions.',
@@ -81,6 +81,30 @@ class StackTests(unittest.TestCase):
         self.assertEqual(resolve_entry(payload, manifest['entries'][1])['call_id'], 'c1')
 
 
+    def test_retained_resources_keep_their_types_without_heap_hints(self):
+        for transport in ['responses', 'chat_completions', 'anthropic_messages']:
+            key = 'input' if transport == 'responses' else 'messages'
+            payload = {key: [*text_wire(transport, 'TOOL_SCHEMA: verify_droplets\n' + json.dumps(TOOL)),
+                             *text_wire(transport, 'HARNESS_GUIDE: agent-guide/08-extraction.md\nUse the reservoir.'),
+                             *text_wire(transport, 'CURRENT_USER_REQUEST:\nContinue.')]}
+            manifest = build_context_stack(payload)
+            self.assertEqual([e['category'] for e in manifest['entries']],
+                             ['tool_schema', 'harness_guide', 'user_message'])
+            self.assertEqual(manifest['entries'][0]['label'], 'Tool schema · verify_droplets')
+            self.assertEqual(manifest['entries'][1]['label'], 'Harness guide · agent-guide/08-extraction.md')
+
+    def test_recovery_hints_follow_retained_bodies_not_old_indices(self):
+        original = {'input': [{'type': 'reasoning'}, *text_wire('responses', 'TOOL_SCHEMA: verify\n{}'),
+                              *text_wire('responses', 'CURRENT_STATE\n{}')]}
+        recovered = {'input': original['input'][1:]}
+        hints = {'input/1/content/0': {'category': 'tool_schema', 'score': 7},
+                 'input/2/content/0': {'category': 'current_state'}}
+        aligned = align_capture_hints(original, recovered, hints)
+        self.assertEqual(aligned['input/0/content/0'], {'category': 'tool_schema', 'score': 7})
+        self.assertEqual(aligned['input/1/content/0']['category'], 'current_state')
+        self.assertEqual(align_capture_hints(original, {'input': []}, hints), {})
+
+
 class HeapTests(unittest.TestCase):
     def test_external_events_append_once_and_native_agent_results_do_not_duplicate(self):
         session = HeapSession({'model': 'test'})
@@ -130,9 +154,9 @@ class HeapTests(unittest.TestCase):
             session.add('tool_call', [{'type': 'function_call', 'name': 'verify_droplets', 'call_id': f'c{i}', 'arguments': '{}'}], group=group)
             session.add('tool_response', [{'type': 'function_call_output', 'call_id': f'c{i}', 'output': f'evidence-{i}'}], group=group, resource=schema)
         candidate = session.compaction_candidate(recent_rounds=5)
-        self.assertEqual(candidate['base'], [key, schema])
+        self.assertEqual(candidate['base'], [schema, key])
         session.commit_compaction(candidate, 'Earlier verification results are confirmed; preserve reference to the evidence log.')
-        self.assertEqual(session.base, [key, schema])
+        self.assertEqual(session.base, [schema, key])
         self.assertEqual(len(session.entries), 10)
         for call, result in zip(session.entries[::2], session.entries[1::2]):
             self.assertEqual(call['wire'][0]['call_id'], result['wire'][0]['call_id'])
@@ -172,6 +196,27 @@ class HeapTests(unittest.TestCase):
             session.commit_compaction({'base': [], 'recent': []}, 'summary')
         self.assertEqual(session.epoch, 0)
 
+    def test_compaction_groups_resource_families_and_preserves_recent_chronology(self):
+        session = HeapSession({'model': 'test'})
+        guide_a, _ = session.register('harness_guide', 'a.md', 'A')
+        schema_a, _ = session.register('tool_schema', 'verify_droplets', TOOL)
+        guide_b, _ = session.register('harness_guide', 'b.md', 'B')
+        other_tool = {**TOOL, 'name': 'other_tool'}
+        schema_b, _ = session.register('tool_schema', 'other_tool', other_tool)
+        session.base = [guide_a, schema_a, guide_b, schema_b]
+        for i in range(8):
+            session.add('assistant_message', text_wire('responses', f'observation-{i}'), group=f'r{i}')
+        recent = deepcopy(session.entries[-5:])
+        candidate = session.compaction_candidate()
+        self.assertEqual(candidate['base'], [schema_a, schema_b, guide_a, guide_b])
+        self.assertEqual(candidate['recent'], recent)
+        session.commit_compaction(candidate, 'Confirmed prior observations.')
+        session.resources[guide_b]['score'] = 100
+        session.resources[schema_b]['score'] = 100
+        for i in range(8, 11):
+            session.add('assistant_message', text_wire('responses', f'observation-{i}'), group=f'r{i}')
+        self.assertEqual(session.compaction_candidate()['base'], [schema_a, schema_b, guide_a, guide_b])
+
     def test_resource_survivors_are_not_reordered_by_score(self):
         session = HeapSession({'model': 'test'})
         a, _ = session.register('harness_guide', 'a', 'A')
@@ -185,6 +230,41 @@ class HeapTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_fallback_capture_keeps_heap_metadata_and_memory_position(self):
+        provider = AiProvider(AiConfig(context_engine='heap', model='test-model', wire_api='responses',
+                                      api_key='test', base_url='https://example.invalid/v1'))
+        captures = []
+
+        async def post(payload, **_options):
+            return {'output': [{'type': 'message', 'role': 'assistant', 'content': [
+                {'type': 'output_text', 'text': 'Done.'}]}], 'usage': {}, '_cockpit_cache_fallback': True}
+
+        async def capture(payload, metadata):
+            captures.append((deepcopy(payload), deepcopy(metadata)))
+            return {'artifact_path': f'capture-{len(captures)}.json'}
+
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            await provider.ask_with_tools('Inspect only.', [], [TOOL], AsyncMock(),
+                response_session_path=Path(directory) / 'session.json',
+                response_session_key='run:test', response_session_profile_id='test-profile',
+                current_state_provider=lambda: {'PENDING_OBJECTIVE': {'status': 'request'}},
+                heap_resources_provider=lambda: {'revision': 'r1', 'guides': [
+                    {'path': 'agent-guide/example.md', 'text': 'Read-only inspection.'}],
+                    'memory': 'LONG_TERM_MEMORY\nmax_chars: 1000\nConfirmed fact.'},
+                on_context_capture=capture)
+        self.assertEqual(len(captures), 2)
+        for payload, metadata in captures:
+            self.assertEqual(metadata['context_engine'], 'heap')
+            self.assertEqual(metadata['purpose'], 'agent_turn')
+            self.assertEqual(metadata['context_session_key'], 'run:test')
+            self.assertEqual(metadata['context_profile'], 'test-profile')
+            manifest = build_context_stack(payload, hints=metadata['stack_hints'])
+            self.assertEqual([e['category'] for e in manifest['entries'][-2:]], ['memory', 'current_state'])
+            guide = next(e for e in manifest['entries'] if e['label'].endswith('agent-guide/example.md'))
+            self.assertEqual(guide['category'], 'harness_guide')
+            self.assertEqual(guide['score'], 1)
+
     def test_active_goal_is_referenced_without_modifying_native_history(self):
         from backend.heap_provider import project_heap_objectives
         goal = 'Route six droplets and execute the frames.'

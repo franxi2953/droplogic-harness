@@ -215,6 +215,34 @@ def stack_hints(payload, items, hints, transport):
     return result
 
 
+def align_capture_hints(original, captured, hints):
+    """Keep typed metadata for unchanged items after a transport fallback.
+
+    A recovery may remove or replace native history. Match the surviving
+    bodies, never copy their old numeric positions onto unrelated messages.
+    """
+    key = 'input' if 'input' in original else 'messages'
+    positions = {}
+    for index, item in enumerate(captured.get(key, [])):
+        identity = compact_json(without_cache_controls(item))
+        positions.setdefault(identity, []).append(index)
+    mapping = {}
+    for index, item in enumerate(original.get(key, [])):
+        matches = positions.get(compact_json(without_cache_controls(item)), [])
+        if matches:
+            mapping[index] = matches.pop(0)
+    result = {}
+    for path, hint in hints.items():
+        parts = path.split('/')
+        if len(parts) > 1 and parts[0] == key and parts[1].isdigit():
+            index = mapping.get(int(parts[1]))
+            if index is None:
+                continue
+            parts[1] = str(index)
+        result['/'.join(parts)] = hint
+    return result
+
+
 def responses_explicit_cache_enabled(config):
     from .prompt_cache import prompt_cache_mode
     return prompt_cache_mode(config) == 'explicit'
@@ -554,8 +582,16 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         if purpose == 'agent_turn':
             add_cache_boundaries(payload, transport, stack, config)
         capture = None
-        if options.get('on_context_capture'):
-            capture = await options['on_context_capture'](deepcopy(payload), {'round': round_index, 'transport': transport,
+        original_payload = deepcopy(payload) if options.get('on_context_capture') else None
+        original_hints = hints
+
+        async def capture_heap_payload(captured, _metadata=None):
+            nonlocal hints
+            key = 'input' if transport == 'responses' else 'messages'
+            hints = (original_hints if original_payload.get(key) == captured.get(key)
+                     else align_capture_hints(original_payload, captured, original_hints))
+            return await options['on_context_capture'](deepcopy(captured), {
+                'round': round_index, 'transport': transport,
                 'purpose': purpose, 'context_engine': 'heap', 'epoch': session.epoch, 'stack_hints': hints,
                 'context_session_key': identity['session_key'], 'context_profile': identity['profile'],
                 'provider_base_url': identity['base_url'],
@@ -564,6 +600,9 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                     'goal_tokens': session.system_goal_tokens,
                     'token_limit': session.system_token_limit,
                 }, **(details or {})})
+
+        if options.get('on_context_capture'):
+            capture = await capture_heap_payload(payload)
         started = time.monotonic()
         if transport == 'responses':
             # HEAP owns the canonical transcript. Responses providers can
@@ -575,15 +614,15 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                 on_retry=options.get('on_retry'),
                 on_retry_compact=None,
                 on_context_compacted=options.get('on_context_compacted'),
-                on_context_capture=options.get('on_context_capture'),
+                on_context_capture=capture_heap_payload if options.get('on_context_capture') else None,
                 round_index=round_index,
             )
             recovery = data.get('_harness_responses_history_recovery')
             if recovery and recovery.get('mode') in {'inline', 'portable'}:
                 session.responses_replay_mode = recovery['mode']
                 index_map = data.get('_harness_responses_index_map')
-                if isinstance(index_map, dict):
-                    hints = remap_response_hints(hints, index_map)
+                if isinstance(index_map, dict) and recovered_capture is None:
+                    hints = remap_response_hints(original_hints, index_map)
                 session.save()
             if recovered_capture is not None:
                 capture = recovered_capture

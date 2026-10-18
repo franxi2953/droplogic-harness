@@ -1,10 +1,9 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from backend.long_term_memory import (
-    MAX_MEMORY_NOTE_BYTES,
-    MAX_MEMORY_TOTAL_BYTES,
     LongTermMemoryStore,
     execute,
     is_memory_tool,
@@ -18,35 +17,6 @@ class LongTermMemoryTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.store = LongTermMemoryStore(Path(self.temporary.name) / "Experiments")
-
-    def test_notes_persist_without_entering_the_active_context(self):
-        result = self.store.write_note("ivt-calculation", "Confirmed: 457 nM DNA stock requires 0.219 uL for 10 nM in 10 uL.")
-        self.assertTrue(result["ok"])
-        read = self.store.read_note("ivt-calculation")
-        self.assertEqual(read["content"], "Confirmed: 457 nM DNA stock requires 0.219 uL for 10 nM in 10 uL.")
-        context, metadata = self.store.context_text()
-        self.assertIn("LONG_TERM_MEMORY", context)
-        self.assertNotIn("ivt-calculation", context)
-        self.assertEqual(metadata["note_count"], 1)
-        self.assertLessEqual(metadata["bytes"], MAX_MEMORY_TOTAL_BYTES)
-
-    def test_updates_and_deletes_require_revision(self):
-        first = self.store.write_note("decision", "Use 5 uL reservoir aliquots.")
-        with self.assertRaisesRegex(ValueError, "read it again"):
-            self.store.write_note("decision", "Use 4 uL reservoir aliquots.", expected_revision="stale")
-        updated = self.store.write_note("decision", "Use 4 uL reservoir aliquots.", expected_revision=first["revision"])
-        self.assertNotEqual(first["revision"], updated["revision"])
-        with self.assertRaisesRegex(ValueError, "read it again"):
-            self.store.delete_note("decision", first["revision"])
-        self.assertTrue(self.store.delete_note("decision", updated["revision"])["ok"])
-
-    def test_note_and_total_limits_are_enforced(self):
-        with self.assertRaisesRegex(ValueError, "800 byte"):
-            self.store.write_note("too-large", "x" * (MAX_MEMORY_NOTE_BYTES + 1))
-        for index in range(8):
-            self.store.write_note(f"note-{index}", "x" * 700)
-        with self.assertRaisesRegex(ValueError, "total size"):
-            self.store.write_note("overflow", "x" * 800)
 
     def test_note_text_is_redacted_from_event_history_payloads(self):
         payload = {"name": "decision", "content": "durable fact", "revision": "abc"}
@@ -86,24 +56,33 @@ class LongTermMemoryTests(unittest.TestCase):
         restored.edit("", result["revision"])
         self.assertIn("(empty)", LongTermMemoryStore(self.store.runs_dir).context_text()[0])
 
-    def test_edit_preserves_legacy_notes_without_attaching_them(self):
+    def test_legacy_shared_notes_are_never_read_or_promoted(self):
         self.store.directory.mkdir(parents=True)
-        legacy_path = self.store.directory / "decision.md"
-        legacy_path.write_text("Original durable fact.", encoding="utf-8")
-        revision = self.store.context_text()[1]["revision"]
-        edited = self.store.edit("Replacement durable fact.", revision)
-        self.assertNotIn("Original durable fact.", self.store.context_text()[0])
-        self.assertEqual(self.store.read_note("decision")["content"], "Original durable fact.")
-        self.store.edit("", edited["revision"])
-        self.assertNotIn("Original durable fact.", self.store.context_text()[0])
-        self.assertEqual(self.store.read_note("decision")["content"], "Original durable fact.")
+        (self.store.directory / "decision.md").write_text("Other run's private fact.", encoding="utf-8")
+        for snapshot in [
+            {"version": 1, "notes": {"decision": "Other run's private fact."}},
+            {"version": 2, "content": "", "notes": {"decision": "Other run's private fact."}},
+        ]:
+            self.store.snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+            context, metadata = self.store.context_text()
+            self.assertNotIn("Other run", context)
+            self.assertNotIn("note_count", self.store.status())
+            self.store.edit("Only the agent scratchpad.", metadata["revision"])
+            self.assertEqual(json.loads(self.store.snapshot_path.read_text(encoding="utf-8")),
+                             {"version": 2, "content": "Only the agent scratchpad."})
+        for method in ['list_notes', 'read_note', 'write_note', 'delete_note']:
+            self.assertFalse(hasattr(self.store, method))
 
-    def test_note_updates_preserve_active_scratchpad(self):
-        revision = self.store.context_text()[1]["revision"]
-        self.store.edit("Keep this in the active scratchpad.", revision)
-        self.store.write_note("archive", "Keep this cold.")
-        self.assertIn("Keep this in the active scratchpad.", self.store.context_text()[0])
-        self.assertNotIn("Keep this cold.", self.store.context_text()[0])
+    def test_legacy_active_scratchpad_survives_without_named_notes(self):
+        self.store.directory.mkdir(parents=True)
+        self.store.snapshot_path.write_text(json.dumps({"version": 1, "notes": {
+            "memory": "Durable agent fact.", "decision": "Other run's fact.",
+        }}), encoding="utf-8")
+        context, metadata = self.store.context_text()
+        self.assertIn("Durable agent fact.", context)
+        self.assertNotIn("Other run", context)
+        self.store.edit("Updated fact.", metadata["revision"])
+        self.assertNotIn("notes", json.loads(self.store.snapshot_path.read_text(encoding="utf-8")))
 
     def test_only_active_memory_is_publicly_exposed(self):
         names = {tool["name"] for tool in tools()}
@@ -111,6 +90,10 @@ class LongTermMemoryTests(unittest.TestCase):
         self.assertTrue(all(is_memory_tool(name) for name in names))
         self.assertFalse(is_memory_tool("run_note_write"))
         self.assertFalse(is_memory_tool("persistent_note_write"))
+        for name in ["long_term_memory_write", "long_term_memory_read", "long_term_memory_list", "long_term_memory_delete"]:
+            self.assertFalse(is_memory_tool(name))
+            with self.assertRaisesRegex(ValueError, "notes are disabled"):
+                execute(self.store, name, {})
         with self.assertRaisesRegex(ValueError, "notes are disabled"):
             execute(self.store, "persistent_note_write", {"name": "calibration", "content": "Archived detail."})
 
