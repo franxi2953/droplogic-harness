@@ -557,7 +557,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
             payload = {'model': config.model, 'tools': ap.mcp_tools_to_anthropic_tools(api_tools),
                        'system': [{'type': 'text', 'text': api_system}],
                        'messages': [*items, *memory_wire,
-                                    {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}], 'max_tokens': 8192}
+                                    {'role': 'user', 'content': [{'type': 'text', 'text': suffix}]}]}
             ap.apply_anthropic_options(payload, config)
         projected_hints = stack_hints(payload, items, hints, transport)
         if memory_wire:

@@ -1101,7 +1101,6 @@ class AiProvider:
             payload = {
                 "model": self.config.model,
                 "system": instructions,
-                "max_tokens": 4096,
                 "messages": [
                     {
                         "role": "user",
