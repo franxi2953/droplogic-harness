@@ -1851,6 +1851,19 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         filters = dict(filters)
         conditions = arguments.get("conditions") or []
         watch = arguments.get("watch")
+        # Named events and sampled state observations are distinct contracts.
+        # Never silently add a predicate to an operation's one terminal event.
+        state_watch = event_types == ["state_changed"]
+        if (watch is not None or conditions) and not state_watch:
+            return {
+                "ok": False, "isError": True, "armed": False,
+                "error_code": "invalid_event_wait_mode",
+                "error": (
+                    "watch and conditions are supported only with event_types=['state_changed']. "
+                    "For a named completion event, omit watch and conditions and use the operation's exact filter. "
+                    "No wait was armed; correct the request and continue in this turn."
+                ),
+            }
         watch_error = validate_watch(watch, conditions)
         if watch_error:
             return {"ok": False, "isError": True, "error": watch_error}

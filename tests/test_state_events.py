@@ -19,6 +19,7 @@ class StateEventTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.app = object.__new__(CockpitApp)
+        self.app.telegram = SimpleNamespace(enabled=False)
         self.app.recorder = RunRecorder(Path(self.tmp.name))
         self.app._event_wakeups = {}
         self.app._init_state_events()
@@ -42,6 +43,28 @@ class StateEventTests(unittest.IsolatedAsyncioTestCase):
 
     async def arm(self, hint, **kwargs):
         return await self.app.arm_event_wakeup({"event_types": hint["event_types"], "filter": hint["filter"], "instruction": "Verify result and continue the same goal.", **kwargs}, None)
+
+    async def test_named_event_rejects_state_conditions_without_arming(self):
+        for extra in ({"conditions": [{"path": "state.current_frame", "op": "eq", "value": 0}]},
+                      {"watch": {"source": "execution"}}):
+            with self.subTest(extra=extra):
+                result = await self.app.arm_event_wakeup({
+                    "event_types": ["execution_finished"], "instruction": "Inspect actual outcome.", **extra,
+                }, None)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["armed"])
+                self.assertEqual(result["error_code"], "invalid_event_wait_mode")
+                self.assertFalse(self.app._event_wakeups)
+        self.app.queue_agent_prompt.assert_not_awaited()
+
+    async def test_state_watch_requires_its_exclusive_mode(self):
+        for fields in ({"event_types": ["state_changed", "execution_finished"],
+                        "watch": {"source": "execution"}},):
+            with self.subTest(fields=fields):
+                result = await self.app.arm_event_wakeup({"instruction": "Inspect changed state.", **fields}, None)
+                self.assertFalse(result["armed"])
+                self.assertEqual(result["error_code"], "invalid_event_wait_mode")
+                self.assertFalse(self.app._event_wakeups)
 
     async def test_many_samples_do_not_invoke_model_and_terminal_wakes_once(self):
         monitor, hint = await self.start()
