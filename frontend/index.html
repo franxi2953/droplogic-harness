@@ -416,14 +416,6 @@
               </div>
               <div class="composer-actions">
                 <div id="agentStatusLine" class="agent-status-line" aria-live="polite">Idle</div>
-                <div class="prompt-preset-controls" style="display:flex;align-items:center;gap:4px;min-width:0;">
-                  <label for="promptPreset" class="sr-only">Prompt preset</label>
-                  <select id="promptPreset" title="Choose a prompt to load into the composer" style="min-width:0;flex:1;">
-                    <option value="custom">Custom</option>
-                    <option value="ivt_reuse_cartridge">IVT real · reuse cartridge</option>
-                  </select>
-                  <button id="loadPromptPreset" type="button" title="Load the selected prompt into the composer">Load</button>
-                </div>
                 <div class="agent-button-row">
                   <button id="askAgent" title="Send to agent">Send</button>
                   <button id="queueAgent" type="button" title="Queue for the agent">Queue</button>
@@ -839,7 +831,7 @@
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
     <script src="/js/results-analysis.js?v=20260919-goals"></script>
-    <script src="/js/context-stack.js?v=20261008-heap"></script>
-    <script src="/app.js?v=20261008-context-stack"></script>
+    <script src="/js/context-stack.js?v=20261018-cache-click-fix"></script>
+    <script src="/app.js?v=20261018-cache-click-fix"></script>
   </body>
 </html>

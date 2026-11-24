@@ -2349,49 +2349,6 @@ function formatAiState(ai) {
   return parts.join(" / ");
 }
 
-function updatePromptPresetUi() {
-  const select = $("promptPreset");
-  const button = $("loadPromptPreset");
-  if (!select && !button) return;
-  const historical = state.viewingHistorical === true || state.runHistoryLoading;
-  if (select) select.disabled = historical;
-  if (button) button.disabled = historical || select?.value === "custom";
-}
-
-async function loadPromptPreset() {
-  if (state.viewingHistorical || state.runHistoryLoading) return;
-  const select = $("promptPreset");
-  const input = $("agentPrompt");
-  const key = select?.value || "custom";
-  if (key === "custom" || !input) return;
-  const files = {
-    ivt_reuse_cartridge: "/prompt_presets/ivt_reuse_cartridge.md",
-  };
-  const path = files[key];
-  if (!path) return;
-  const button = $("loadPromptPreset");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Loading…";
-  }
-  try {
-    const response = await fetch(path, { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    input.value = await response.text();
-    input.focus();
-  } catch (error) {
-    appendEvent({
-      ts: new Date().toISOString(),
-      type: "ui_error",
-      level: "error",
-      message: `Could not load prompt preset: ${error.message}`,
-    });
-  } finally {
-    if (button) button.textContent = "Load";
-    updatePromptPresetUi();
-  }
-}
-
 function renderGoalStrip() {
   const strip = $("goalStrip");
   if (!strip) return;
@@ -2422,7 +2379,6 @@ function renderGoalStrip() {
     toggleButton.disabled = historical || !hasGoal || complete;
   }
   if (clearButton) clearButton.disabled = historical || !hasGoal;
-  updatePromptPresetUi();
 }
 
 function setGoalFromPrompt() {
@@ -2438,7 +2394,7 @@ function setGoalFromPrompt() {
     });
     return;
   }
-  const maxChars = Number(state.status?.goal?.max_chars || 6000);
+  const maxChars = Number(state.status?.goal?.max_chars || 10000);
   if (trimmed.length > maxChars) {
     appendEvent({
       ts: new Date().toISOString(),
@@ -3254,15 +3210,8 @@ function renderTokenContextChart(samples, totalOutput) {
     return;
   }
 
-  const points = tokenChartPoints(samples);
-  const series = tokenChartSeries(points);
-  const visibleSeries = series.filter((item) => state.tokenChartLines[item.id] !== false);
-  const prefixValues = state.tokenChartLines.prefixBars !== false
-    ? points.filter((sample) => !sample.isContextSummary && sample.stablePrefix?.available)
-      .map((sample) => Number(sample.stablePrefix.tokens_estimate)).filter(Number.isFinite) : [];
-  const max = Math.max(...visibleSeries.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), ...prefixValues, 1);
-  const plot = chartPlotArea(width, height);
-  const drawnByIndex = new Map();
+  const geometry = tokenChartGeometry(samples, width, height);
+  const { points, visibleSeries, max, plot, drawnByIndex } = geometry;
   if (state.tokenChartLines.prefixBars !== false) {
     const barWidth = Math.min(26, Math.max(3, plot.w / Math.max(points.length, 1) * .45));
     points.forEach((sample, index) => {
@@ -3289,8 +3238,6 @@ function renderTokenContextChart(samples, totalOutput) {
       if (!segmentOpen) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
       segmentOpen = true;
-      if (!drawnByIndex.has(index)) drawnByIndex.set(index, { x, sample: point.sample, values: [] });
-      drawnByIndex.get(index).values.push({ ...serie, value: point.value, y });
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -3381,6 +3328,35 @@ function tokenChartSeries(points) {
       points: points.map((sample) => ({ sample, value: sample.isContextSummary ? null : sample.mean5 })),
     },
   ];
+}
+
+// Keep rendering, hover and click hit-testing on one exact geometry.  The
+// prefix bars share the same Y scale as the lines, so they must participate in
+// the max calculation even when the lines themselves are the only hit targets.
+function tokenChartGeometry(samples, width, height) {
+  const points = tokenChartPoints(samples);
+  const series = tokenChartSeries(points);
+  const visibleSeries = series.filter((item) => state.tokenChartLines[item.id] !== false);
+  const prefixValues = state.tokenChartLines.prefixBars !== false
+    ? points.filter((sample) => !sample.isContextSummary && sample.stablePrefix?.available)
+      .map((sample) => Number(sample.stablePrefix.tokens_estimate)).filter(Number.isFinite) : [];
+  const max = Math.max(
+    ...visibleSeries.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)),
+    ...prefixValues,
+    1,
+  );
+  const plot = chartPlotArea(width, height);
+  const drawnByIndex = new Map();
+  for (const serie of visibleSeries) {
+    serie.points.forEach((point, index) => {
+      if (!Number.isFinite(point.value)) return;
+      const x = tokenChartX(index, serie.points.length, plot);
+      const y = plot.y + plot.h - (point.value / max) * plot.h;
+      if (!drawnByIndex.has(index)) drawnByIndex.set(index, { x, sample: point.sample, values: [] });
+      drawnByIndex.get(index).values.push({ ...serie, value: point.value, y });
+    });
+  }
+  return { points, series, visibleSeries, prefixValues, max, plot, drawnByIndex };
 }
 
 function renderContextHistogram(sample) {
@@ -4399,22 +4375,20 @@ function nearestTokenPointAtEvent(event) {
   if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
   state.tokenChartHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  const points = tokenChartPoints(tokenSamples());
-  const series = tokenChartSeries(points).filter((item) => state.tokenChartLines[item.id] !== false);
-  const max = Math.max(...series.flatMap((item) => item.points.map((point) => point.value).filter(Number.isFinite)), 1);
-  const plot = chartPlotArea(Math.round(rect.width || canvas.width), Math.round(rect.height || canvas.height));
-  const drawn = points.map((sample, index) => {
-    const x = tokenChartX(index, points.length, plot);
-    if (sample.isContextSummary) return { sample, x, values: [], marker: true, markerY: plot.y + 6 };
-    const values = series.flatMap((serie) => {
-      const value = serie.points[index]?.value;
-      return Number.isFinite(value)
-        ? [{ id: serie.id, label: serie.label, value, y: plot.y + plot.h - (value / max) * plot.h }]
-        : [];
-    });
-    return { sample, x, values };
+  const width = Math.round(rect.width || canvas.width);
+  const height = Math.round(rect.height || canvas.height);
+  const geometry = tokenChartGeometry(tokenSamples(), width, height);
+  const markers = geometry.points.flatMap((sample, index) => {
+    if (!sample.isContextSummary) return [];
+    return [{
+      x: tokenChartX(index, geometry.points.length, geometry.plot),
+      sample,
+      values: [],
+      marker: true,
+      markerY: geometry.plot.y + 6,
+    }];
   });
-  return nearestTokenPoint(canvas, drawn);
+  return nearestTokenPoint(canvas, [...geometry.drawnByIndex.values(), ...markers]);
 }
 
 async function openContextViewer(sample) {
@@ -4768,6 +4742,10 @@ function contextSequenceItemName(item, section) {
     : Array.isArray(content) ? content.filter((part) => part?.type === "text" || part?.type === "input_text")
       .map((part) => String(part.text || "")) : typeof item.text === "string" ? [item.text] : [];
   const prefixes = [
+    ["TOOL_SCHEMA:", "Tool schema"],
+    ["HARNESS_GUIDE:", "Harness guide"],
+    ["LONG_TERM_MEMORY", "Long-term memory scratchpad"],
+    ["HEAP_CHECKPOINT", "Checkpoint"],
     ["CURRENT_OPERATING_GUIDES", "Harness guide"],
     ["ACTIVE_GOAL", "Active goal"],
     ["CURRENT_USER_REQUEST", "User request"],
@@ -4779,7 +4757,11 @@ function contextSequenceItemName(item, section) {
     return texts.length > 1 ? "Transcript + current state" : "Current state";
   }
   for (const [prefix, name] of prefixes) {
-    if (texts.some((text) => text.startsWith(prefix))) return name;
+    const text = texts.find((text) => text.startsWith(prefix));
+    if (text !== undefined) {
+      if (["TOOL_SCHEMA:", "HARNESS_GUIDE:"].includes(prefix)) return `${name} · ${text.slice(prefix.length).split("\n")[0].trim()}`;
+      return name;
+    }
   }
   if (Array.isArray(content) && content.some((part) => part?.type === "tool_result")) return "Tool results";
   if (Array.isArray(content) && content.some((part) => ["image", "input_image", "image_url"].includes(part?.type))) return "Image attachment";
@@ -5339,8 +5321,6 @@ window.addEventListener("DOMContentLoaded", () => {
   $("settingsClose")?.addEventListener("click", closeSettings);
   $("settingsReload")?.addEventListener("click", requestSettings);
   $("settingsSave")?.addEventListener("click", saveSettings);
-  $("promptPreset")?.addEventListener("change", updatePromptPresetUi);
-  $("loadPromptPreset")?.addEventListener("click", loadPromptPreset);
   $("settingsOverlay")?.addEventListener("click", (event) => { if (event.target.id === "settingsOverlay") closeSettings(); });
   $("settingsForm")?.addEventListener("click", (event) => {
     const tab = event.target.closest("[data-settings-tab]");

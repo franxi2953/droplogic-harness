@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-GOAL_MAX_CHARS = 6000
+GOAL_MAX_CHARS = 10000
 
 
 def normalize_goal_max_chars(value: Any = GOAL_MAX_CHARS) -> int:

@@ -8,9 +8,12 @@
     current_state: '#70e4d4', image: '#edb1f2', history: '#9eabc4', memory: '#e5c985', artifact: '#8fcfc1',
   };
   const labels = { tools: 'TOOLS · Constant tools', system: 'SYSTEM · Fixed at run start', messages_heap: 'MESSAGES · Growing HEAP',
+    long_term_memory: 'LONG-TERM MEMORY · Editable scratchpad',
     messages_suffix: 'MESSAGES · Temporary suffix' };
   const descriptions = { tools: 'Constant tools at the base · fixed at run start', system: 'Harness instructions · fixed at run start',
-    messages_heap: 'Appended entries in submission order', messages_suffix: 'Refreshed for this request · current state last' };
+    messages_heap: 'Appended entries in submission order',
+    long_term_memory: 'Editable tail · sent after HEAP and before CURRENT_STATE · 1,000 character limit',
+    messages_suffix: 'Refreshed for this request · current state last' };
   const typeLabels = { harness_guide: 'Harness guide', harness_mode: 'Harness mode',
     harness_instructions: 'Harness instructions', configuration: 'Harness configuration', tool_schema: 'Tool schema' };
   const fmt = (n) => Math.round(Number(n) || 0).toLocaleString('en-US');
@@ -31,6 +34,7 @@
     if (['thinking', 'reasoning', 'redacted_thinking'].includes(type)) return 'reasoning';
     if (['image', 'input_image', 'image_url'].includes(type)) return 'image';
     const text = String(typeof value === 'string' ? value : value?.text || '').trim();
+    if (text.startsWith('TOOL_SCHEMA:')) return 'tool_schema';
     if (text.startsWith('CURRENT_STATE')) return 'current_state';
     if (/^(CURRENT_OPERATING_GUIDES|HARNESS_GUIDE|# Turn-Scoped|# Harness guide)/.test(text)) return 'harness_guide';
     if (text.startsWith('### Harness guide')) return 'harness_guide';
@@ -51,15 +55,33 @@
     for (const key of entry.path) value = value?.[key];
     return entry.span ? value?.slice(...entry.span) : value;
   }
+  function resourceLabel(value, category) {
+    const text = String(typeof value === 'string' ? value : value?.text || '').trim();
+    const match = text.match(/^(TOOL_SCHEMA|HARNESS_GUIDE):\s*([^\n]+)/);
+    return match && ['tool_schema', 'harness_guide'].includes(category)
+      ? `${typeLabels[category]} · ${match[2].trim()}` : null;
+  }
+  function repairResourceLabels(payload, manifest) {
+    // Older recovery captures lost HEAP hints. Repair display metadata only;
+    // retain the exact saved order, hashes, prefix and provider measurements.
+    return { ...manifest, entries: (manifest.entries || []).map(entry => {
+      if (entry.category === 'memory') return { ...entry, region: 'long_term_memory' };
+      if (!['user_message', 'tool_schema', 'harness_guide'].includes(entry.category)) return entry;
+      const value = valueAt(payload, entry), category = classify(value);
+      const label = resourceLabel(value, category);
+      return label ? { ...entry, category, label } : entry;
+    }) };
+  }
   function fallback(payload, previous = null) {
     const entries = [], calls = new Map();
     const add = (value, path, region, role = '', header = {}, span = null, forced = '') => {
       const tool = calls.get(value?.call_id || value?.tool_use_id || header.tool_call_id || '');
       const category = forced || classify(value, role, tool);
       if (category === 'current_state') region = 'messages_suffix';
+      else if (category === 'memory') region = 'long_term_memory';
       const name = value?.name || value?.function?.name || (category === 'tool_response' ? tool : '');
       const label = typeLabels[category] || category.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase());
-      entries.push({ index: entries.length, path, span, region, category, label: name ? `${label} · ${name}` : label,
+      entries.push({ index: entries.length, path, span, region, category, label: resourceLabel(value, category) || (name ? `${label} · ${name}` : label),
         tokens: category === 'image' ? 1600 : Math.ceil(JSON.stringify({ header, content: value }).length / 4),
         token_method: category === 'image' ? 'media_estimate' : 'chars_estimate',
         fingerprint: JSON.stringify(canonical({ role, header, content: value })) });
@@ -124,7 +146,7 @@
   };
   function render(root, payload, manifest, sample = {}) {
     root.replaceChildren();
-    const data = manifest || fallback(payload);
+    const data = repairResourceLabels(payload, manifest || fallback(payload));
     const regionLabels = { ...labels }, regionDescriptions = { ...descriptions };
     if (data.engine !== 'heap') {
       regionLabels.tools = 'TOOLS'; regionLabels.system = 'SYSTEM';
@@ -205,7 +227,7 @@
     const buttons = [];
     groups.slice().reverse().forEach(group => {
       const section = el('details', `context-stack-region region-${group.region}`);
-      section.open = group.region === 'messages_heap' || group.region === 'messages_suffix';
+      section.open = ['messages_heap', 'long_term_memory', 'messages_suffix'].includes(group.region);
       const summary = el('summary', 'context-stack-region-heading');
       summary.append(el('strong', '', regionLabels[group.region] || group.region), el('span', '', `~${fmt(group.entries.reduce((n, e) => n + e.tokens, 0))} tk`));
       section.append(summary, el('p', 'context-stack-region-description', regionDescriptions[group.region] || 'In submitted order'));

@@ -208,6 +208,11 @@ class HeapSession:
                 if key in selected and key not in base:
                     base.append(key)
         base.extend(sorted(selected - set(base)))
+        # Compact only at an epoch boundary. Keep each resource family together
+        # and keep the surviving order within it, regardless of changing scores.
+        # The native recent exchanges remain chronological and untouched.
+        family_order = {'tool_schema': 0, 'harness_guide': 1, 'memory': 2}
+        base.sort(key=lambda key: family_order[self.resources[key]['category']])
         # Resource bodies are already represented in the retained base. The
         # compactor needs causal decisions/results, not another copy of guides.
         evidence = [e for e in old if e['category'] not in {'harness_guide', 'tool_schema', 'memory'}]

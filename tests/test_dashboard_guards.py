@@ -427,7 +427,7 @@ class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_goal_limit_accepts_6000_and_rejects_6001_characters(self) -> None:
+    async def test_goal_limit_accepts_10000_and_rejects_10001_characters(self) -> None:
         class Socket:
             async def send(self, payload: str) -> None:
                 json.loads(payload)
@@ -447,16 +447,16 @@ class GoalStatusPublicationTests(unittest.IsolatedAsyncioTestCase):
         app.record = record
         app.broadcast_json = broadcast
 
-        self.assertEqual(GOAL_MAX_CHARS, 6000)
-        self.assertEqual(app.status()["goal"]["max_chars"], 6000)
+        self.assertEqual(GOAL_MAX_CHARS, 10000)
+        self.assertEqual(app.status()["goal"]["max_chars"], 10000)
         await app.handle_message(
-            Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 6000}
+            Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 10000}
         )
-        self.assertEqual(recorded, ["x" * 6000])
+        self.assertEqual(recorded, ["x" * 10000])
 
-        with self.assertRaisesRegex(ValueError, r"6001 > 6000"):
+        with self.assertRaisesRegex(ValueError, r"10001 > 10000"):
             await app.handle_message(
-                Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 6001}
+                Socket(), {"type": "goal_set", "run_id": "run-1", "objective": "x" * 10001}
             )
         self.assertEqual(len(recorded), 1)
 

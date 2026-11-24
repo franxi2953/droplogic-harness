@@ -97,7 +97,7 @@ class FixedGuideTests(unittest.IsolatedAsyncioTestCase):
             requests=[]
             async def stream(_provider,payload,on_retry=None):
                 requests.append(deepcopy(payload))
-                if payload.get('x_dgx_output_source')=='reasoner':
+                if payload.get('x_dgx_execution_mode')=='reasoner_only':
                     return {'choices':[{'message':{'role':'assistant','content':'Frame 9 was executed; verification failed.'},
                                         'finish_reason':'stop'}],'usage':{}}
                 return {'choices':[{'message':{'role':'assistant','content':'Complete.'},
@@ -115,7 +115,7 @@ class FixedGuideTests(unittest.IsolatedAsyncioTestCase):
                 session.save()
                 provider.config.heap_compact_tokens=9000
                 await provider.ask_with_tools('Second question.',[],[],AsyncMock(),**kwargs)
-            compact_request=next(item for item in requests if item.get('x_dgx_output_source')=='reasoner')
+            compact_request=next(item for item in requests if item.get('x_dgx_execution_mode')=='reasoner_only')
             self.assertEqual(compact_request['tool_choice'],'none')
             self.assertEqual(compact_request['x_dgx_reasoning_visibility'],'hidden')
             self.assertNotIn('tools',compact_request)
@@ -130,9 +130,9 @@ class FixedGuideTests(unittest.IsolatedAsyncioTestCase):
             requests=[]
             async def stream(_provider,payload,on_retry=None):
                 requests.append(deepcopy(payload))
-                if payload.get('x_dgx_output_source')=='reasoner':
+                if payload.get('x_dgx_execution_mode')=='reasoner_only':
                     content='Earlier frame execution was verified.'
-                elif len([item for item in requests if item.get('x_dgx_output_source')!='reasoner'])==2:
+                elif len([item for item in requests if item.get('x_dgx_execution_mode')!='reasoner_only'])==2:
                     raise HeapContextRejected('DGX rejected the context before inference.')
                 else:
                     content='Ready.'
@@ -149,8 +149,8 @@ class FixedGuideTests(unittest.IsolatedAsyncioTestCase):
                     session.add('assistant_message',[{'role':'assistant','content':'Historical result '+str(index)+' '+('evidence '*60)}],group=f'old-{index}')
                 session.save()
                 await provider.ask_with_tools('Second question.',[],[],AsyncMock(),**kwargs)
-            self.assertEqual([item.get('x_dgx_output_source') for item in requests],
-                             [None,None,'reasoner',None])
+            self.assertEqual([item.get('x_dgx_execution_mode') for item in requests],
+                             [None,None,'reasoner_only',None])
             saved=json.loads(shared.read_text(encoding='utf-8'))['session']
             self.assertEqual(saved['epoch'],1)
             self.assertEqual(saved['checkpoint'],'Earlier frame execution was verified.')

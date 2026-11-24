@@ -1,0 +1,13 @@
+{
+  "context_id": "core_researcher",
+  "role": "scientific_analysis_and_paper_figures",
+  "entrypoint": "core_researcher_context.md",
+  "attachments": [
+    "core_researcher_context.md",
+    "figure_style.md",
+    "scientific_reporting.md",
+    "palette.json"
+  ],
+  "attach_before_experiment_material": true,
+  "version": 2
+}

@@ -153,7 +153,9 @@ class ResearcherTests(unittest.TestCase):
         self.runtime.submit(self.body())
         mocked = self.run_fake("task-a")
         instructions = mocked.return_value.run.call_args.args[1]
-        self.assertIn("Persistent analysis goal: Compare all replicates", instructions)
+        request = json.loads((Path(self.root) / "research" / self.sid / "workspace" / "researcher_request.json").read_text())
+        self.assertEqual(request["goal"]["text"], "Compare all replicates")
+        self.assertEqual(instructions, __import__("researcher.guidelines", fromlist=["load_core_researcher_context"]).load_core_researcher_context())
         paused = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "pause"})
         self.assertEqual(paused["status"], "paused")
         completed = self.runtime.update_goal({"session_id": self.sid, "run_id": "run-a", "action": "complete"})
@@ -178,7 +180,9 @@ class ResearcherTests(unittest.TestCase):
         with patch("researcher.service.Harness") as mocked:
             mocked.return_value.run.return_value = "continued"
             self.runtime.run_task(task, threading.Event())
-        self.assertIn("operator interrupted the previous turn", mocked.return_value.run.call_args.args[0])
+        self.assertEqual(mocked.return_value.run.call_args.args[0], "Focus on the outlier")
+        request = json.loads((Path(self.root) / "research" / self.sid / "workspace" / "researcher_request.json").read_text())
+        self.assertEqual(request["mode"], "steer")
 
         other = self.runtime.session({"run_id": "run-a"})["session_id"]
         not_cancelled = threading.Event()
@@ -263,7 +267,9 @@ class ResearcherTests(unittest.TestCase):
         self.assertIsNone(third.call_args.kwargs["session_id"])
         transcript = third.call_args.args[2] / "previous-conversation.json"
         self.assertIn("Report created", transcript.read_text())
-        self.assertIn(str(transcript), third.return_value.run.call_args.args[0])
+        request = json.loads((Path(self.root) / "research" / self.sid / "workspace" / "researcher_request.json").read_text())
+        self.assertEqual(request["previous_conversation_path"], str(transcript))
+        self.assertIn("Report created", transcript.read_text())
 
     def test_accepted_model_is_frozen_and_credentials_are_not_in_task(self):
         self.runtime.submit(self.body())

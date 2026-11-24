@@ -1,0 +1,22 @@
+{
+  "name": "core_researcher_okabe_ito",
+  "categorical": [
+    {"name": "blue", "hex": "#0072B2"},
+    {"name": "orange", "hex": "#E69F00"},
+    {"name": "green", "hex": "#009E73"},
+    {"name": "vermilion", "hex": "#D55E00"},
+    {"name": "purple", "hex": "#CC79A7"},
+    {"name": "sky", "hex": "#56B4E9"},
+    {"name": "yellow", "hex": "#F0E442"},
+    {"name": "ink", "hex": "#1B1F24"}
+  ],
+  "structural": {
+    "ink": "#182B49",
+    "muted": "#6E788D",
+    "grid": "#E5E5E8",
+    "background": "#FFFFFF",
+    "excluded": "#9AA7B4"
+  },
+  "sequential_blue": ["#E6F2F8", "#9CCAEA", "#56B4E9", "#1976A8", "#0D4267"],
+  "diverging_blue_orange": ["#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B"]
+}

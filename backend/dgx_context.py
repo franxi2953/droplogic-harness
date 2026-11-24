@@ -26,7 +26,7 @@ def fixed_guide_instructions(text: str) -> str:
         'Detailed Harness guides are loaded when selected and retained in the HEAP until compaction.',
         'All detailed Harness guides are supplied in the fixed SYSTEM prefix and survive history compaction.',
     )
-    return text
+    return text.replace('NEXT_GUIDES', 'guide selection declarations')
 
 
 def load_fixed_guides(catalog, roots):

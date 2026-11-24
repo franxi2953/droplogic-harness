@@ -17,6 +17,7 @@ import tomllib
 from urllib.parse import parse_qs, urlparse
 import uuid
 
+from .guidelines import load_core_researcher_context
 from .harness import Harness
 from .profiles import supported_profiles
 
@@ -117,7 +118,8 @@ class Runtime:
             db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (sid, run_id, title, time.time()))
         folder = self.store.root / sid
         (folder / "workspace").mkdir(parents=True)
-        (folder / "artifacts").mkdir()
+        for name in ("inputs", "report", "figures", "tables", "data", "technical"):
+            (folder / "artifacts" / name).mkdir(parents=True)
         (folder / "session.json").write_text(json.dumps({"session_id": sid, "dashboard_run_id": run_id, "title": title}), encoding="utf-8")
         return {"session_id": sid, "run_id": run_id}
 
@@ -279,8 +281,7 @@ class Runtime:
             state_dir = folder / ".harness" / fingerprint
             state_dir.mkdir(parents=True, exist_ok=True)
             prompt = body["prompt"]
-            if body.get("mode") == "steer":
-                prompt = "The operator interrupted the previous turn with this steering update. Continue the same analysis session and follow it now:\n\n" + prompt
+            history_path = None
             if not native_id:
                 # Legacy/cross-provider turns stay available without a custom
                 # compactor. The native agent can read this complete transcript.
@@ -290,51 +291,26 @@ class Runtime:
                 if history:
                     history_path = state_dir / "previous-conversation.json"
                     history_path.write_text(json.dumps(scrub(history), ensure_ascii=False, indent=2), encoding="utf-8")
-                    prompt = f"Read the previous conversation at {history_path} before continuing this analysis.\n\n" + prompt
             def save_session(native_id):
                 identifier(native_id)
                 with self.store.connect() as db:
                     db.execute("INSERT INTO native_sessions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET fingerprint=excluded.fingerprint,native_id=excluded.native_id",
                                (sid, fingerprint, native_id))
-            goal = self.goal(sid)
-            goal_context = ""
-            if goal["status"] == "active":
-                goal_context = f"\nPersistent analysis goal: {goal['text']}\nUse each turn to advance this goal and state clearly what remains."
-            elif goal["status"] == "paused":
-                goal_context = f"\nPaused analysis goal (context only; do not advance unless asked): {goal['text']}"
-            instructions = f"""You are the DropLogic scientific analysis agent, running inside a Docker container.
-Harness experiment: {task['run_id']}. Workspace: {folder / 'workspace'}.
-Publish the operator-facing final report and key figures directly in the top level of {folder / 'artifacts'}.
-Use clear names such as `results_summary.md`, `scientific_report.pdf`, `incubation_fluorescence.svg`,
-`melting_curves.svg`, and `melting_peaks.svg`. Put detailed audits, raw-derived tables and reproducible
-code below clearly named `figures/`, `data/`, `technical/` or `code/` subfolders. Do not bury the only
-report or the only useful figure several levels below the artifact root. Do not create symlinks to source
-files; cite source paths in a manifest instead, because the host may not be able to resolve container links.
-Original experiment data is read-only under /sources/dashboard/{task['run_id']} and /sources/captures, plus configured extra sources.
-Harness agent protocol notes and corrections, when present, are under /sources/dashboard/{task['run_id']}/notes/. Read relevant notes as context, distinguish planned from actual values, and verify measurements against original data.
-Analysis sessions and outputs are under /runs. Label the originating experiment when consulting another session.
-Use the built-in tools of your harness for shell execution, file editing and analysis. Permissions for this request: {body['permission']}.
-Never invent measurements. Source folders are live: distinguish incomplete experiments and report limitations.
-Scientific Python packages and PDF utilities are installed. Finish analysis commands before reporting completion.
-The report is scientific and operator-facing: start with objective, acquisition status, the main findings,
-condition-level comparisons, deviations that affect interpretation, and the recommended next action. Keep
-the opening report concise and readable; do not turn it into a chronological tool transcript or a per-droplet
-inventory. If the user request asks for per-ID plots, exhaustive audits or machine-readable manifests, satisfy
-that requirement under `technical/`, `data/`, `figures/` or an appendix while keeping aggregate, condition-level
-figures and conclusions at the artifact root. Keep electrode coordinates, droplet IDs, tool calls, queue details
-and per-file audit counts out of the opening narrative unless they change the scientific conclusion.
-Use Matplotlib, Seaborn or an equivalent publication-quality plotting library. Produce compact, legible figures
-that can be used in a paper: fluorescence growth over incubation time, melting fluorescence versus temperature,
-and derivative or peak plots when the measurements support them. Prefer one comparison figure per scientific
-question over dozens of nearly identical panels. Open or render every key figure after creating it and inspect
-the result for readable labels, legends, scales, clipping and actual signal; do not report a plot as useful
-without checking the generated image. Build and validate image ROIs from the available brightfield
-and fluorescence evidence when possible; do not require pre-existing ROI metadata. If a quantitative curve is
-not defensible after attempting segmentation, registration, background subtraction and QC, provide a useful
-qualitative/contact-sheet figure and state the exact exclusion reason rather than drawing a blank placeholder.
-Preserve useful methods and intermediate results in workspace files. Final response should explain findings,
-limitations and artifact paths, while the top-level report remains concise.
-Never put credentials or secrets in outputs.{goal_context}"""
+            # Per-task facts are data, not extra developer instructions. All agent
+            # instructions come exclusively from the versioned context files.
+            request_context = {
+                "task_id": tid, "session_id": sid, "run_id": task["run_id"],
+                "mode": body.get("mode", "queue"), "permission": body["permission"],
+                "workspace_path": str(folder / "workspace"),
+                "artifacts_path": str(folder / "artifacts"),
+                "source_run_path": f"/sources/dashboard/{task['run_id']}",
+                "captures_path": "/sources/captures",
+                "previous_conversation_path": str(history_path) if history_path else None,
+                "goal": self.goal(sid),
+            }
+            (folder / "workspace" / "researcher_request.json").write_text(
+                json.dumps(scrub(request_context), ensure_ascii=False, indent=2), encoding="utf-8")
+            instructions = load_core_researcher_context()
             emit("started", {"profile_id": body["profile_id"], "permission": body["permission"]})
             harness = Harness(profile, folder / "workspace", state_dir, body["permission"], emit, save_session,
                               session_id=native_id, timeout=self.config.get("request_timeout_seconds", 7200))

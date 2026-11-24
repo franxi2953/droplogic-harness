@@ -350,3 +350,21 @@ hidden reasoning or estimate usage from visible text.
 - Official CLI supervision: `researcher/harness.py`
 - Container lifecycle and bind mounts: `scripts/start_researcher.py`
 - Browser client: `frontend/js/results-analysis.js`
+## Core Researcher scientific guidelines
+
+The shared context lives in `researcher/context/core_researcher/` in the Harness
+repository. `manifest.json` defines its attachment order. `researcher/guidelines.py`
+loads the full role, figure style, reporting rules and editable JSON palette.
+`Runtime.run_task` passes exactly that file content as native harness instructions
+on both new and resumed turns; `service.py` adds no instruction prose. Per-task
+paths, permissions, goal and history are data in `workspace/researcher_request.json`.
+The submitted user message remains unchanged. This applies to direct requests and
+`researcher_submit` delegations and does not alter BoxMini operator context.
+
+Report packages separate `inputs/`, `report/`, `figures/`, `tables/`, `data/` and
+`technical/` below the published session's `artifacts/`. The context defines compact
+condition/composition tables per experiment, a stable colour key, dedicated covers,
+ReportLab PDF generation and rendered-page review. The Docker build includes these
+files and PDF utilities; the launcher hashes them and rebuilds/restarts Researcher
+when idle, preserving active jobs and session data. Existing reports are unchanged.
+The paper repository holds experiment inputs and results, not the shared guidelines.

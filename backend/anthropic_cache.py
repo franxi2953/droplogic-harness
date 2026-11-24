@@ -124,7 +124,6 @@ def cached_messages_payload(
         "model": model,
         "system": system_blocks,
         "messages": messages,
-        "max_tokens": 8192,
     }
     if automatic and cache_enabled:
         payload["cache_control"] = dict(control)
