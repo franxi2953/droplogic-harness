@@ -218,6 +218,13 @@ class ProtocolWebhookConfig:
 
 
 @dataclass
+class TelegramConfig:
+    enabled: bool = False
+    bot_token: str = ""
+    chat_id: str = ""
+
+
+@dataclass
 class CockpitConfig:
     config_path: str | None = field(default=None, repr=False)
     history_runs_dirs: list[str] = field(default_factory=list)
@@ -237,6 +244,7 @@ class CockpitConfig:
     ai: AiConfig = field(default_factory=AiConfig)
     speech: SpeechConfig = field(default_factory=SpeechConfig)
     protocol_webhook: ProtocolWebhookConfig = field(default_factory=ProtocolWebhookConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
     researcher: dict[str, Any] = field(default_factory=dict)
 
 
@@ -264,6 +272,9 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
         webhook_raw = notifications_raw.get("protocol_webhook", {}) if isinstance(notifications_raw, dict) else {}
     if not isinstance(webhook_raw, dict):
         webhook_raw = {}
+    telegram_raw = raw.get("telegram", {}) if isinstance(raw, dict) else {}
+    if not isinstance(telegram_raw, dict):
+        telegram_raw = {}
     cfg = CockpitConfig(
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8787)),
@@ -350,6 +361,11 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
             timeout_seconds=float(webhook_raw.get("timeout_seconds", 15.0)),
             max_image_bytes=int(webhook_raw.get("max_image_bytes", 8_000_000)),
             handoff_reminder_seconds=float(webhook_raw.get("handoff_reminder_seconds", 900.0)),
+        ),
+        telegram=TelegramConfig(
+            enabled=bool(telegram_raw.get("enabled", False)),
+            bot_token=str(telegram_raw.get("bot_token", "")),
+            chat_id=str(telegram_raw.get("chat_id", "")),
         ),
         speech=SpeechConfig(
             enabled=bool(speech_raw.get("enabled", True)),

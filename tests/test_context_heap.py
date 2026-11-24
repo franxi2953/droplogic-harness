@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import asyncio
 import json
 from pathlib import Path
 import tempfile
@@ -185,6 +186,92 @@ class HeapTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dgx_compaction_uses_explicit_text_mode_then_resumes_normal_inference(self):
+        for transport in ('chat_completions', 'responses'):
+            with self.subTest(transport=transport):
+                config = AiConfig(context_engine='heap', model='dgx-super-high', provider_name='dgx-deferred',
+                    wire_api=transport, api_key='test', base_url='https://example.invalid/v1', heap_compact_tokens=12000)
+                provider = AiProvider(config)
+                session = HeapSession({'model': 'dgx-super-high'})
+                session.system = 'Test Harness instructions.'
+                for i in range(14):
+                    session.add('assistant_message', text_wire(transport,
+                        f'Confirmed observation {i}. ' + 'Recorded evidence remains accessible. ' * 160), group=f'old-{i}')
+                captures, compacted = [], []
+
+                async def post(payload, **_):
+                    captures.append(deepcopy(payload))
+                    text = 'Confirmed observations 0–8 are preserved; evidence remains accessible.' if payload.get('x_dgx_execution_mode') else 'Ready.'
+                    if transport == 'responses':
+                        return {'output': [{'type': 'message', 'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': text}]}], 'usage': {}}
+                    return {'choices': [{'message': {'role': 'assistant', 'content': text}, 'finish_reason': 'stop'}], 'usage': {}}
+
+                async def chat(_provider, payload, on_retry=None):
+                    return await post(payload)
+
+                async def compacted_callback(details):
+                    compacted.append(details)
+
+                provider._post_response = post
+                with patch('backend.context_transfer.load_heap_session', return_value=session), \
+                     patch('backend.heap_provider.post_chat_stream', chat):
+                    await provider.ask_with_tools('Continue from the confirmed evidence.', [], [], AsyncMock(),
+                        current_state_provider=lambda: {'PENDING_OBJECTIVE': {'status': 'request'}},
+                        on_context_compacted=compacted_callback)
+                self.assertTrue(compacted)
+                checkpoint = captures[0]
+                self.assertEqual(checkpoint['x_dgx_execution_mode'], 'reasoner_only')
+                self.assertEqual(checkpoint['tool_choice'], 'none')
+                self.assertEqual(checkpoint.get('reasoning_effort', checkpoint.get('reasoning')), {'effort': 'none'} if transport == 'responses' else 'none')
+                self.assertEqual(checkpoint['x_dgx_reasoning_visibility'], 'hidden')
+                self.assertEqual(checkpoint.get('max_tokens', checkpoint.get('max_output_tokens')), 4000)
+                self.assertNotIn('tools', checkpoint)
+                self.assertNotIn('x_dgx_execution_mode', captures[-1])
+                self.assertIn('Confirmed observations', json.dumps(captures[-1]))
+                if transport == 'responses':
+                    self.assertIn('Never copy the history array', captures[0]['instructions'])
+                    evidence_text = captures[0]['input'][0]['content'][0]['text']
+                else:
+                    self.assertIn('Never copy the history array', captures[0]['messages'][0]['content'])
+                    evidence_text = captures[0]['messages'][1]['content']
+                self.assertIn('"history"', evidence_text)
+
+    async def test_cancelled_tool_dispatch_is_persisted_as_unknown_without_replay(self):
+        provider = AiProvider(AiConfig(context_engine='heap', model='cancel-test', wire_api='responses',
+            api_key='test', base_url='https://example.invalid/v1'))
+        requests = []
+        responses = [
+            {'output': [{'type': 'function_call', 'name': 'search_tools', 'call_id': 'search-1',
+                         'arguments': json.dumps({'query': 'verify_droplets'})}], 'usage': {}},
+            {'output': [{'type': 'function_call', 'name': 'call_tool', 'call_id': 'cancel-1',
+                         'arguments': json.dumps({'name': 'verify_droplets', 'arguments': {'frame_idx': 7}})}], 'usage': {}},
+        ]
+
+        async def post(payload, **_):
+            requests.append(deepcopy(payload))
+            return responses.pop(0)
+
+        async def cancelled_call(_name, _arguments):
+            raise asyncio.CancelledError()
+
+        provider._post_response = post
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.json'
+            result = await provider.ask_with_tools(
+                'Run the verification.', [], [TOOL], cancelled_call,
+                response_session_path=path,
+                current_state_provider=lambda: {'PENDING_OBJECTIVE': {'status': 'request'}},
+            )
+            saved = json.loads((path.with_suffix('.heap.json')).read_text(encoding='utf-8'))
+            self.assertEqual(saved['pending'], [])
+            output = [item for entry in saved['entries'] for item in entry['wire']
+                      if item.get('type') == 'function_call_output' and item.get('call_id') == 'cancel-1']
+            self.assertEqual(len(output), 1)
+            self.assertTrue(json.loads(output[0]['output'])['outcome_unknown'])
+            self.assertTrue(json.loads(output[0]['output'])['not_replayed'])
+            self.assertEqual(result['tool_calls'][-1]['result']['error_type'], 'CancelledError')
+
     def test_active_goal_is_referenced_without_modifying_native_history(self):
         from backend.heap_provider import project_heap_objectives
         goal = 'Route six droplets and execute the frames.'
@@ -303,7 +390,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             await provider.ask_with_tools('Inspect each verification without repeating actions.', [], [TOOL], call,
                 response_session_key='long-replay', response_session_path=path,
                 current_state_provider=lambda: deepcopy(state),
-                heap_resources_provider=lambda: {'revision': len(completed), 'guides': [{'path': 'agent-guide/safety.md', 'text': guide}], 'memory': 'LONG_TERM_MEMORY (persistent across Harness runs)\n\nConfirmed operator constraint.'},
+                heap_resources_provider=lambda: {'revision': len(completed), 'guides': [{'path': 'agent-guide/safety.md', 'text': guide}], 'memory': 'LONG_TERM_MEMORY (current Harness session/run)\n\nConfirmed operator constraint.'},
                 on_context_compacted=compaction, on_context_capture=capture_context)
             saved = json.loads(path.with_suffix('.heap.json').read_text())
             self.assertGreaterEqual(saved['epoch'], 3)

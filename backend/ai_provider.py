@@ -195,8 +195,8 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "If the objective requests scientific analysis, plots, SVG figures, QC calculations, or a PDF "
     "from experimental results, acquisition is not completion until the required data are final. call researcher_submit "
     "with the analysis deliverables; acquisition is complete once the researcher has accepted that task. At that handoff, the hardware experiment is finished: "
-    "call dashboard_complete_goal with a concise summary that the experiment is complete or explicitly partial "
-    "and that the researcher is analyzing it, then arm the returned researcher_task_finished dashboard operation "
+    "if a persistent goal is active, call dashboard_complete_goal with a concise summary that the experiment is complete or explicitly partial "
+    "and that the researcher is analyzing it. With or without a goal, arm the returned researcher_task_finished dashboard operation "
     "so the later analysis result can be inspected. The wait is allowed after goal completion. Do not leave the "
     "experimental goal active merely while the researcher works. report_generate_run_report only summarizes the "
     "dashboard event log and is not a substitute for scientific result analysis. "
@@ -208,12 +208,12 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "from actual values, and read an existing note before updating it. Do not delay the protocol or "
     "operator handoff to create or perfect a note. "
     "The researcher can read per-run notes at /sources/dashboard/<run_id>/notes/. "
-    "A separate LONG_TERM_MEMORY block is a tiny persistent scratchpad shared by all Harness runs. "
-    "It is already included in the context on every turn, immediately before CURRENT_STATE, so do not list or read it routinely. "
-    "Use long_term_memory_edit only for a durable, high-value fact that is expensive to recover, such as "
-    "a confirmed calculation, decision, or stable constraint. It replaces the complete scratchpad, has a "
-    "1,000-character limit, and accepts empty content to clear it; use the revision attached to the latest "
-    "LONG_TERM_MEMORY block. Store only short, standalone durable phrases; never store live state, plans, routine observations, transcripts, or debug logs. "
+    "A separate LONG_TERM_MEMORY block is a tiny persistent scratchpad for the current Harness session/run, isolated from every other run. "
+    "It is already included in the context on every turn, immediately before CURRENT_STATE, and is not cached, so do not list or read it routinely. "
+    "Use long_term_memory_edit only for an important, high-value fact that future turns should recover to keep focus and that is expensive to recover, such as "
+    "a confirmed calculation, decision, or stable constraint. It replaces the complete scratchpad, has an "
+    "1,000 estimated token budget, and accepts empty content to clear it; use the revision attached to the latest "
+    "LONG_TERM_MEMORY block. Keep it efficient: short standalone facts, no history or explanations; remove a fact when it stops being important so stale memories do not pull focus; never store live state, plans, routine observations, transcripts, or debug logs. "
     "Treat live MCP state as authoritative when it conflicts with memory. "
     ""
     "Every droplet must have an indicative short one-word name and a representative one-sentence description. "
@@ -221,7 +221,11 @@ DASHBOARD_AGENT_INSTRUCTIONS = (
     "set_droplet_metadata immediately. Derived droplets need their own name and description. "
     "Names, parent IDs, and verified status are compact CURRENT_STATE fields; retrieve descriptions only "
     "with droplets_summary(droplet_ids=[...]) when a specific droplet needs analysis. "
-    "An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
+    "The user may interact through messages without setting a persistent goal. "
+    "CURRENT_STATE.PENDING_OBJECTIVE.status=request means a normal user message: answer it or perform and verify "
+    "its requested actions, then return a concise final response with no pending tool action. Do not call "
+    "dashboard_complete_goal, create a goal, or send extra notifications merely to end that turn. "
+    "Only status=active means a persistent active goal. An active goal is not complete because a response summarized progress, emitted NEXT_GUIDES, or said it "
     "would continue. Unless dashboard_complete_goal succeeded, a dashboard event wait is armed, or the "
     "agent successfully calls dashboard_request_user_input for a real blocker or required user decision, continue with the next required action; "
     "never stop silently while the goal remains active. "
@@ -1101,7 +1105,6 @@ class AiProvider:
             payload = {
                 "model": self.config.model,
                 "system": instructions,
-                "max_tokens": 4096,
                 "messages": [
                     {
                         "role": "user",
@@ -2849,11 +2852,17 @@ def dgx_reasoning_visibility(config: AiConfig) -> str:
 def apply_dgx_gateway_options(payload: dict[str, Any], config: AiConfig) -> None:
     """Add only the DGX gateway's provider-specific routing controls."""
 
-    if str(getattr(config, "provider_name", "") or "").strip().lower() != "dgx":
+    if str(getattr(config, "provider_name", "") or "").strip().lower() not in {"dgx", "dgx-deferred"}:
         return
-    # The gateway's Tool Caller intentionally accepts at most one call.
-    payload["parallel_tool_calls"] = False
+    # The gateway returns ordered calls; the chat loop executes them in that order.
+    payload["parallel_tool_calls"] = True
     payload["x_dgx_reasoning_visibility"] = dgx_reasoning_visibility(config)
+    if str(getattr(config, "model", "") or "").startswith("dgx-qwen-"):
+        payload["max_tokens"] = {
+            "low": 8192,
+            "medium": 16384,
+            "high": 32768,
+        }.get(str(getattr(config, "reasoning_effort", "") or "").lower(), 16384)
 
 
 def apply_reasoning_options(payload: dict[str, Any], config: AiConfig) -> None:
@@ -2876,6 +2885,18 @@ def apply_reasoning_options(payload: dict[str, Any], config: AiConfig) -> None:
 def apply_chat_options(payload: dict[str, Any], config: AiConfig) -> None:
     if config.reasoning_effort:
         payload["reasoning_effort"] = config.reasoning_effort
+    # Qwen reasoning can exhaust the gateway's default chat-completions
+    # output budget before it emits a tool action. Keep this provider-specific
+    # ceiling explicit while leaving commercial and other DGX profiles alone.
+    if (
+        str(getattr(config, "provider_name", "") or "").strip().lower() == "dgx"
+        and str(getattr(config, "model", "") or "").startswith("dgx-qwen-")
+    ):
+        payload["max_tokens"] = {
+            "low": 8192,
+            "medium": 16384,
+            "high": 32768,
+        }.get(str(getattr(config, "reasoning_effort", "") or "").lower(), 16384)
     chat_template_kwargs = getattr(config, "chat_template_kwargs", None)
     if isinstance(chat_template_kwargs, dict) and chat_template_kwargs:
         # vLLM/SGLang accept these as extra OpenAI-compatible body fields.

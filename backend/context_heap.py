@@ -45,6 +45,7 @@ class HeapSession:
         self.system_goal_tokens: int = 0
         self.system_token_limit: int | None = None
         self.initial_tools: list[dict[str, Any]] = []
+        self.fixed_guides: list[dict[str, Any]] | None = None
         self.epoch = 0
         self.turn = 0
         self.sequence = 0
@@ -59,7 +60,7 @@ class HeapSession:
             for field in ('entries', 'resources', 'base', 'pending', 'system',
                           'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
                           'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
-                          'previous_stack', 'event_cursor', 'responses_replay_mode'):
+                          'previous_stack', 'event_cursor', 'responses_replay_mode', 'fixed_guides'):
                 if field in saved:
                     setattr(self, field, saved[field])
 
@@ -71,7 +72,7 @@ class HeapSession:
             'identity', 'entries', 'resources', 'base', 'pending', 'system',
             'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
             'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
-            'previous_stack', 'event_cursor', 'responses_replay_mode')}
+            'previous_stack', 'event_cursor', 'responses_replay_mode', 'fixed_guides')}
         temp = self.path.with_suffix('.tmp')
         temp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         temp.replace(self.path)

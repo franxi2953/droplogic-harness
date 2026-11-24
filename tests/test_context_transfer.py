@@ -1,6 +1,7 @@
 """Regression tests for real calibration imports and cross-provider run memory."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,11 +12,41 @@ from backend.ai_provider import AiProvider
 from backend.config import AiConfig
 from backend.context_events import clean_imported_history, imported_evidence
 from backend.context_heap import HeapSession
-from backend.context_transfer import load_heap_session, transcode_entries, transcode_wire
+from backend.context_transfer import atomic_json, load_heap_session, transcode_entries, transcode_wire
 from backend.heap_provider import import_event_delta, text_wire
 
 
 RUN = 'test-run'
+
+
+def test_run_memory_save_recovers_from_transient_windows_lock(tmp_path):
+    path = tmp_path / 'run-memory.json'
+    atomic_json(path, {'version': 1, 'session': {'turn': 1}})
+    replace = os.replace
+    attempts = []
+
+    def locked_replace(source, destination):
+        attempts.append(source)
+        if len(attempts) <= 2:
+            assert json.loads(path.read_text())['session']['turn'] == 1
+            raise PermissionError('[WinError 5] Access is denied')
+        replace(source, destination)
+
+    with patch('backend.atomic_state.os.replace', side_effect=locked_replace), patch('backend.atomic_state.time.sleep'):
+        atomic_json(path, {'version': 1, 'session': {'turn': 2}})
+    assert len(attempts) == 3
+    assert json.loads(path.read_text())['session']['turn'] == 2
+    assert list(tmp_path.glob('*.tmp')) == []
+
+
+def test_run_memory_persistent_lock_keeps_previous_snapshot(tmp_path):
+    path = tmp_path / 'run-memory.json'
+    atomic_json(path, {'session': {'turn': 1}})
+    with patch('backend.atomic_state.os.replace', side_effect=PermissionError('locked')), patch('backend.atomic_state.time.sleep'):
+        with pytest.raises(PermissionError):
+            atomic_json(path, {'session': {'turn': 2}})
+    assert json.loads(path.read_text())['session']['turn'] == 1
+    assert list(tmp_path.glob('*.tmp')) == []
 
 
 def identity(profile, transport):
