@@ -77,7 +77,7 @@ if __package__ in {None, ""}:
     from backend.output_layout import run_capture_dir, run_log_dir
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.webhook import ProtocolWebhook
-    from backend.telegram_bridge import TelegramBridge
+    from backend.optional_telegram import TelegramBridge
     from backend.reporting import generate_run_report
     from backend.settings import SettingsMixin
     from backend.researcher import ResearcherBridge, tools as researcher_tools
@@ -143,7 +143,7 @@ else:
     from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .webhook import ProtocolWebhook
-    from .telegram_bridge import TelegramBridge
+    from .optional_telegram import TelegramBridge
     from .reporting import generate_run_report
     from .settings import SettingsMixin
     from .researcher import ResearcherBridge, tools as researcher_tools
@@ -436,6 +436,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self._webhook_handoff_tasks: dict[str, asyncio.Task[Any]] = {}
         mcp_env = dict(config.mcp.env)
         if config.unified_output:
+            mcp_env["DROPLOGIC_OUTPUT_ROOT"] = str(self.recorder.run_dir)
+            # Recovery state is shared across runs for the same hardware.
+            mcp_env.setdefault("DROPLOGIC_RUNTIME_DIR", str(Path(config.data_root) / ".runtime" / "droplogic"))
             mcp_env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(runs_dir, self.recorder.run_id))
             mcp_env["DROPLOGIC_LOG_DIR"] = str(run_log_dir(runs_dir, self.recorder.run_id))
             mcp_env["DROPLOGIC_LOG_FILE"] = str(run_log_dir(runs_dir, self.recorder.run_id) / "droplogic_debug.log")
@@ -447,7 +450,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             args=config.mcp.args,
             env=mcp_env,
             cwd=str(DROPLOGIC_ROOT),
-            errlog_path=str(Path(config.logs_dir or runs_dir) / "mcp.stderr.log"),
+            errlog_path=str((run_log_dir(runs_dir, self.recorder.run_id)
+                             if config.unified_output else Path(config.logs_dir or runs_dir)) / "mcp.stderr.log"),
         )
         if config.unified_output:
             self.mcp.run_output_provider = lambda: (
@@ -1874,10 +1878,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self.long_term_memory = self._memory_store_for(recorder)
         recorder.catalog_roots = getattr(self, "_settings_run_roots", (recorder.runs_dir,))
         if getattr(getattr(self, "config", None), "unified_output", False):
+            self.mcp.env["DROPLOGIC_OUTPUT_ROOT"] = str(recorder.run_dir)
             self.mcp.env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(recorder.runs_dir, recorder.run_id))
             log_dir = run_log_dir(recorder.runs_dir, recorder.run_id)
             self.mcp.env["DROPLOGIC_LOG_DIR"] = str(log_dir)
             self.mcp.env["DROPLOGIC_LOG_FILE"] = str(log_dir / "droplogic_debug.log")
+            self.mcp.errlog_path = str(log_dir / "mcp.stderr.log")
         self._restore_event_wakeups()
 
     def analyze_ai_eval_run(self, run_id: str) -> dict[str, Any] | None:

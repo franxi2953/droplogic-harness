@@ -30,7 +30,9 @@ handoff_reminder_seconds = 900
 # Windows paths use single quotes, e.g. 'D:\Experiments\dashboard'.
 # When migrating, keep existing folders to retain runs and saved state.
 [paths]
-root = "~/Documents/DropLogic" # Shared data root on Windows, macOS and Linux.
+# Defaults to the system Documents/DropLogic folder (including redirected or
+# translated Documents folders). Set root only to choose another data location.
+# root = '~/Documents/DropLogic'
 
 [paths.harness]
 # Individual overrides, optional:
@@ -241,10 +243,10 @@ command = "py"
 args = ["-3.13", "-m", "droplogic.mcp.server", "--transport", "stdio", "--allow-real-hardware", "--config", "config.json"]
 
 [mcp.env]
-PYTHONPATH = "../DropLogic"
+# PYTHONPATH and the sibling library path are detected automatically.
 DROPLOGIC_COCKPIT_MODE = "1"
 DROPLOGIC_VISUALIZER_HEADLESS = "1"
-DROPLOGIC_MCP_CONTEXT_DIR = "../droplogic-harness/context/boxmini"
+# DROPLOGIC_MCP_CONTEXT_DIR defaults to this repository's context/boxmini.
 
 # --- Voice input (optional) ---------------------------------------------------
 [speech]
@@ -262,7 +264,7 @@ enabled = true
 port = 8790
 # By default, Docker workspaces live under Documents/DropLogic/.researcher/runs
 # and credentials under Documents/DropLogic/.runtime/researcher.
-# Both stay outside Experiments, which Docker mounts read-only.
+# Both stay outside Runs, which Docker mounts read-only.
 # runs_dir = 'D:\PrivateResearcherWorkspaces'
 # private_dir = 'D:\PrivateResearcherRuntime'
 permissions = ["read", "full"]

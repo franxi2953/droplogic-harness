@@ -7,6 +7,7 @@ Keep credentials in the private primary `config.toml`; the Harness Settings pane
 | Section | Purpose |
 | --- | --- |
 | Root `host`, `port` | Harness listener; root fields must precede tables |
+| `[paths]` | Optional shared data root; defaults to system Documents/DropLogic, with active runs in `Runs/<run_id>/` |
 | `[paths.harness]` | Runs, logs and shared runtime state |
 | `[paths.droplogic]` | Captures, library logs and hardware state |
 | `[ai]` | Common limits, cache policy and startup `active_profile` ID |

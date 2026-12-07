@@ -101,7 +101,7 @@ external_files_enabled = false
                 cfg = load_config(str(config_path))
             self.assertTrue(cfg.unified_output)
             self.assertEqual(Path(cfg.data_root), root / "lab-data")
-            self.assertEqual(Path(cfg.runs_dir), root / "lab-data/Experiments")
+            self.assertEqual(Path(cfg.runs_dir), root / "lab-data/Runs")
             self.assertEqual(Path(cfg.logs_dir), root / "lab-data/Logs/Harness")
             self.assertEqual(Path(cfg.mcp.env["DROPLOGIC_RUNTIME_DIR"]), root / "lab-data/Runtime/DropLogic")
             self.assertEqual(Path(cfg.researcher["runs_dir"]), root / "lab-data/.researcher/runs")

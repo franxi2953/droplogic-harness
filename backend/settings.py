@@ -350,6 +350,12 @@ class SettingsMixin:
         self.mcp.env = dict(candidate.mcp.env)
         self.mcp.errlog_path = str(Path(candidate.logs_dir or candidate.runs_dir) / "mcp.stderr.log")
         self.mcp.run_output_provider = lambda: self.settings_output_destinations()
+        if candidate.unified_output:
+            self.mcp.env["DROPLOGIC_OUTPUT_ROOT"] = str(self._selected_recorder.run_dir)
+            self.mcp.env["DROPLOGIC_CAPTURE_ROOT"] = str(self._selected_recorder.run_dir / "captures")
+            self.mcp.env["DROPLOGIC_LOG_DIR"] = str(self._selected_recorder.run_dir / "logs")
+            self.mcp.env["DROPLOGIC_LOG_FILE"] = str(self._selected_recorder.run_dir / "logs" / "droplogic_debug.log")
+            self.mcp.errlog_path = str(self._selected_recorder.run_dir / "logs" / "mcp.stderr.log")
         # MCP applies configure_run_output before its next normal tool call.
         # Existing capture routines keep the paths they already allocated.
         self.researcher.settings = {**self.researcher.settings, **{k: v for k, v in candidate.researcher.items()

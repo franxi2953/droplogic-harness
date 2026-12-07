@@ -5,6 +5,7 @@ import heapq
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from contextlib import AsyncExitStack
@@ -65,6 +66,7 @@ class McpStdioClient:
         self.errlog_path = errlog_path
         self.run_output_provider = None
         self._configured_run_output: tuple[str, str] | None = None
+        self._call_stderr_path: str | None = None
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
         self._lifecycle_task: asyncio.Task | None = None
@@ -124,6 +126,25 @@ class McpStdioClient:
         except OSError:
             # Diagnostics must never prevent hardware access.
             pass
+
+    def _forward_stderr(self, read_fd: int) -> None:
+        """Route each stderr line to the run that owns the active MCP call."""
+        with os.fdopen(read_fd, "rb") as stream:
+            for raw in stream:
+                text = raw.decode("utf-8", errors="replace")
+                path = self._call_stderr_path or self.errlog_path
+                try:
+                    if path:
+                        destination = Path(path)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        self._rotate_log(destination)
+                        with destination.open("a", encoding="utf-8") as log:
+                            log.write(text)
+                    else:
+                        sys.stderr.write(text)
+                except OSError:
+                    # A diagnostic write must not interrupt hardware control.
+                    pass
 
     @staticmethod
     def _rotate_log(path: Path, *, max_bytes: int = 32 * 1024 * 1024, backups: int = 3) -> None:
@@ -234,13 +255,16 @@ class McpStdioClient:
             stack = AsyncExitStack()
             errlog = sys.stderr
             if self.errlog_path:
-                path = Path(self.errlog_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._rotate_log(path)
-                errlog = path.open("a", encoding="utf-8", buffering=1)
+                read_fd, write_fd = os.pipe()
+                errlog = os.fdopen(write_fd, "w", encoding="utf-8", buffering=1)
                 stack.callback(errlog.close)
+                threading.Thread(target=self._forward_stderr, args=(read_fd,), daemon=True).start()
             async with stack:
                 read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+                if errlog is not sys.stderr:
+                    # Only the child should keep the writer open, so its exit
+                    # also ends the forwarding thread.
+                    errlog.close()
                 session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=None))
                 await session.initialize()
                 self._stack = stack
@@ -331,6 +355,8 @@ class McpStdioClient:
                 else None
             )
             try:
+                if self.run_output_provider is not None:
+                    self._call_stderr_path = str(Path(self.run_output_provider()[1]) / "mcp.stderr.log")
                 if self.run_output_provider is not None and name not in {"configure_run_output", "move_stage"}:
                     destinations = tuple(self.run_output_provider())
                     if destinations != self._configured_run_output:
@@ -356,6 +382,8 @@ class McpStdioClient:
                 raise RuntimeError(
                     f"MCP {name} failed: {type(error).__name__}: {str(error) or repr(error)}"
                 ) from error
+            finally:
+                self._call_stderr_path = None
             finished = time.perf_counter()
         timing = {
             "mcp_lock_wait_seconds": round(max(0.0, acquired - started), 4),

@@ -12,6 +12,33 @@ GOAL_USER_INPUT_TOOL = "dashboard_request_user_input"
 REPORT_GENERATE_TOOL = "report_generate_run_report"
 PROTOCOL_NOTIFY_TOOL = "dashboard_send_protocol_update"
 VISUALIZER_CAPTURE_TOOL = "dashboard_capture_visualizer_snapshot"
+SEND_IMAGE_TOOL = "dashboard_send_image"
+LIST_IMAGES_TOOL = "dashboard_list_images"
+
+
+def chat_image_tools() -> list[dict[str, Any]]:
+    """Schemas for the run-image handlers implemented by CockpitApp."""
+    return [
+        {
+            "name": LIST_IMAGES_TOOL,
+            "description": "List saved PNG/JPEG images belonging to the current run, with artifact paths.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": SEND_IMAGE_TOOL,
+            "description": "Show a current matrix/streamer image or a saved image from this run's image catalog in the operator chat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["matrix", "streamer", "artifact"]},
+                    "artifact_path": {"type": "string", "description": "Catalog path required when source is artifact."},
+                    "caption": {"type": "string", "maxLength": 700},
+                },
+                "required": ["source"],
+                "additionalProperties": False,
+            },
+        },
+    ]
 
 # MCP exposes a few operations for the Dashboard/UI and for diagnostics.  They
 # remain callable by internal UI code, but are deliberately outside the model's

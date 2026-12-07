@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+import asyncio
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,9 +15,114 @@ from backend.researcher import ResearcherBridge, resolve_settings
 
 
 def test_default_data_root_survives_missing_home_environment() -> None:
-    with patch("backend.output_layout.Path.home", side_effect=RuntimeError("No home")):
+    with patch("backend.output_layout.user_documents_path", side_effect=RuntimeError("No home")):
         with patch.dict("os.environ", {}, clear=True):
             assert data_root() == Path.cwd() / "Documents" / "DropLogic"
+
+
+def test_default_data_root_uses_system_documents_folder(tmp_path) -> None:
+    with patch("backend.output_layout.user_documents_path", return_value=tmp_path / "Documentos"), \
+            patch.dict("os.environ", {}, clear=True):
+        assert data_root() == tmp_path / "Documentos" / "DropLogic"
+
+
+def test_default_config_and_library_share_run_identity(tmp_path) -> None:
+    import pytest
+    output_paths = pytest.importorskip("droplogic.output_paths")
+    from backend.config import load_config
+    with patch("backend.output_layout.user_documents_path", return_value=tmp_path), \
+            patch.dict("os.environ", {}, clear=True):
+        config = load_config(str(tmp_path / "absent.toml"), apply_environment=False)
+    assert config.unified_output
+    assert Path(config.runs_dir) == tmp_path / "DropLogic" / "Runs"
+    with patch.object(output_paths, "create_run_id", return_value="library-run-identity"):
+        run = RunRecorder(Path(config.runs_dir), name="Shared run")
+    assert run.run_id == "library-run-identity"
+
+
+def test_old_experiments_stay_in_history_while_new_runs_use_runs_directory(tmp_path) -> None:
+    from backend.config import load_config
+    legacy = tmp_path / "Experiments"
+    legacy.mkdir()
+    with patch.dict("os.environ", {}, clear=True):
+        config = load_config(str(tmp_path / "config.toml"), raw_config={"paths": {"root": str(tmp_path)}})
+    assert Path(config.runs_dir) == tmp_path / "Runs"
+    assert str(legacy) in config.history_runs_dirs
+
+
+def test_launcher_log_directory_uses_the_active_run(tmp_path, capsys) -> None:
+    from backend.config import CockpitConfig
+    from scripts.run_log_directory import main
+    run = RunRecorder(tmp_path / "Runs", name="Active experiment")
+    config = CockpitConfig(runs_dir=str(run.runs_dir))
+    with patch("scripts.run_log_directory.load_config", return_value=config):
+        main()
+    assert Path(capsys.readouterr().out.strip()) == run.run_dir / "logs"
+    assert RunRecorder.remembered_run_id(run.runs_dir) == run.run_id
+
+
+def test_mcp_process_and_harness_share_outputs_across_runs_and_restart(tmp_path) -> None:
+    import pytest
+    output_paths = pytest.importorskip("droplogic.output_paths")
+    from backend.config import CockpitConfig
+    from backend.server import CockpitApp
+    data = tmp_path / "DropLogic"
+    config = CockpitConfig(
+        data_root=str(data), runs_dir=str(data / "Runs"),
+        runtime_dir=str(data / ".runtime"), logs_dir=str(data / ".runtime/logs"),
+        captures_dir=str(data / "Runs"), unified_output=True,
+    )
+    config.researcher = {"enabled": False, "runs_dir": str(data / ".researcher"), "sources": []}
+    app = CockpitApp(config)
+    client = app.mcp
+    client.command = sys.executable
+    client.args = [str(Path(__file__).parent / "fixtures/mcp_output_paths_server.py")]
+    library_root = Path(output_paths.__file__).resolve().parents[1]
+    client.env["PYTHONPATH"] = str(library_root)
+    client.env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for key in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER"):
+        client.env[key] = "dummy"
+    client.env["MPLBACKEND"] = "Agg"
+    first = app.recorder
+    assert client.env["DROPLOGIC_OUTPUT_ROOT"] == str(first.run_dir)
+    assert Path(client.errlog_path).parent == first.run_dir / "logs"
+
+    async def capture(label, recorder):
+        response = await client.call_tool("capture_sample", {"label": label})
+        result = response.get("structuredContent") or json.loads(response["content"][0]["text"])
+        assert Path(result["paths"]["root"]) == recorder.run_dir
+        assert Path(result["capture"]).parent == recorder.run_dir / "captures"
+        log = recorder.run_dir / "logs/droplogic_debug.log"
+        assert label in log.read_text()
+        stderr = recorder.run_dir / "logs/mcp.stderr.log"
+        for _ in range(100):
+            if stderr.is_file() and label in stderr.read_text():
+                break
+            await asyncio.sleep(0.01)
+        assert label in stderr.read_text()
+        return result
+
+    async def exercise():
+        try:
+            await client.start()
+            initial = await capture("run-a", first)
+            second = RunRecorder(first.runs_dir, name="Second run")
+            app._switch_run(second)
+            following = await capture("run-b", second)
+            assert initial["recovery"] == following["recovery"]
+            # Background work retains the run where it started.
+            token = app._run_recorder_context.set(first)
+            try:
+                await capture("run-a-background", first)
+            finally:
+                app._run_recorder_context.reset(token)
+            await client.stop()
+            await client.start()
+            resumed = await capture("run-b-restarted", second)
+            assert resumed["recovery"] == initial["recovery"]
+        finally:
+            await client.stop()
+    asyncio.run(exercise())
 
 
 def test_run_folder_uses_title_and_collision_resistant_id() -> None:

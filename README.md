@@ -45,6 +45,8 @@ GitHub/
   droplogic-harness/
 ```
 
+Install the current DropLogic library in the same Python environment first (`python -m pip install -e '../DropLogic[agent]' websockets httpx`). This supplies the shared run-ID generator and platform-specific Documents-folder discovery.
+
 Then launch the local Harness:
 
 ```powershell
@@ -271,9 +273,11 @@ Transcription events record `load_seconds`, `inference_seconds`, and `elapsed_se
 Runs are stored locally:
 
 ```text
-runs/<run_id>/
+Documents/DropLogic/Runs/<run_id>/
   run.json
   events.jsonl
+  captures/
+  logs/
   artifacts/
 ```
 
@@ -287,7 +291,7 @@ Timeline photo markers and hover previews use saved image records from event res
 
 For `start_melting_curve_capture`, Harness watches the returned capture metadata and records `melting_curve_capture_photo` events as images appear, so those photos can show up in the same timeline preview path.
 
-Run-local artifacts are served from the selected run directory. External capture files are served only when the file was recorded in `events.jsonl` and lives under `DROPLOGIC_CAPTURE_ROOT` or `%USERPROFILE%\Documents\DropLogic\captures`. If capture tools save photos somewhere else, set the capture root before launching Harness:
+Run-local artifacts are served from the selected run directory. Harness and its DropLogic MCP process share this directory, including captures and logs. External capture files are served only when recorded in `events.jsonl` under the configured capture root. Explicit separate locations can be configured for older installations:
 
 ```powershell
 $env:DROPLOGIC_CAPTURE_ROOT="C:\path\to\captures"

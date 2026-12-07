@@ -6,38 +6,42 @@ supported. Discovery order: explicit `--config`/`COCKPIT_CONFIG`, `config.toml`,
 Copy `config.example.toml` for a new installation. Existing installations must
 preserve their model profiles/keys and choose the existing data paths when migrating.
 
-For new installations, set one shared root:
+New installations use the system Documents folder automatically. To choose a different shared root, set:
 
 ```toml
 [paths]
-root = '~/Documents/DropLogic'
+root = '~/LabData/DropLogic'
 ```
 
-`~` expands to the user's home directory on Windows, macOS and Linux. The
-default layout is:
+`~` expands to the user's home directory on Windows, macOS and Linux. Without an explicit root, `platformdirs` resolves the real Documents folder, including Windows redirection and Linux XDG/translated directories. Install DropLogic in the same Python environment as Harness; its dependencies include `platformdirs`. The default layout is:
 
 ```text
 Documents/DropLogic/
-  Experiments/
-    20000101_000000_example_00000000/
+  Runs/
+    20261207T143000Z_melting-curve_a1b2c3d4/
       run.json
       events.jsonl
       captures/                  # images, plans, recordings and exports
-      logs/                      # DropLogic logs for this run
+      logs/                      # DropLogic logs, MCP stderr/lifecycle
       analysis/<session-id>/artifacts/  # completed Researcher deliverables
   .researcher/runs/              # Docker workspaces and task database
-  .runtime/                      # shared state, credentials and service logs
+  Runtime/Harness/               # shared live scene and service state
+  .runtime/                      # shared hardware recovery/Researcher credentials
 ```
 
 The Runs panel accepts an experiment name. Its folder name combines a timestamp,
-a short title and a random suffix, so repeated titles stay unique. The full
+a short title and a random suffix, using DropLogic's run-ID generator when the current library is installed, so repeated titles stay unique. The full
 name and creation time are also stored in `run.json`. Harness events, contexts,
 state and reports live in that run folder. Before each MCP tool call, the
 Harness routes generated captures and logs to the originating run without
 reinitializing BoxMini. Agent turns stay bound to that run even if the operator
-selects another run. Researcher mounts `Experiments` read-only and publishes
+selects another run. Researcher mounts `Runs` read-only and publishes
 finished artifacts back into the originating run; its writable workspace stays
 outside that tree.
+
+Harness passes the active run's `DROPLOGIC_OUTPUT_ROOT`, capture and log directories to its DropLogic child, so the library does not allocate a second default run. MCP stderr follows the run owning each call, including work pinned to an earlier run. Restarting MCP uses the selected run again. Hardware recovery state and the shared live scene stay in stable runtime storage across run changes.
+
+Existing `Experiments` folders remain available in the history catalog; files are not moved.
 
 Older installations can keep separate destinations:
 
@@ -54,7 +58,7 @@ Roots supply subdirectories; optional per-directory keys override them.
 Harness accepts `runs`, `logs`, `runtime`. DropLogic accepts `captures`, `logs`,
 `runtime`. Relative values resolve beside the TOML/JSON file, including individual
 overrides (not relative to `root`). Explicit path-table settings override legacy
-output environment variables. Existing configurations without `[paths].root`
+output environment variables. Existing configurations with explicit separate destinations and no `[paths].root`
 retain their harness runs and DropLogic capture/log/runtime locations. Activating
 the shared root does not move historical runs or import their hardware state;
 back up and migrate those separately. Explicit absolute output filenames can

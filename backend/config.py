@@ -11,7 +11,10 @@ from .output_layout import data_root
 
 HARNESS_ROOT = Path(__file__).resolve().parents[1]
 GITHUB_ROOT = HARNESS_ROOT.parent
-DROPLOGIC_ROOT = Path(os.environ.get("DROPLOGIC_REPO", GITHUB_ROOT / "DropLogic"))
+DROPLOGIC_ROOT = Path(os.environ.get("DROPLOGIC_REPO") or next(
+    (str(path) for path in (GITHUB_ROOT / "DropLogic", GITHUB_ROOT / "droplogic") if path.is_dir()),
+    str(GITHUB_ROOT / "DropLogic"),
+))
 HARNESS_CONTEXT_ROOT = HARNESS_ROOT / "context" / "boxmini"
 
 
@@ -52,7 +55,6 @@ class McpConfig:
     env: dict[str, str] = field(
         default_factory=lambda: {
             "PYTHONPATH": ".",
-            "DROPLOGIC_LOG_DIR": "%LOCALAPPDATA%/DropLogic/logs",
         }
     )
 
@@ -231,11 +233,11 @@ class CockpitConfig:
     host: str = "127.0.0.1"
     port: int = 8787
     data_root: str = field(default_factory=lambda: str(data_root()))
-    unified_output: bool = False
-    runs_dir: str = field(default_factory=lambda: str(data_root() / "Experiments"))
+    unified_output: bool = True
+    runs_dir: str = field(default_factory=lambda: str(data_root() / "Runs"))
     logs_dir: str | None = field(default_factory=lambda: str(data_root() / ".runtime" / "dashboard" / "logs"))
     runtime_dir: str = field(default_factory=lambda: str(data_root() / ".runtime" / "dashboard"))
-    captures_dir: str = field(default_factory=lambda: str(data_root() / "UnassignedCaptures"))
+    captures_dir: str = field(default_factory=lambda: str(data_root() / "Runs"))
     live_frame_interval_seconds: float = 0.33
     live_scene_interval_seconds: float = 0.05
     live_streamer_interval_seconds: float = 0.12
@@ -407,6 +409,9 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
     cfg.config_path = str(config_path.resolve())
     cfg.history_runs_dirs = [str((config_path.parent / Path(expand_path(str(p)))).resolve())
                              for p in raw.get("history_runs_dirs", [])]
+    legacy_runs = Path(cfg.data_root) / "Experiments"
+    if cfg.unified_output and legacy_runs.is_dir() and str(legacy_runs) not in cfg.history_runs_dirs:
+        cfg.history_runs_dirs.append(str(legacy_runs))
     return cfg
 
 
@@ -435,6 +440,9 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         harness = {}
     dashboard = {**legacy_dashboard, **harness}
     droplogic = paths.get("droplogic", {})
+    if shared_root is None and (dashboard or droplogic or cfg.runs_dir != str(shared / "Runs")):
+        # Explicit older configurations continue to use their chosen locations.
+        cfg.unified_output = False
     for name, values, allowed in (
         ("harness", dashboard, {"root", "runs", "logs", "runtime"}),
         ("droplogic", droplogic, {"root", "captures", "logs", "runtime"}),
@@ -442,8 +450,8 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         if not isinstance(values, dict) or set(values) - allowed:
             raise ValueError(f"Invalid paths.{name}; allowed keys: {sorted(allowed)}")
     dash_root = absolute(dashboard["root"]) if dashboard.get("root") else None
-    if shared_root is not None and not dash_root:
-        cfg.runs_dir = str(shared / "Experiments")
+    if cfg.unified_output and not dash_root:
+        cfg.runs_dir = str(shared / "Runs")
         # Keep the operator-facing layout compact and predictable.  Runtime
         # details remain separated by owner, while every destination is still
         # visibly rooted under the one folder shown in Settings.
@@ -459,7 +467,7 @@ def apply_output_paths(cfg: CockpitConfig, paths: dict[str, Any], base: Path) ->
         if value is not None or dash_root:
             setattr(cfg, f"{key}_dir", absolute(value) if value is not None else str(Path(dash_root) / key))
     # Scene producer and consumer must share the very same path.
-    if dashboard.get("runtime") is not None or dash_root or shared_root is not None:
+    if dashboard.get("runtime") is not None or dash_root or cfg.unified_output:
         cfg.mcp.env["DROPLOGIC_HARNESS_SCENE_PATH"] = str(Path(cfg.runtime_dir) / "dashboard_scene.json")
         cfg.mcp.env["DROPLOGIC_DASHBOARD_SCENE_PATH"] = cfg.mcp.env["DROPLOGIC_HARNESS_SCENE_PATH"]
     env_names = {"root": "DROPLOGIC_OUTPUT_ROOT", "captures": "DROPLOGIC_CAPTURE_ROOT",
