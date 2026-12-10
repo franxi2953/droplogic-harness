@@ -27,7 +27,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                 'profiles': [
                     {'id': 'first', 'label': 'First', 'model': 'model-1', 'base_url': 'https://unit.invalid/v1', 'wire_api': 'responses', 'api_key_id': 'shared'},
                     {'id': 'second', 'label': 'Second', 'model': 'model-2', 'base_url': 'https://unit.invalid/v1', 'wire_api': 'chat_completions', 'api_key': 'second-private-key'}]},
-            'protocol_webhook': {'url': 'https://example.invalid/webhooks/protocol-progress', 'secret': 'hook-private-key'},
+            'protocol_webhook': {'url': 'https://hooks.example.invalid/progress', 'secret': 'hook-private-key'},
         }
         self.path.write_text(toml_document(self.raw))
         from backend.server import CockpitApp
@@ -184,6 +184,12 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.sent[-1]['ok'], self.sent[-1])
         self.assertEqual(send.call_args.kwargs['run_id'], 'settings-test')
         self.assertEqual(load_config(str(self.path), apply_environment=False).protocol_webhook.secret, 'hook-private-key')
+
+    def test_webhook_destination_is_pinned_to_operator_config(self):
+        message = self.message('settings_test')
+        message['config']['protocol_webhook']['url'] = 'https://another.example.invalid/progress'
+        with self.assertRaisesRegex(ValueError, 'private configuration'):
+            self.app.settings_candidate(message)
 
     async def test_webhook_automatic_forwarding_is_opt_in_and_categories_are_independent(self):
         config = load_config(str(self.path), apply_environment=False)

@@ -16,9 +16,6 @@ from urllib.parse import urlparse
 from .atomic_state import write_atomic_text
 from .config import HARNESS_ROOT, CockpitConfig, AiProfile, load_config, load_json
 
-WEBHOOK_URL = "https://example.invalid/webhooks/protocol-progress"
-
-
 def secret_key(key: str) -> bool:
     return bool(re.search(r"(^|_)(secret|token|password|api_key|credential)(_|$)", key, re.I)) and not key.endswith(("_env", "_id", "_file", "_tokens", "_enabled"))
 
@@ -167,8 +164,10 @@ def validate_settings(raw: dict, path: Path) -> CockpitConfig:
             if url.scheme not in {"http", "https"} or not url.netloc or url.username or url.password:
                 raise ValueError(f"Invalid API base URL for {p['id']}.")
     hook = raw.get("protocol_webhook", {})
-    if hook.get("url") and hook["url"] != WEBHOOK_URL:
-        raise ValueError(f"The protocol webhook must use {WEBHOOK_URL}.")
+    if hook.get("url"):
+        url = urlparse(hook["url"])
+        if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
+            raise ValueError("The protocol webhook requires an HTTPS URL without embedded credentials.")
     def finite(value):
         if isinstance(value, dict):
             for v in value.values(): finite(v)
@@ -216,6 +215,8 @@ class SettingsMixin:
         if message.get("revision") != revision_for(path, old):
             raise ValueError("Configuration changed since this page loaded. Reload Settings before saving.")
         raw = restore_unchanged_secrets(message.get("config", {}), old)
+        if raw.get("protocol_webhook", {}).get("url", "") != old["protocol_webhook"]["url"]:
+            raise ValueError("Set the webhook destination in the private configuration and restart the Harness.")
         for key in ("external_files_enabled", "ai_config_file", "ai_auth_file"):
             raw.setdefault("ai", {}).pop(key, None)
         # Settings' run catalog records prior roots without moving live files.

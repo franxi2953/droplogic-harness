@@ -20,7 +20,7 @@ async def main():
              'ai':{'enabled':False, 'active_profile':'model', 'api_keys':{'shared':'private-test-key'},
                    'profiles':[{'id':'model','label':'Test model','model':'fixture','base_url':'https://unit.invalid/v1','wire_api':'responses','api_key_id':'shared'}]},
              'researcher':{'enabled':False}, 'speech':{'enabled':False},
-             'protocol_webhook':{'url':'https://example.invalid/webhooks/protocol-progress','secret':'test-hook-secret'}}
+             'protocol_webhook':{'url':'https://hooks.example.invalid/progress','secret':'test-hook-secret'}}
         p.write_text(toml_document(doc))
         app=CockpitApp(load_config(str(p),apply_environment=False))
         async def no_hardware(*args,**kwargs):

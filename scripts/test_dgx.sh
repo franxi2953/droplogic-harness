@@ -12,7 +12,7 @@ Ejemplos:
   ./scripts/test_dgx.sh 'Di exactamente: RESPONSES_OK' low hidden
 
 La API key se lee de DGX_GATEWAY_API_KEY o se pide sin mostrarla.
-DGX_GATEWAY_URL permite cambiar la URL base (sin /v1).
+Define DGX_GATEWAY_URL con la URL base de tu gateway (sin /v1).
 HELP
     exit 0
 fi
@@ -25,7 +25,7 @@ fi
 prompt="${1:-Di exactamente: RESPONSES_OK}"
 effort="${2:-low}"
 visibility="${3:-summary}"
-base_url="${DGX_GATEWAY_URL:-https://ml.daicochiti.xyz}"
+base_url="${DGX_GATEWAY_URL:?Define DGX_GATEWAY_URL antes de continuar}"
 
 case "$effort" in
     none|low|medium|high) ;;
