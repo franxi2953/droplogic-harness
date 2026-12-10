@@ -53,3 +53,7 @@ output/
 /docs/openrouter-sol-cache-probe-*
 /docs/output-paths-validation-*
 /docs/timeline-last-frame-cursor-*.patch
+
+# Local documentation environment and generated site
+/.venv-docs/
+/site/

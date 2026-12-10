@@ -41,6 +41,21 @@ The run's `events.jsonl` records tool calls and results. The same run directory 
 - Navigate the timeline and conversations, or analyze a completed run in Docker. [Navigation](docs/harness-navigation.md) · [Results Analysis](docs/results-analysis.md)
 - Inspect how model context is built, budgeted and transferred. [Context contract](docs/model-context-contract.md) · [Context budget](docs/model-context-budget.md) · [Model handoff](docs/context-import-and-model-handoff.md)
 
+## Documentation site
+
+The [documentation home](docs/index.md) links the setup, visual guides, model context and run analysis references. Preview the MkDocs Material site independently of the dashboard:
+
+```bash
+python3 -m venv .venv-docs
+source .venv-docs/bin/activate
+python -m pip install -r requirements-docs.txt
+python -m mkdocs serve
+```
+
+Open <http://127.0.0.1:8000>. In Windows PowerShell, create the environment with `py -3.13 -m venv .venv-docs`, then use `.\.venv-docs\Scripts\python.exe` for the pip and MkDocs commands. Run `python -m mkdocs build --strict --site-dir /tmp/harness-docs-preview` for a static build outside the repository; on Windows, use `--site-dir "$env:TEMP/harness-docs-preview"`.
+
+The **Documentation** GitHub Actions workflow runs only from **Run workflow**. Its default builds and checks the site without deploying. After configuring GitHub Pages to use **GitHub Actions**, a maintainer can explicitly select **Publish to GitHub Pages** in a manual run. Deployment uses the `github-pages` environment and its configured protection rules. No push or pull request triggers deployment.
+
 Contributions use synthetic fixtures. Before sharing an issue, patch or release, check it for local paths, credentials and experiment data. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Preparing a release](docs/publication.md)
 
 Released under the [MIT License](LICENSE).
