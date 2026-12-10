@@ -42,3 +42,20 @@ def test_scans_binary_blobs(tmp_path):
     result = scan(tmp_path)
     assert result.returncode == 1
     assert "asset.bin':1: provider token" in result.stdout
+
+
+def test_run_id_finding_is_redacted_and_synthetic_examples_pass(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    # Construct the sample in memory so the test source can itself be scanned.
+    prefix = "20000101_" + "000000_"
+    path = tmp_path / "examples.txt"
+    path.write_text(prefix + "00000000\n" + prefix + "example-long-path_00000000\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    assert scan(tmp_path).returncode == 0
+    with path.open("a") as examples:
+        examples.write(prefix + "abcdef12\n" + prefix + "model-example_abcdef12\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    result = scan(tmp_path)
+    assert result.returncode == 1
+    assert result.stdout.count("possible captured run ID") == 2
+    assert "abcdef12" not in result.stdout + result.stderr

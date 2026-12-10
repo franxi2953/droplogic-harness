@@ -12,14 +12,16 @@ ARTIFACT = re.compile(
     r"|(?:^|/)(?:config\.toml|[^/]*\.local\.(?:json|toml)|\.env(?:\.[^/]+)?|id_(?:rsa|ed25519)|credentials\.json)$"
     r"|\.(?:settings-backup|p12|pfx|key|pem)$", re.I
 )
-CREDENTIALS = {
+PATTERNS = {
+    # A zero suffix is reserved for synthetic run examples.
+    "possible captured run ID": rb"\b[0-9]{8}_[0-9]{6}_(?:[A-Za-z0-9-]+_)?(?!00000000\b)[a-fA-F0-9]{8}\b",
     "private key": rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
     "provider token": rb"\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{23,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9-]{20,})",
     "cloud access key": rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     "embedded URL credentials": rb"https?://[^\s/:@]+:[^\s/@]+@[\w.-]+",
     "literal credential": rb"""(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|client[_-]?secret|secret)["']?\s*[:=]\s*["'](?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[a-z])[A-Za-z0-9_+/=-]{24,}["']""",
 }
-RULES = {name: re.compile(pattern) for name, pattern in CREDENTIALS.items()}
+RULES = {name: re.compile(pattern) for name, pattern in PATTERNS.items()}
 
 
 def git(*args):

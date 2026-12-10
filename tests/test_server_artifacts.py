@@ -15,7 +15,7 @@ class RunArtifactPathTests(unittest.TestCase):
     def test_full_generated_run_id_resolves_stack_without_truncation(self):
         with tempfile.TemporaryDirectory() as temp:
             runs = Path(temp)
-            run_id = "20000101_000000_example_00000000"
+            run_id = "20000101_000000_example-long-generated-artifact-path-for-regression-fixture_00000000"
             artifact = runs / run_id / "artifacts/model_context/rounds/round.stack.json"
             artifact.parent.mkdir(parents=True)
             artifact.write_text("{}")

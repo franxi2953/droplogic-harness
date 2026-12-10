@@ -91,7 +91,7 @@ Creates an analysis conversation:
 
 ```json
 {
-  "run_id": "20000101_000000_example_00000000",
+  "run_id": "20000101_000000_00000000",
   "title": "Melting curve analysis"
 }
 ```
@@ -101,7 +101,7 @@ Response:
 ```json
 {
   "session_id": "generated-session-id",
-  "run_id": "20000101_000000_example_00000000"
+  "run_id": "20000101_000000_00000000"
 }
 ```
 
