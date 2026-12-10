@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import unicodedata
 import uuid
@@ -17,6 +18,7 @@ TEMPERATURE_HISTORY_MAX_BYTES = 50 * 1024 * 1024
 TEMPERATURE_HISTORY_TARGET_BYTES = 46 * 1024 * 1024
 TEMPERATURE_HISTORY_DISPLAY_MAX_SAMPLES = 60000
 _RUN_SUMMARY_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+_RUN_LIST_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 
 
 def _is_windows_sharing_lock(exc: OSError) -> bool:
@@ -467,7 +469,30 @@ class RunRecorder:
         path = self.context_checkpoint_path(run_id)
         path.write_text(json.dumps(checkpoint, indent=2, ensure_ascii=True, default=str), encoding="utf-8")
 
-    def list_runs(self) -> list[dict[str, Any]]:
+    def list_runs(self, *, cached: bool = False) -> list[dict[str, Any]]:
+        if not cached:
+            return self._scan_runs()
+        # Status requests share a short-lived catalog. Only one worker may
+        # refresh it; concurrent clients use the last completed snapshot.
+        # Do not resolve roots here: Windows path resolution itself can block.
+        key = tuple(str(root) for root in self.catalog_roots)
+        entry = _RUN_LIST_CACHE.setdefault(key, {"rows": [], "updated": 0.0,
+                                                  "lock": threading.Lock()})
+        def snapshot():
+            return [{**row, "active": row["run_id"] == self.run_id} for row in entry["rows"]]
+        if time.monotonic() - entry["updated"] < 5.0:
+            return snapshot()
+        if not entry["lock"].acquire(blocking=False):
+            return snapshot()
+        try:
+            if time.monotonic() - entry["updated"] >= 5.0:
+                entry["rows"] = self._scan_runs()
+                entry["updated"] = time.monotonic()
+            return snapshot()
+        finally:
+            entry["lock"].release()
+
+    def _scan_runs(self) -> list[dict[str, Any]]:
         runs = []
         directories = {path.name: path for root in reversed(self.catalog_roots)
                        if root.is_dir() for path in root.iterdir() if self._looks_like_run_dir(path)}

@@ -5,6 +5,7 @@ import asyncio
 import base64
 import contextvars
 import hashlib
+import heapq
 import http.server
 import http.client
 import json
@@ -39,12 +40,15 @@ if __package__ in {None, ""}:
         GOAL_USER_INPUT_TOOL,
         PROTOCOL_NOTIFY_TOOL,
         VISUALIZER_CAPTURE_TOOL,
+        SEND_IMAGE_TOOL,
+        LIST_IMAGES_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
         goal_user_input_tool,
         protocol_notify_tool,
         visualizer_capture_tool,
+        chat_image_tools,
         filter_agent_tools,
         annotate_tool_catalog,
         parse_optional_float,
@@ -73,6 +77,7 @@ if __package__ in {None, ""}:
     from backend.output_layout import run_capture_dir, run_log_dir
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.webhook import ProtocolWebhook
+    from backend.telegram_bridge import TelegramBridge
     from backend.reporting import generate_run_report
     from backend.settings import SettingsMixin
     from backend.researcher import ResearcherBridge, tools as researcher_tools
@@ -100,12 +105,15 @@ else:
         GOAL_USER_INPUT_TOOL,
         PROTOCOL_NOTIFY_TOOL,
         VISUALIZER_CAPTURE_TOOL,
+        SEND_IMAGE_TOOL,
+        LIST_IMAGES_TOOL,
         REPORT_GENERATE_TOOL,
         report_tools,
         dashboard_event_wakeup_tools,
         goal_user_input_tool,
         protocol_notify_tool,
         visualizer_capture_tool,
+        chat_image_tools,
         filter_agent_tools,
         annotate_tool_catalog,
         parse_optional_float,
@@ -135,6 +143,7 @@ else:
     from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .webhook import ProtocolWebhook
+    from .telegram_bridge import TelegramBridge
     from .reporting import generate_run_report
     from .settings import SettingsMixin
     from .researcher import ResearcherBridge, tools as researcher_tools
@@ -170,6 +179,7 @@ MCP_STATEFUL_EXECUTION_TOOLS = {
     "execution_wait_status",
     "resume_plan",
     "start_plan",
+    "replay_plan_from_frame",
 }
 MCP_HEALTH_GUARDED_TOOLS = {
     "calibration_stage_jog",
@@ -185,6 +195,7 @@ MCP_HEALTH_GUARDED_TOOLS = {
     "execution_wait_status",
     "move_stage",
     "resume_plan",
+    "replay_plan_from_frame",
     "set_execution_view_mode",
     "set_light_state",
     "set_matrix_cells",
@@ -399,7 +410,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self.recorder = RunRecorder.open_latest_or_create(runs_dir)
         self._settings_run_roots = tuple(dict.fromkeys([runs_dir, *map(Path, config.history_runs_dirs)]))
         self.recorder.catalog_roots = self._settings_run_roots
-        self.long_term_memory = LongTermMemoryStore(runs_dir)
+        self._long_term_memory_stores: dict[str, LongTermMemoryStore] = {}
+        self._long_term_memory_store_lock = threading.Lock()
+        self.long_term_memory = self._memory_store_for(self.recorder)
         self.researcher = ResearcherBridge(config, runs_dir)
         self.ai = AiProvider(config.ai)
         self.protocol_webhook = ProtocolWebhook(
@@ -415,6 +428,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 HARNESS_ROOT,
             ),
         )
+        self.telegram = TelegramBridge(
+            config.telegram, Path(config.runtime_dir), self.handle_telegram_message,
+            self.handle_telegram_callback,
+        )
+        self._telegram_running = False
         self._webhook_handoff_tasks: dict[str, asyncio.Task[Any]] = {}
         mcp_env = dict(config.mcp.env)
         if config.unified_output:
@@ -490,6 +508,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         # A scoped agent keeps its immutable recorder through the getter.
         self._selected_recorder = recorder
 
+    def _memory_store_for(self, recorder: RunRecorder | None = None) -> LongTermMemoryStore:
+        """Return the scratchpad isolated to the selected Harness run."""
+        target = recorder or self.recorder
+        run_dir = str(Path(target.run_dir).resolve())
+        with self._long_term_memory_store_lock:
+            store = self._long_term_memory_stores.get(run_dir)
+            if store is None:
+                store = LongTermMemoryStore(Path(run_dir))
+                self._long_term_memory_stores[run_dir] = store
+            return store
+
     @staticmethod
     def should_background_temperature_hold(arguments: dict[str, Any]) -> bool:
         hold_seconds = parse_optional_float(arguments.get("hold_seconds")) or 0.0
@@ -536,7 +565,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def dashboard_user_tool_timeout_seconds(tool: str, arguments: dict[str, Any]) -> float:
         tool = str(tool or "")
         if tool in {"load_system", "restart_system"}:
-            return 300.0
+            return 900.0
         if tool in {"close_system", "capture_droplet_images", "measure_droplet_volumes", "verify_droplets"}:
             return 120.0
         if tool in {
@@ -591,7 +620,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "active_run_id": self._selected_recorder.run_id,
             "active_run_busy": self.run_switch_blocker() is not None,
             "read_only": recorder.run_id != self._selected_recorder.run_id,
-            **({"runs": recorder.list_runs(),
+            **({"runs": recorder.list_runs(cached=True),
                 "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder)} if include_history else {}),
             "now": self.now,
             "calibration": self.calibration.state() if self.calibration else {"active": False},
@@ -636,17 +665,20 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 if not isinstance(item, dict)
                 or item.get("run_id") in {None, recorder.run_id}
             ),
+            "agent_queue": [
+                {"prompt": item["prompt"]}
+                for item in self._agent_queue
+                if isinstance(item, dict)
+                and item.get("run_id") in {None, recorder.run_id}
+                and isinstance(item.get("prompt"), str)
+            ],
             "event_wakeups": self.active_event_wakeup_summaries(),
             "context_capture": {
                 "enabled": self.context_capture_enabled,
                 "default_enabled": True,
                 "artifact_directory": "artifacts/model_context/rounds",
             },
-            "long_term_memory": (
-                self.long_term_memory.status()
-                if getattr(self, "long_term_memory", None) is not None
-                else {"available": False, "notes": []}
-            ),
+            "long_term_memory": self._memory_store_for(recorder).status(),
             "live": {
                 "has_runtime": bool(self.live.get("runtime")),
                 "has_state": bool(self.live.get("state")),
@@ -697,7 +729,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             reason="auto_start_for_tool",
             tool=tool,
         )
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
         return True
 
     @staticmethod
@@ -906,7 +938,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "total_chars": sum(item["chars"] for item in loaded),
             "sent_chars": sum(int(item.get("sent_chars") or item["chars"]) for item in loaded),
         }
-        memory_text, memory_metadata = self.long_term_memory.context_text()
+        memory_text, memory_metadata = self._memory_store_for().context_text()
         sections.append(memory_text)
         metadata["long_term_memory"] = memory_metadata
         metadata["total_chars"] += int(memory_metadata.get("sent_chars") or len(memory_text))
@@ -1216,6 +1248,425 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             webhook_task = asyncio.create_task(self.notify_protocol_webhook(recorder, event))
             self._dashboard_tasks.add(webhook_task)
             webhook_task.add_done_callback(self._dashboard_tasks.discard)
+        is_handoff = (
+            event.get("type") == "dashboard_tool_result"
+            and event.get("tool") == GOAL_USER_INPUT_TOOL
+            and isinstance(event.get("result"), dict)
+            and event["result"].get("handoff") is True
+            and event["result"].get("ok") is True
+        )
+        if self.telegram.enabled and (event.get("type") == "agent_response" or is_handoff):
+            telegram_task = asyncio.create_task(self.notify_telegram(recorder, event))
+            self._dashboard_tasks.add(telegram_task)
+            telegram_task.add_done_callback(self._dashboard_tasks.discard)
+
+    async def notify_telegram(self, recorder: RunRecorder, event: dict[str, Any]) -> None:
+        if event.get("hidden") and event.get("type") != "agent_response":
+            return
+        try:
+            if event.get("type") == "dashboard_tool_result":
+                result = event["result"]
+                options = result.get("options") or []
+                option_lines = "\n".join(f"{index}. {item}" for index, item in enumerate(options, 1))
+                await self.telegram.send_formatted(
+                    "Input required", recorder.run_id,
+                    "Reply to this message to continue.",
+                    fields=(("Question", str(result.get("question") or "")),
+                            ("Reason", str(result.get("reason") or "")),
+                            ("Options", option_lines)),
+                    force_reply=True,
+                )
+            else:
+                text = str(event.get("text") or event.get("error") or "").strip()
+                if text:
+                    title = "Error" if event.get("level") == "error" else "Agent response"
+                    await self.telegram.send_formatted(title, recorder.run_id, text)
+        except Exception:
+            self.telegram.last_error = "Telegram delivery failed. Check the bot connection in Settings."
+
+    async def send_protocol_notification(
+        self, recorder: RunRecorder, *, status: str, step: int | str,
+        total_steps: int | str, detail: str, snapshot_path: str | None,
+    ) -> dict[str, Any]:
+        webhook_delivery: dict[str, Any] = {"ok": False, "enabled": False}
+        telegram_delivery: dict[str, Any] = {"ok": False, "enabled": False}
+        if self.protocol_webhook.enabled:
+            try:
+                payload = self.protocol_webhook.build_payload(
+                    protocol=self._protocol_name_from_events(recorder.events_for_run(recorder.run_id)),
+                    run_id=recorder.run_id, status=status, step=step,
+                    total_steps=total_steps, detail=detail, snapshot_path=snapshot_path,
+                )
+                webhook_delivery = await asyncio.to_thread(self.protocol_webhook._post_sync, payload)
+                webhook_delivery = {key: value for key, value in webhook_delivery.items()
+                                    if key != "response_body"}
+            except (OSError, ValueError) as exc:
+                webhook_delivery = {"ok": False, "enabled": True, "error": str(exc)}
+        if self.telegram.enabled:
+            labels = {
+                "running": "Running", "success": "Completed", "error": "Error",
+                "blocked": "Blocked", "paused": "Paused", "cancelled": "Cancelled",
+            }
+            try:
+                await self.telegram.send_formatted(
+                    "Protocol status", recorder.run_id, detail,
+                    fields=(("Status", labels.get(status, status)),
+                            ("Step", f"{step}/{total_steps}")),
+                )
+                telegram_delivery = {"ok": True, "enabled": True}
+            except Exception:
+                telegram_delivery = {"ok": False, "enabled": True,
+                                     "error": "Telegram delivery failed. Check the bot connection in Settings."}
+        success = bool(webhook_delivery.get("ok") or telegram_delivery.get("ok"))
+        result = {"ok": success, "status": status,
+                  "delivery": webhook_delivery, "telegram_delivery": telegram_delivery}
+        if not success:
+            result["error"] = "No notification channel accepted the update. Check Notifications in Settings."
+        return result
+
+    async def handle_telegram_message(self, text: str, reply_run_id: str | None) -> str | None:
+        run_id = self.recorder.run_id
+        if reply_run_id and reply_run_id != run_id:
+            await self.telegram.send_formatted(
+                "Previous run", run_id,
+                "This reply belongs to another run. Send a new message to reach the active run.")
+            return None
+        text = text.strip()
+        parts = text.split(None, 1)
+        command = parts[0] if parts else ""
+        argument = parts[1] if len(parts) > 1 else ""
+        command = command.split("@", 1)[0].lower() if command.startswith("/") else ""
+        if command in {"/start", "/help"}:
+            await self.telegram.send_formatted(
+                "Commands", run_id,
+                "/status - Run status and matrix image\n"
+                "/matrix - Current matrix image\n"
+                "/runs - Five recent runs\n"
+                "/model - View and change the agent model\n"
+                "/goal [objective] - View or set the active run goal\n"
+                "/new [name] - Create a run when the system is idle\n\n"
+                "Messages and replies to requests go to the agent in the active run.")
+            return None
+        if command == "/status":
+            await self.telegram.send_formatted("Status", run_id, self.telegram_status_text())
+            await self.send_telegram_matrix(report_unavailable=True)
+            return None
+        if command == "/matrix":
+            await self.send_telegram_matrix(report_unavailable=True)
+            return None
+        if command == "/runs":
+            runs = self.recorder.list_runs()[:5]
+            lines = [f"{'*' if item['run_id'] == run_id else '-'} {item.get('name') or 'Unnamed'}"
+                     for item in runs]
+            await self.telegram.send_formatted(
+                "Recent runs", run_id, "\n".join(lines) or "No runs recorded yet.")
+            return None
+        if command == "/model":
+            await self.send_telegram_model_menu()
+            return None
+        if command == "/goal":
+            objective = argument.strip()
+            if not objective:
+                goal = self.goal_status()
+                current = str(goal.get("objective") or "").strip()
+                await self.telegram.send_formatted(
+                    "Goal", run_id,
+                    f"Status: {str(goal.get('status') or 'none').title()}\n"
+                    f"Objective: {current or 'No goal is set.'}\n\n"
+                    "Use /goal <objective> to set a goal and start the agent.",
+                )
+                return None
+            updating = bool(self.goal_status().get("objective"))
+            queued = self._agent_task is not None and not self._agent_task.done()
+            try:
+                await self.handle_message(None, {
+                    "type": "goal_set", "run_id": run_id,
+                    "objective": objective, "start_agent": False,
+                })
+            except (ValueError, RuntimeError) as exc:
+                await self.telegram.send_formatted("Goal not set", run_id, str(exc))
+                return None
+            await self.queue_agent_prompt(None, objective, requested_run_id=run_id)
+            await self.telegram.send_formatted(
+                "Goal updated" if updating else "Goal set",
+                run_id, objective,
+                fields=(("Agent", "Queued after the current turn" if queued else "Started"),),
+            )
+            return None
+        if command == "/new":
+            try:
+                await self.create_dashboard_run(argument.strip() or "BoxMini experiment")
+            except RuntimeError as exc:
+                await self.telegram.send_formatted("Run busy", run_id, str(exc))
+            else:
+                try:
+                    await self.telegram.send_formatted(
+                        "Run created", self.recorder.run_id,
+                        f"Name: {self.recorder.read_metadata().get('name', 'BoxMini experiment')}\n"
+                        "You can now send messages to this run.")
+                except Exception:
+                    self.telegram.last_error = "Telegram acknowledgement failed after creating the run."
+            return None
+        if command:
+            await self.telegram.send_formatted(
+                "Unknown command", run_id, "Use /help to see the available commands.")
+            return None
+        if not text:
+            return None
+        queued = self._agent_task is not None and not self._agent_task.done()
+        await self.queue_agent_prompt(None, text, requested_run_id=run_id)
+        try:
+            await self.telegram.send_formatted(
+                "Message queued" if queued else "Message sent", run_id,
+                "The agent will receive it after its current turn." if queued else "The agent received your message.")
+        except Exception:
+            self.telegram.last_error = "Telegram acknowledgement failed after queueing the message."
+        return None
+
+    @staticmethod
+    def telegram_profile_key(profile_id: str) -> str:
+        return hashlib.sha256(profile_id.encode("utf-8")).hexdigest()[:16]
+
+    async def send_telegram_model_menu(self, *, page: int | None = None,
+                                       message_id: int | None = None) -> None:
+        status = self.ai.status()
+        profiles = status.get("profiles") or []
+        active = status.get("active_profile") or ""
+        if page is None:
+            page = next((index // 8 for index, item in enumerate(profiles)
+                         if item.get("id") == active), 0)
+        page_count = max(1, (len(profiles) + 7) // 8)
+        page = max(0, min(page, page_count - 1))
+        keyboard = []
+        for item in profiles[page * 8:(page + 1) * 8]:
+            profile_id = str(item.get("id") or "")
+            label = str(item.get("label") or item.get("model") or profile_id)
+            if item.get("reasoning_effort") and item["reasoning_effort"].lower() not in label.lower():
+                label += f" · {item['reasoning_effort']}"
+            prefix = "✓ " if profile_id == active else "· " if item.get("configured") is False else ""
+            if item.get("configured") is False:
+                label += " (not configured)"
+            keyboard.append([{"text": (prefix + label)[:64],
+                              "callback_data": f"m:s:{self.telegram_profile_key(profile_id)}"}])
+        navigation = []
+        if page > 0:
+            navigation.append({"text": "‹ Previous", "callback_data": f"m:p:{page - 1}"})
+        if page + 1 < page_count:
+            navigation.append({"text": "Next ›", "callback_data": f"m:p:{page + 1}"})
+        if navigation:
+            keyboard.append(navigation)
+        selected = next((item for item in profiles if item.get("id") == active), {})
+        current = str(selected.get("label") or selected.get("model") or active or "None")
+        body = f"Active: {current}\nPage {page + 1}/{page_count}"
+        if self.run_switch_blocker():
+            body += "\nModel changes are unavailable while the run is busy."
+        await self.telegram.send_menu("Models", self.recorder.run_id, body, keyboard,
+                                      message_id=message_id)
+
+    async def handle_telegram_callback(self, data: str, menu_run_id: str | None,
+                                       message_id: int | None) -> str:
+        if not menu_run_id or menu_run_id != self.recorder.run_id:
+            return "This menu belongs to another run. Send /model again."
+        if data.startswith("m:p:"):
+            try:
+                page = int(data[4:])
+            except ValueError:
+                return "Invalid menu."
+            await self.send_telegram_model_menu(page=page, message_id=message_id)
+            return ""
+        if not data.startswith("m:s:"):
+            return "Invalid selection."
+        key = data[4:]
+        profiles = self.ai.status().get("profiles") or []
+        profile = next((item for item in profiles
+                        if self.telegram_profile_key(str(item.get("id") or "")) == key), None)
+        if profile is None:
+            return "That model is no longer available. Send /model again."
+        if profile.get("configured") is False:
+            return "That model is not configured."
+        if profile.get("id") == self.ai.status().get("active_profile"):
+            return "That model is already active."
+        try:
+            await self.select_dashboard_ai_profile(str(profile["id"]))
+        except (RuntimeError, ValueError):
+            return "The model cannot be changed now. Check the run and try again."
+        try:
+            await self.send_telegram_model_menu(message_id=message_id)
+        except Exception:
+            self.telegram.last_error = "Telegram model menu could not refresh after selection."
+        return f"Active model: {profile.get('label') or profile['id']}"
+
+    def telegram_status_text(self) -> str:
+        recorder = self.recorder
+        goal = self.goal_status(run_id=recorder.run_id, recorder=recorder)
+        live = self.live if isinstance(self.live, dict) else {}
+        scene = live.get("scene") if isinstance(live.get("scene"), dict) else {}
+        runtime = live.get("runtime") if isinstance(live.get("runtime"), dict) else {}
+        executor = scene.get("executor") or runtime.get("executor") or {}
+        planning = scene.get("planning_job") or runtime.get("planning_job") or {}
+        if executor.get("is_executing"):
+            plan = "Executing"
+        elif planning.get("running"):
+            plan = "Planning"
+        else:
+            plan = "Idle"
+        objective = next((line.strip() for line in str(goal.get("objective") or "").splitlines()
+                          if line.strip()), "No active goal")
+        if len(objective) > 140:
+            objective = objective[:137] + "..."
+        goal_state = {"active": "Active", "paused": "Paused",
+                      "complete": "Completed", "none": "No goal"}.get(
+                          goal["status"], str(goal["status"]))
+        return (
+            f"Run: {recorder.read_metadata().get('name') or 'BoxMini experiment'}\n"
+            f"Agent: {'Working' if goal['agent_busy'] else 'Idle'}"
+            f" | Queue: {len(self._agent_queue)}\n"
+            f"Goal: {goal_state} - {objective}\n"
+            f"Hardware: {'Connected' if self.mcp.running else 'Disconnected'}"
+            f" | Plan: {plan}"
+        )
+
+    async def send_telegram_matrix(self, *, report_unavailable: bool) -> None:
+        run_id = self.recorder.run_id
+        if not self.mcp.running:
+            if report_unavailable:
+                await self.telegram.send_formatted("Matrix", run_id, "The MCP is not connected.")
+            return
+        try:
+            from backend.matrix_telegram_image import render_matrix_scene
+
+            scene = await self.safe_dashboard_scene(
+                prefer_file=True, runtime=(self.live or {}).get("runtime"),
+            )
+            image = await asyncio.to_thread(render_matrix_scene, scene)
+            await self.telegram.send_photo(
+                run_id, image, title="Matrix visualizer", mime_type="image/png",
+            )
+        except Exception:
+            if report_unavailable:
+                await self.telegram.send_formatted(
+                    "Matrix", run_id, "The matrix image is currently unavailable.")
+
+    async def list_chat_images(self, recorder: RunRecorder) -> dict[str, Any]:
+        paths: list[str] = []
+        for folder in ("visualizers", "chat_images"):
+            root = recorder.run_dir / "artifacts" / folder
+            if root.is_dir():
+                paths.extend(str(path.relative_to(recorder.run_dir)).replace("\\", "/")
+                             for path in sorted(root.iterdir(), key=lambda item: item.stat().st_mtime)
+                             if path.is_file())
+
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                path = value.get("path") or value.get("absolute_path")
+                if isinstance(path, str):
+                    paths.append(path)
+                for key in ("image_artifacts", "artifact", "captures", "capture", "result"):
+                    if key in value:
+                        collect(value[key])
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        events = await asyncio.to_thread(recorder.events_for_run, recorder.run_id, 1000)
+        for event in events:
+            if event.get("type") in {"mcp_tool_result", "dashboard_tool_result", "melting_curve_capture_photo", "agent_image"}:
+                collect(event.get("result") or event.get("capture") or event)
+        captures_root = recorder.run_dir / "captures"
+        if captures_root.is_dir():
+            recent_captures = heapq.nlargest(
+                30,
+                (path for path in captures_root.rglob("*")
+                 if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}),
+                key=lambda path: path.stat().st_mtime,
+            )
+            paths.extend(str(path.relative_to(recorder.run_dir)).replace("\\", "/")
+                         for path in recent_captures)
+        images = []
+        seen = set()
+        for path in reversed(paths):
+            if path in seen or Path(path).suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                continue
+            seen.add(path)
+            try:
+                resolved = resolve_run_artifact_path(
+                    recorder.runs_dir, recorder.run_id, path,
+                    captures_dir=self.config.captures_dir,
+                )
+            except ValueError:
+                continue
+            stat = resolved.stat()
+            images.append({"path": path, "name": resolved.name, "bytes": stat.st_size,
+                           "modified_at": stat.st_mtime})
+        images.sort(key=lambda item: item["modified_at"], reverse=True)
+        images = images[:30]
+        return {"ok": True, "images": images}
+
+    async def send_chat_image(self, recorder: RunRecorder, arguments: dict[str, Any]) -> dict[str, Any]:
+        source = str(arguments.get("source") or "").lower()
+        caption = str(arguments.get("caption") or "").strip()[:700] or source.title()
+        if source in {"matrix", "streamer"}:
+            frame = await self.safe_frame(
+                source, "snapshot" if source == "matrix" else "processed",
+                max_width=1280, max_height=960, image_quality=82,
+            )
+            encoded = frame.get("base64") if isinstance(frame, dict) else None
+            if not encoded:
+                raise ValueError(f"No {source} image is currently available.")
+            try:
+                image = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise ValueError("The visualizer returned invalid image data.") from exc
+            suffix = ".jpg"
+        elif source == "artifact":
+            requested = str(arguments.get("artifact_path") or "").strip()
+            if not requested:
+                raise ValueError("artifact_path is required for a saved image.")
+            listed = await self.list_chat_images(recorder)
+            if requested not in {item["path"] for item in listed["images"]}:
+                raise ValueError("Image is not in this run's recorded image catalog.")
+            path = resolve_run_artifact_path(
+                recorder.runs_dir, recorder.run_id, requested,
+                captures_dir=self.config.captures_dir,
+            )
+            if path.stat().st_size > 10_000_000:
+                raise ValueError("The image exceeds Telegram's 10 MB photo limit.")
+            image = await asyncio.to_thread(path.read_bytes)
+            suffix = path.suffix.lower()
+        else:
+            raise ValueError("source must be matrix, streamer, or artifact.")
+        mime_type = (
+            "image/png" if image.startswith(b"\x89PNG\r\n\x1a\n") else
+            "image/jpeg" if image.startswith(b"\xff\xd8\xff") else ""
+        )
+        if not mime_type or suffix not in {".jpg", ".jpeg", ".png"}:
+            raise ValueError("Only PNG and JPEG image artifacts can be sent.")
+        if not image or len(image) > 10_000_000:
+            raise ValueError("The image exceeds Telegram's 10 MB photo limit.")
+        folder = recorder.run_dir / "artifacts" / "chat_images"
+        folder.mkdir(parents=True, exist_ok=True)
+        relative = Path("artifacts") / "chat_images" / f"{time.time_ns()}_{source}{'.png' if mime_type == 'image/png' else '.jpg'}"
+        await asyncio.to_thread((recorder.run_dir / relative).write_bytes, image)
+        artifact_path = relative.as_posix()
+        delivered = False
+        error = ""
+        if self.telegram.enabled:
+            try:
+                await self.telegram.send_photo(
+                    recorder.run_id, image, caption=caption, mime_type=mime_type,
+                    title="Result image" if source == "artifact" else f"{source.title()} image",
+                )
+                delivered = True
+            except Exception:
+                error = "Telegram could not deliver the image. Check the bot connection in Settings."
+        else:
+            error = "Telegram is not configured. The image was added to the dashboard conversation."
+        await self.record_for_run(
+            recorder.run_id, "agent_image", path=artifact_path, caption=caption,
+            source=source, mime_type=mime_type, telegram_delivered=delivered,
+        )
+        return {"ok": delivered, "path": artifact_path,
+                "telegram_delivered": delivered, **({"error": error} if error else {})}
 
     @staticmethod
     def _protocol_name_from_events(events: list[dict[str, Any]], fallback: str = "DropLogic protocol") -> str:
@@ -1420,6 +1871,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     def _switch_run(self, recorder: Any) -> None:
         """Switch the active run without discarding other live subscriptions."""
         self.recorder = recorder
+        self.long_term_memory = self._memory_store_for(recorder)
         recorder.catalog_roots = getattr(self, "_settings_run_roots", (recorder.runs_dir,))
         if getattr(getattr(self, "config", None), "unified_output", False):
             self.mcp.env["DROPLOGIC_CAPTURE_ROOT"] = str(run_capture_dir(recorder.runs_dir, recorder.run_id))
@@ -1792,9 +2244,17 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         events: list[dict[str, Any]],
         listen_since_t: float,
     ) -> dict[str, Any] | None:
+        # An explicit operation ID uniquely identifies its terminal result,
+        # even if it finished before the current turn. Other event waits keep
+        # their turn boundary so old state changes cannot satisfy a new wait.
+        operation_id = (subscription.get("filter") or {}).get("operation_id")
+        terminal_types = self.operation_terminal_event_types() if operation_id else set()
         for event in reversed(events):
             if self._event_time_value(event) < listen_since_t:
-                break
+                if not operation_id:
+                    break
+                if event.get("type") not in terminal_types:
+                    continue
             if self._event_wakeup_matches(subscription, event):
                 return event
         return None
@@ -1851,9 +2311,27 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         filters = dict(filters)
         conditions = arguments.get("conditions") or []
         watch = arguments.get("watch")
+        # Named events and sampled state observations are distinct contracts.
+        # Never silently add a predicate to an operation's one terminal event.
+        state_watch = event_types == ["state_changed"]
+        if (watch is not None or conditions) and not state_watch:
+            return {
+                "ok": False, "isError": True, "armed": False,
+                "error_code": "invalid_event_wait_mode",
+                "error": (
+                    "watch and conditions are supported only with event_types=['state_changed']. "
+                    "For a named completion event, omit watch and conditions and use the operation's exact filter. "
+                    "No wait was armed; correct the request and continue in this turn."
+                ),
+            }
         watch_error = validate_watch(watch, conditions)
         if watch_error:
             return {"ok": False, "isError": True, "error": watch_error}
+        events_for_run = getattr(self.recorder, "events_for_run", None)
+        run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
+        operation_error = self.event_wait_operation_error(filters, run_events)
+        if operation_error is not None:
+            return operation_error
         timeout_seconds = parse_optional_float(arguments.get("timeout_seconds"))
         timeout_seconds = 3600.0 if timeout_seconds is None else max(1.0, min(86400.0, timeout_seconds))
         once = bool(arguments.get("once", True))
@@ -1887,7 +2365,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                                    "previous": observed, "initial": True, "t": time.time()}
         # A failed observer must wake a terminal/conditional wait too. Do not
         # apply success-only field conditions to infrastructure failures.
-        events_for_run = getattr(self.recorder, "events_for_run", None)
         run_events = list(events_for_run(self.recorder.run_id)) if callable(events_for_run) else []
         listen_since_t = self._current_agent_turn_started_at(run_events)
         latest_goal_revision = self.latest_goal_revision_event(run_events)
@@ -1961,7 +2438,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "filter": filters,
                 "matched_event": recent_match,
                 "message": (
-                    "A matching event had already occurred during this agent turn. It is returned here for "
+                    "A matching event has already occurred. It is returned here for "
                     "immediate handling; no duplicate background continuation remains armed."
                 ),
             }
@@ -1991,6 +2468,30 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         )
         self.persist_event_observers()
         return {"ok": True, "cancelled": True, "subscription_id": subscription_id}
+
+    async def cancel_run_event_wakeups(self, run_id: str, *, reason: str) -> int:
+        cancelled = []
+        for subscription_id, subscription in list(self._event_wakeups.items()):
+            if str(subscription.get("run_id") or "") == run_id:
+                self._event_wakeups.pop(subscription_id, None)
+                cancelled.append(subscription)
+        self._agent_queue = [
+            item for item in self._agent_queue
+            if not (
+                isinstance(item, dict)
+                and item.get("run_id") == run_id
+                and item.get("event_type") == "agent_event_wakeup"
+            )
+        ]
+        for delivery_id, item in list(getattr(self, "_wakeup_outbox", {}).items()):
+            if str(item.get("run_id") or "") == run_id:
+                self._wakeup_outbox.pop(delivery_id, None)
+        self.persist_event_observers()
+        for subscription in cancelled:
+            await self._record_event_wakeup_lifecycle(
+                "dashboard_event_wakeup_cancelled", subscription, reason=reason
+            )
+        return len(cancelled)
 
     async def capture_model_context(
         self,
@@ -2790,6 +3291,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         return timing
 
     async def handle_ws(self, websocket: Any) -> None:
+        if self.mcp.running:
+            self.ensure_live_polling()
         self.clients.add(websocket)
         if not hasattr(self, "_dashboard_view_recorders"):
             self._dashboard_view_recorders = {}
@@ -2847,7 +3350,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             async for raw in websocket:
                 try:
                     message = json.loads(raw)
-                    if message.get("type") == "get_status":
+                    if message.get("type") == "heartbeat":
+                        spawn_background(self.safe_send(websocket, {"type": "heartbeat"}))
+                    elif message.get("type") == "get_status":
                         spawn_background(self.send_dashboard_status(websocket))
                     elif message.get("type") == "get_run_loaded":
                         # History is intentionally lazy; it can contain tens of
@@ -2944,6 +3449,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if websocket_path == "/stage":
             await self.handle_stage_ws(websocket)
             return
+        if self.mcp.running:
+            self.ensure_live_polling()
         self.live_clients.add(websocket)
         try:
             if self.live:
@@ -3034,6 +3541,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         if blocker:
             raise RuntimeError(f"Cannot start or activate another run while {blocker}. Historical runs can still be inspected.")
 
+    async def select_dashboard_ai_profile(self, profile_id: str) -> dict[str, Any]:
+        self.require_idle_run_switch()
+        profile = self.ai.set_profile(profile_id)
+        self.now = f"AI model: {profile.get('label') or profile_id}"
+        await self.record("ai_profile_selected", profile=profile)
+        await self.broadcast_json({"type": "status", "status": self.status(include_history=False)})
+        return profile
+
     async def handle_message(
         self,
         websocket: Any,
@@ -3071,7 +3586,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             task.add_done_callback(self._dashboard_tasks.discard)
             return
         if msg_type == "get_status":
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.send_dashboard_status(websocket)
             return
         if msg_type == "get_live":
             # The dedicated live socket is preferred, but deployments behind a
@@ -3100,12 +3615,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             # authoritative shared HEAP.  Treat it like run activation so a
             # live agent, hardware operation, queued turn, or event
             # continuation cannot contaminate the current run's cache.
-            self.require_idle_run_switch()
             profile_id = str(message.get("profile_id", "")).strip()
-            profile = self.ai.set_profile(profile_id)
-            self.now = f"AI model: {profile.get('label') or profile_id}"
-            await self.record("ai_profile_selected", profile=profile)
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.select_dashboard_ai_profile(profile_id)
+            await self.safe_send(websocket, {"type": "status", "status": self.status(include_history=False)})
             return
 
         if msg_type == "set_context_capture":
@@ -3115,21 +3627,14 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 enabled=self.context_capture_enabled,
                 source="dashboard_ui",
             )
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await websocket.send(json.dumps({"type": "status", "status": await asyncio.to_thread(self.status)}))
             return
 
         if msg_type == "new_run":
-            self.require_idle_run_switch()
             run_name = str(message.get("name") or "BoxMini experiment").strip()[:150]
             run_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else None
-            self._switch_run(RunRecorder(Path(self.config.runs_dir), name=run_name, metadata=run_metadata))
+            await self.create_dashboard_run(run_name, metadata=run_metadata)
             self._dashboard_view_recorders[websocket] = self._selected_recorder
-
-            self.context_capture_enabled = True
-            self.now = "New run"
-            await self.record("cockpit_run_created")
-            await self.stop_timeline_for_new_run()
-            await self.broadcast_run_loaded()
             return
 
         if msg_type == "start_ai_eval":
@@ -3246,7 +3751,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.broadcast_run_loaded()
             else:
                 await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "delete_runs":
@@ -3259,10 +3764,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if current_run_id in run_ids and remaining:
                 self._switch_run(self.recorder.open_run(str(remaining[0]["run_id"])))
                 await self.broadcast_run_loaded()
-                await self.safe_send(websocket, {"type": "status", "status": self.status()})
+                await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
                 return
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "rename_run":
@@ -3270,7 +3775,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             name = str(message.get("name", "")).strip()
             self.recorder.rename_run(run_id, name)
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_set":
@@ -3303,7 +3808,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             # Publish the authoritative goal state before starting model work.
             # Agent startup can take several seconds (or fail), and the UI
             # should not remain in the grey "No goal" state while that happens.
-            await self.broadcast_json({"type": "status", "status": self.status()})
+            await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
             if message.get("start_agent"):
                 await self.start_agent_task(
                     websocket,
@@ -3312,7 +3817,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     run_id=requested_run_id,
                 )
                 return
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_pause":
@@ -3322,7 +3827,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal paused"
             await self.record("goal_paused", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_resume":
@@ -3332,7 +3837,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal active"
             await self.record("goal_resumed", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_clear":
@@ -3340,7 +3845,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             goal = self.goal_status()
             self.now = "Goal cleared"
             await self.record("goal_cleared", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "auto_name_run":
@@ -3370,7 +3875,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             "run_id": run_id,
                             "name": name,
                             "runs": self.recorder.list_runs(),
-                            "status": self.status(),
+                            "status": await asyncio.to_thread(self.status),
                         }
                     )
                 )
@@ -3383,7 +3888,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self.ensure_live_polling()
             self.now = "MCP server running"
             event = await self.record("mcp_started", command=self.mcp.command_line())
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "stop_mcp":
@@ -3391,7 +3896,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await self.mcp.stop()
             self.now = "MCP server stopped"
             await self.record("mcp_stopped")
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "presets_get":
@@ -3448,7 +3953,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running and result.get("ok") is not False:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "reveal_artifact":
@@ -3461,6 +3966,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type == "mcp_tool":
+            from backend.context_events import tool_context_audience
+            context_audience = tool_context_audience(message.get("context_audience", "model"))
             received_at = time.perf_counter()
             tool = str(message.get("tool", "")).strip()
             arguments = message.get("arguments") or {}
@@ -3478,6 +3985,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 "via": "dashboard_user",
                 "called_by_user": True,
                 "tool_invocation_origin": "dashboard_user",
+                "context_audience": context_audience,
                 **(
                     {
                         "dashboard_actual_tool": actual_tool,
@@ -3576,6 +4084,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "via": "dashboard_user",
                     "called_by_user": True,
                     "tool_invocation_origin": "dashboard_user",
+                    "context_audience": context_audience,
                     **(
                         {
                             "dashboard_actual_tool": actual_tool,
@@ -3635,6 +4144,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     via="dashboard_user",
                     called_by_user=True,
                     tool_invocation_origin="dashboard_user",
+                    context_audience=context_audience,
                     **({"call_record_error": call_record_error} if call_record_error else {}),
                     **(
                         {
@@ -3651,7 +4161,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if stage_command:
                 self._stage_command_inflight = False
             else:
-                await self.safe_send(websocket, {"type": "status", "status": self.status()})
+                await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "transcribe_audio":
@@ -3752,7 +4262,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "calibration_set_speed":
@@ -4027,7 +4537,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     ensure_ascii=True,
                 )
             )
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "calibration_save":
@@ -4054,7 +4564,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "paint_matrix_rect":
@@ -4346,7 +4856,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "max_width": max_width,
                     "max_height": max_height,
                 }
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.send_dashboard_status(websocket)
             return
 
         if msg_type == "set_streamer_snapshot_demand":
@@ -4369,10 +4879,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     )
                 )
                 return
-            current = compact_tool_payload(await self.safe_tool("visualizer_status", {}))
-            streamer = {}
-            if isinstance(current, dict):
-                streamer = current.get("streamer") if isinstance(current.get("streamer"), dict) else current
+            visualizers = self.live.get("visualizers", {}) if isinstance(self.live, dict) else {}
+            streamer = visualizers.get("streamer", {}) if isinstance(visualizers, dict) else {}
             source = str(streamer.get("source") or "microscope").strip().lower()
             coordinates = streamer.get("coordinates")
             result = compact_tool_payload(
@@ -4400,7 +4908,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 live = await self.collect_live_snapshot(include_state=True)
                 self.live = live
                 await self.broadcast_live_json({"type": "live", "live": live})
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await websocket.send(json.dumps({"type": "status", "status": await asyncio.to_thread(self.status)}))
             return
 
         if msg_type == "ask_agent":
@@ -4432,8 +4940,11 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             return
 
         if msg_type in {"stop_agent", "cancel_agent"}:
+            await self.cancel_run_event_wakeups(
+                self.recorder.run_id, reason="stopped_by_user"
+            )
             await self.cancel_agent("Cancelled by user")
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         await self.record("unknown_message", level="warning", message=message)
@@ -4536,7 +5047,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             live = await self.collect_live_snapshot(include_state=True)
             self.live = live
             await self.broadcast_live_json({"type": "live", "live": live})
-        await self.safe_send(websocket, {"type": "status", "status": self.status()})
+        await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def read_stage_motion_params(self) -> dict[str, float] | None:
         payload = compact_tool_payload(await self.safe_tool("stage_motion_params", {}))
@@ -5237,18 +5748,6 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         arguments: dict[str, Any],
     ) -> dict[str, Any] | None:
         """Reject destructive repeats and impossible next steps within one agent request."""
-        if tool in {"load_system", "restart_system"} and state.get("initialized"):
-            return {
-                "ok": False,
-                "isError": True,
-                "reason": "agent_state_continuity_guard",
-                "tool_not_run": tool,
-                "error": (
-                    "BoxMini was already initialized successfully in this request. Repeating this call "
-                    "would erase the current droplets and plan. Continue from the confirmed state."
-                ),
-                "required_next_tool": "create_droplet" if not state.get("droplet_created") else None,
-            }
         if tool == "clear_droplet_state" and (state.get("matrix_reset") or state.get("droplets_cleared")):
             return {
                 "ok": False,
@@ -5281,8 +5780,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> None:
         if not mcp_tool_call_succeeded(result):
             return
-        if tool in {"load_system", "restart_system"}:
-            state["initialized"] = True
+        if tool in {"load_system", "restart_system", "close_system"}:
+            # MCP owns the single active system. A successful lifecycle change
+            # invalidates facts about the previous system, even in this request.
+            state.clear()
             if bool(arguments.get("reset_matrix")):
                 state["matrix_reset"] = True
                 state["known_empty"] = True
@@ -5314,8 +5815,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         # Add the immediate tool contract without silently replacing the
         # agent's ranked selection for subsequent work. Only the normal
         # priority budget may omit the remaining, lower-priority guides.
-        # MCP accepts at most five guides: preserve required guides first.
-        requested = list(dict.fromkeys([*required, *previous]))[:5]
+        requested = list(dict.fromkeys([*required, *previous]))
         reason = f"Required guide context for {tool}."
         try:
             raw_result = await self.call_agent_mcp_tool(
@@ -5472,7 +5972,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             via="agent",
         )
         self.now = "Goal complete"
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
         return {
             "ok": True,
             "status": "complete",
@@ -5480,6 +5980,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "evidence": evidence,
             "message": "Goal marked complete and cleared from active context.",
         }
+
+    async def create_dashboard_run(self, name: str, *, metadata: dict[str, Any] | None = None) -> None:
+        self.require_idle_run_switch()
+        self._switch_run(RunRecorder(Path(self.config.runs_dir), name=name[:150], metadata=metadata))
+        self.context_capture_enabled = True
+        self.now = "New run"
+        await self.record("cockpit_run_created")
+        await self.stop_timeline_for_new_run()
+        await self.broadcast_run_loaded()
 
     async def stop_timeline_for_new_run(self) -> None:
         if not self.mcp.running:
@@ -5538,7 +6047,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self._agent_task = asyncio.create_task(
             self.run_agent_prompt(websocket, prompt, event_type, run_id=agent_run_id)
         )
-        await self.safe_send(websocket, {"type": "status", "status": self.status()})
+        await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def queue_agent_prompt(
         self,
@@ -5569,7 +6078,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             queued_run_id=run_id,
             queue_length=len(self._agent_queue),
         )
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def start_next_queued_agent_prompt(self) -> bool:
         while self._agent_queue:
@@ -5620,6 +6129,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
     ) -> None:
         turn_ai = self.ai
         turn_ai_config = turn_ai.config
+        dgx_eager_guides = str(turn_ai_config.provider_name or "").lower() == "dgx"
         current_task = asyncio.current_task()
         target_run_id = str(run_id or self._selected_recorder.run_id)
         agent_recorder = (
@@ -5632,6 +6142,8 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if event_type == "agent_event_wakeup" and not self.acknowledge_wakeup_delivery(target_run_id, prompt):
                 await self.record("dashboard_event_wakeup_skipped", reason="goal_replaced_before_delivery")
                 return
+            if dgx_eager_guides and turn_ai_config.context_engine != "heap":
+                raise RuntimeError("DGX fixed guides require the HEAP context engine. Select HEAP in this profile.")
             await self.record(event_type, prompt=prompt)
             await self.record("agent_started", message="Thinking", ai_profile=turn_ai.status().get("profile"))
             tools: list[dict[str, Any]] = []
@@ -5666,8 +6178,9 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             tools = [*tools, *dashboard_event_wakeup_tools()]
             tools.append(protocol_notify_tool())
             tools.append(visualizer_capture_tool())
+            tools.extend(chat_image_tools())
             tools = annotate_tool_catalog(tools)
-            restored_guide_paths = self.continuation_guide_paths(event_type)
+            restored_guide_paths = [] if dgx_eager_guides else self.continuation_guide_paths(event_type)
             guide_context_state: dict[str, Any] = {
                 "paths": restored_guide_paths,
                 "reason": "Restored from the latest NEXT_GUIDES declaration for this run continuation." if restored_guide_paths else "",
@@ -5691,6 +6204,23 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             agent_continuity_state: dict[str, Any] = {}
 
             async def dispatch_logged_tool_call(tool: str, arguments: dict[str, Any]) -> Any:
+                if tool in {LIST_IMAGES_TOOL, SEND_IMAGE_TOOL}:
+                    call_event = await self.record(
+                        "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
+                    )
+                    try:
+                        result = (
+                            await self.list_chat_images(agent_recorder)
+                            if tool == LIST_IMAGES_TOOL else
+                            await self.send_chat_image(agent_recorder, arguments)
+                        )
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    await self.record(
+                        "dashboard_tool_result", tool=tool, ok=bool(result.get("ok")),
+                        result=result, call_event_id=call_event.get("t"), via="agent",
+                    )
+                    return result
                 if tool == VISUALIZER_CAPTURE_TOOL:
                     call_event = await self.record(
                         "dashboard_tool_call", tool=tool, arguments=arguments, via="agent",
@@ -5743,29 +6273,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if status_value not in allowed_statuses or not detail or len(detail) > 500:
                         result = {"ok": False, "isError": True, "error": "status and a short detail are required."}
                     else:
-                        try:
-                            events = agent_recorder.events_for_run(target_run_id)
-                            step = arguments.get("step", "?")
-                            total_steps = arguments.get("total_steps", "?")
-                            payload = self.protocol_webhook.build_payload(
-                                protocol=self._protocol_name_from_events(events),
-                                run_id=target_run_id,
-                                status=status_value,
-                                step=step,
-                                total_steps=total_steps,
-                                detail=detail,
-                                snapshot_path=snapshot_path,
-                            )
-                            delivery = await asyncio.to_thread(self.protocol_webhook._post_sync, payload)
-                            result = {
-                                "ok": bool(delivery.get("ok")),
-                                "status": status_value,
-                                "delivery": {key: value for key, value in delivery.items() if key != "response_body"},
-                            }
-                            if not result["ok"]:
-                                result["error"] = delivery.get("error", "Webhook delivery failed.")
-                        except Exception as exc:
-                            result = {"ok": False, "isError": True, "error": str(exc)}
+                        result = await self.send_protocol_notification(
+                            agent_recorder, status=status_value,
+                            step=arguments.get("step", "?"),
+                            total_steps=arguments.get("total_steps", "?"),
+                            detail=detail, snapshot_path=snapshot_path,
+                        )
                     await self.record(
                         "dashboard_tool_result", tool=tool, ok=bool(result.get("ok")),
                         result=result, call_event_id=call_event.get("t"), via="agent",
@@ -5786,7 +6299,12 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                         arguments=redact_event_payload(arguments), via="agent",
                     )
                     try:
-                        result = await asyncio.to_thread(execute_long_term_memory, self.long_term_memory, tool, arguments)
+                        result = await asyncio.to_thread(
+                            execute_long_term_memory,
+                            self._memory_store_for(agent_recorder),
+                            tool,
+                            arguments,
+                        )
                     except (ValueError, OSError, UnicodeError) as exc:
                         result = {"ok": False, "error": str(exc)}
                     await self.record("dashboard_tool_result", tool=tool, ok=result.get("ok", False),
@@ -6047,7 +6565,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if mcp_auto_started and tool in MCP_STATEFUL_EXECUTION_TOOLS:
                         result = self.mcp_runtime_restarted_result(tool, via="agent")
                     else:
-                        guide_requirement_result = await self.ensure_required_guide_context(
+                        guide_requirement_result = None if dgx_eager_guides else await self.ensure_required_guide_context(
                             guide_context_state,
                             tool,
                             call_arguments,
@@ -6176,35 +6694,28 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 return result
 
             async def logged_reasoning(text: str, round_index: int) -> None:
-                await self.apply_agent_guide_declaration(
-                    guide_context_state,
-                    guide_declaration_state,
-                    text,
-                    round_index=round_index,
-                    source="reasoning",
-                )
+                if not dgx_eager_guides:
+                    await self.apply_agent_guide_declaration(
+                        guide_context_state, guide_declaration_state, text,
+                        round_index=round_index, source="reasoning",
+                    )
                 await self.record(
-                    "agent_thinking",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parse_next_guides_text(text).get("paths", []),
+                    "agent_thinking", text=strip_next_guides_metadata(text), round=round_index,
+                    **({"guide_mode": "all"} if dgx_eager_guides else
+                       {"next_guides": parse_next_guides_text(text).get("paths", [])}),
                 )
 
             async def logged_text(text: str, round_index: int) -> None:
-                await self.apply_agent_guide_declaration(
-                    guide_context_state,
-                    guide_declaration_state,
-                    text,
-                    round_index=round_index,
-                    source="assistant_text",
-                )
+                if not dgx_eager_guides:
+                    await self.apply_agent_guide_declaration(
+                        guide_context_state, guide_declaration_state, text,
+                        round_index=round_index, source="assistant_text",
+                    )
                 parsed = parse_next_guides_text(text)
                 await self.record(
-                    "agent_message",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parsed.get("paths", []),
-                    next_guides_status=parsed.get("status", "missing"),
+                    "agent_message", text=strip_next_guides_metadata(text), round=round_index,
+                    **({"guide_mode": "all"} if dgx_eager_guides else
+                       {"next_guides": parsed.get("paths", []), "next_guides_status": parsed.get("status", "missing")}),
                 )
 
             async def logged_model_response(metrics: dict[str, Any]) -> None:
@@ -6213,113 +6724,52 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     metrics["ai_profile"] = turn_ai.status().get("profile")
                     await self.record("agent_model_response", **metrics)
                     return
-                guide_context_state["active_round"] = round_index
-                allowed_paths = [
-                    str(item.get("path") or "")
-                    for item in self.available_guide_shards()
-                    if item.get("path")
-                ]
-                missing_declaration = {"status": "missing", "paths": [], "invalid_paths": []}
-                guide_declaration_state.update(
-                    {
-                        "round": round_index,
-                        "status": "missing",
-                        "source": "",
-                        "alert": self.guide_declaration_alert(missing_declaration, allowed_paths),
-                    }
-                )
-                metadata_status = str(metrics.get("next_guides_status") or "missing")
-                metadata_paths = metrics.get("next_guides")
-                if metadata_status == "declared" and isinstance(metadata_paths, list):
-                    await self.apply_agent_guide_declaration(
-                        guide_context_state,
-                        guide_declaration_state,
-                        f"{NEXT_GUIDES_MARKER}: {json.dumps(metadata_paths, ensure_ascii=True)}",
-                        round_index=round_index,
-                        source=str(metrics.get("next_guides_source") or "provider_metadata"),
-                    )
-                elif metadata_status == "invalid":
-                    guide_declaration_state.update(
-                        {
-                            "status": "invalid",
-                            "source": str(metrics.get("next_guides_source") or "provider_metadata"),
-                            "alert": (
-                                f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
-                                "Include one corrected NEXT_GUIDES JSON array line alongside normal task work; "
-                                "do not respond with only metadata or omit a required event wait."
-                            ),
-                        }
-                    )
-                metrics["ai_profile"] = turn_ai.status().get("profile")
-                metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
-                metrics["guide_context_revision"] = guide_context_state["revision"]
-                metrics["guide_context_source"] = "agent_next_guides_declaration"
-                await self.record("agent_model_response", **metrics)
-
-            async def logged_text(text: str, round_index: int) -> None:
-                await self.apply_agent_guide_declaration(
-                    guide_context_state,
-                    guide_declaration_state,
-                    text,
-                    round_index=round_index,
-                    source="assistant_text",
-                )
-                parsed = parse_next_guides_text(text)
-                await self.record(
-                    "agent_message",
-                    text=strip_next_guides_metadata(text),
-                    round=round_index,
-                    next_guides=parsed.get("paths", []),
-                    next_guides_status=parsed.get("status", "missing"),
-                )
-
-            async def logged_model_response(metrics: dict[str, Any]) -> None:
-                round_index = int(metrics.get("round") or 0)
-                if metrics.get("usage_purpose") == "context_summary":
+                if dgx_eager_guides:
+                    metrics.update(guide_paths=metrics.get("fixed_guide_paths", []),
+                                   guide_context_source="dgx_fixed_prefix", guide_mode="all")
                     metrics["ai_profile"] = turn_ai.status().get("profile")
-                    await self.record("agent_model_response", **metrics)
-                    return
-                guide_context_state["active_round"] = round_index
-                allowed_paths = [
-                    str(item.get("path") or "")
-                    for item in self.available_guide_shards()
-                    if item.get("path")
-                ]
-                missing_declaration = {"status": "missing", "paths": [], "invalid_paths": []}
-                guide_declaration_state.update(
-                    {
-                        "round": round_index,
-                        "status": "missing",
-                        "source": "",
-                        "alert": self.guide_declaration_alert(missing_declaration, allowed_paths),
-                    }
-                )
-                metadata_status = str(metrics.get("next_guides_status") or "missing")
-                metadata_paths = metrics.get("next_guides")
-                if metadata_status == "declared" and isinstance(metadata_paths, list):
-                    await self.apply_agent_guide_declaration(
-                        guide_context_state,
-                        guide_declaration_state,
-                        f"{NEXT_GUIDES_MARKER}: {json.dumps(metadata_paths, ensure_ascii=True)}",
-                        round_index=round_index,
-                        source=str(metrics.get("next_guides_source") or "provider_metadata"),
-                    )
-                elif metadata_status == "invalid":
+                else:
+                    guide_context_state["active_round"] = round_index
+                    allowed_paths = [
+                        str(item.get("path") or "")
+                        for item in self.available_guide_shards()
+                        if item.get("path")
+                    ]
+                    missing_declaration = {"status": "missing", "paths": [], "invalid_paths": []}
                     guide_declaration_state.update(
                         {
-                            "status": "invalid",
-                            "source": str(metrics.get("next_guides_source") or "provider_metadata"),
-                            "alert": (
-                                f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
-                                "Include one corrected NEXT_GUIDES JSON array line alongside normal task work; "
-                                "do not respond with only metadata or omit a required event wait."
-                            ),
+                            "round": round_index,
+                            "status": "missing",
+                            "source": "",
+                            "alert": self.guide_declaration_alert(missing_declaration, allowed_paths),
                         }
                     )
-                metrics["ai_profile"] = turn_ai.status().get("profile")
-                metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
-                metrics["guide_context_revision"] = guide_context_state["revision"]
-                metrics["guide_context_source"] = "agent_next_guides_declaration"
+                    metadata_status = str(metrics.get("next_guides_status") or "missing")
+                    metadata_paths = metrics.get("next_guides")
+                    if metadata_status == "declared" and isinstance(metadata_paths, list):
+                        await self.apply_agent_guide_declaration(
+                            guide_context_state,
+                            guide_declaration_state,
+                            f"{NEXT_GUIDES_MARKER}: {json.dumps(metadata_paths, ensure_ascii=True)}",
+                            round_index=round_index,
+                            source=str(metrics.get("next_guides_source") or "provider_metadata"),
+                        )
+                    elif metadata_status == "invalid":
+                        guide_declaration_state.update(
+                            {
+                                "status": "invalid",
+                                "source": str(metrics.get("next_guides_source") or "provider_metadata"),
+                                "alert": (
+                                    f"THE PREVIOUS {NEXT_GUIDES_MARKER} METADATA WAS INVALID. "
+                                    "Include one corrected NEXT_GUIDES JSON array line alongside normal task work; "
+                                    "do not respond with only metadata or omit a required event wait."
+                                ),
+                            }
+                        )
+                    metrics["ai_profile"] = turn_ai.status().get("profile")
+                    metrics["guide_paths"] = list(guide_context_state["last_request_paths"])
+                    metrics["guide_context_revision"] = guide_context_state["revision"]
+                    metrics["guide_context_source"] = "agent_next_guides_declaration"
                 await self.record("agent_model_response", **metrics)
 
             async def logged_provider_retry(details: dict[str, Any]) -> None:
@@ -6420,12 +6870,16 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     if section
                 )
 
+            def fixed_heap_guides() -> list[dict[str, Any]]:
+                from backend.dgx_context import load_fixed_guides
+                return load_fixed_guides(self.available_guide_shards(), self.pinned_context_roots())
+
             def heap_resources() -> dict[str, Any]:
                 # Read full selected resources, never the legacy per-turn char
                 # projection. Paths come from the host's known shard catalog.
                 known = {item["path"] for item in self.available_guide_shards()}
                 guides = []
-                for selected in guide_context_state["paths"]:
+                for selected in ([] if dgx_eager_guides else guide_context_state["paths"]):
                     if selected not in known:
                         continue
                     for _source, root in self.pinned_context_roots():
@@ -6435,7 +6889,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             break
                 guide_context_state["last_request_paths"] = [item["path"] for item in guides]
                 return {"revision": guide_context_state["revision"], "guides": guides,
-                        "memory": self.long_term_memory.context_text()[0]}
+                        "memory": self._memory_store_for(agent_recorder).context_text()[0]}
 
             async def fresh_current_state() -> dict[str, Any]:
                 # All provider/context engines await this callback before each
@@ -6469,6 +6923,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 logged_tool_call,
                 pinned_context=pinned_context if use_heap else current_pinned_context,
                 heap_resources_provider=heap_resources if use_heap else None,
+                **({'heap_fixed_guides_provider': fixed_heap_guides} if dgx_eager_guides else {}),
                 heap_required_guides_provider=self.required_guide_context_paths if use_heap else None,
                 heap_events_provider=lambda: self.recorder.events_for_run(active_run_id),
                 heap_run_memory_path=response_context_path.parent / "run-memory.json" if use_heap else None,
@@ -6557,7 +7012,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self._agent_task = None
                 self._agent_run_id = None
                 await self.start_next_queued_agent_prompt()
-                await self.broadcast_json({"type": "status", "status": self.status()})
+                await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
 
     def _auxiliary_values(self, run_id: str) -> dict[str, str]:
         run_dir = self._selected_recorder.open_run(run_id, remember_active=False).run_dir
@@ -7481,7 +7936,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 task.add_done_callback(self._dashboard_tasks.discard)
             else:
                 await self.send_dashboard_status(client)
-                await self.safe_send(client, {"type": "runs", "runs": self._selected_recorder.list_runs()})
+                await self.safe_send(client, {"type": "runs", "runs": self._selected_recorder.list_runs(cached=True)})
 
     def run_loaded_payload(self, *, recorder=None, recent_only: bool = False) -> dict[str, Any]:
         recorder = recorder or self._selected_recorder
@@ -7525,7 +7980,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "timeline_photo_events": recorder.timeline_photo_events_for_run(recorder.run_id),
             "temperature_history": temperature_history,
             "historical_scene": historical_scene,
-            "runs": recorder.list_runs(),
+            "runs": recorder.list_runs(cached=True),
         }
 
     def historical_scene_for_run(self, run_id: str) -> dict[str, Any] | None:
@@ -7607,11 +8062,15 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     max_size=None,
                 ),
             ):
+                self._telegram_running = True
+                self.telegram.start()
                 print(f"DropLogic Harness: http://{self.config.host}:{self.config.port}")
                 print(f"DropLogic Harness WS: ws://{self.config.host}:{ws_port}")
                 print(f"DropLogic Harness Live WS: ws://{self.config.host}:{live_ws_port}")
                 await asyncio.Future()
         finally:
+            self._telegram_running = False
+            await self.telegram.close()
             if self.researcher.task is not None:
                 self.researcher.task.cancel()
                 await asyncio.gather(self.researcher.task, return_exceptions=True)
@@ -7850,11 +8309,23 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
             if parsed.path == "/stream/streamer.mjpg":
                 self.serve_streamer(parsed.query)
                 return
+            if parsed.path == "/captures/events":
+                self.serve_capture_events(parsed.query)
+                return
             if parsed.path == "/stream/streamer-status":
                 stream_id = (parse_qs(parsed.query).get("id") or [""])[0]
                 with stream_activity_lock:
                     activity = dict(stream_activity.get(stream_id, {}))
-                body = json.dumps(activity or {"active": False, "last_byte_at": 0}).encode("utf-8")
+                upstream = http.client.HTTPConnection("127.0.0.1", mjpeg_port, timeout=1.5)
+                try:
+                    upstream.request("GET", "/health")
+                    response = upstream.getresponse()
+                    source = json.loads(response.read()) if response.status == 200 else {"available": False, "error": f"HTTP {response.status}"}
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    source = {"available": False, "error": str(exc)}
+                finally:
+                    upstream.close()
+                body = json.dumps({**({"active": False, "last_byte_at": 0} | activity), "source": source}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
@@ -7867,12 +8338,45 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
                 return
             super().do_GET()
 
+        def serve_capture_events(self, query: str) -> None:
+            params = parse_qs(query)
+            try:
+                after = max(0, int((params.get("after") or ["0"])[0]))
+                timeout = max(0.0, min(20.0, float((params.get("timeout") or ["0"])[0])))
+            except (TypeError, ValueError):
+                self.send_error(400, "Invalid capture event cursor")
+                return
+            upstream = http.client.HTTPConnection("127.0.0.1", mjpeg_port, timeout=timeout + 5)
+            try:
+                upstream.request("GET", "/captures/events?" + urlencode({"after": after, "timeout": timeout}))
+                response = upstream.getresponse()
+                body = response.read()
+                self.send_response(response.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (OSError, http.client.HTTPException):
+                self.send_error(502, "Capture event source unavailable")
+            finally:
+                upstream.close()
+
         def serve_streamer(self, query: str) -> None:
+            def stream_unavailable() -> None:
+                try:
+                    self.send_error(502, "Camera stream unavailable")
+                except OSError:
+                    # Browser disconnects are normal while switching live streams.
+                    pass
+
             params = parse_qs(query)
             stream_id = str((params.get("stream_id") or [""])[0])[:80]
             if stream_id:
                 with stream_activity_lock:
-                    stream_activity[stream_id] = {"active": True, "last_byte_at": 0}
+                    stream_activity[stream_id] = {"active": True, "last_byte_at": 0,
+                                                  "last_frame_at": 0, "last_frame_sequence": None,
+                                                  "close_reason": ""}
                     if len(stream_activity) > 128:
                         for old_id in list(stream_activity)[:-64]:
                             stream_activity.pop(old_id, None)
@@ -7894,32 +8398,56 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
                     options[key] = str(min(high, max(low, value)))
             upstream = http.client.HTTPConnection("127.0.0.1", mjpeg_port, timeout=5)
             headers_sent = False
+            close_reason = "upstream_eof"
+            header_tail = b""
             try:
                 upstream.request("GET", "/stream/streamer.mjpg?" + urlencode(options))
                 response = upstream.getresponse()
                 if response.status != 200:
-                    self.send_error(502, "Camera stream unavailable")
+                    close_reason = f"upstream_http_{response.status}"
+                    stream_unavailable()
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 headers_sent = True
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
+                while True:
+                    try:
+                        chunk = response.read1(65536)
+                    except (OSError, http.client.HTTPException):
+                        close_reason = "upstream_error"
+                        break
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        close_reason = "client_closed"
+                        break
                     if stream_id:
+                        scan = header_tail + chunk
+                        sequences = [int(match[1]) for match in re.finditer(
+                            rb"(?:^|\r\n)X-DropLogic-Frame-Sequence: (\d+)\r\n", scan
+                        ) if match.end() > len(header_tail)]
+                        header_tail = scan[-96:]
                         with stream_activity_lock:
                             if stream_id in stream_activity:
                                 stream_activity[stream_id]["last_byte_at"] = time.time()
+                                if sequences:
+                                    stream_activity[stream_id]["last_frame_sequence"] = sequences[-1]
+                                    stream_activity[stream_id]["last_frame_at"] = time.time()
             except (OSError, http.client.HTTPException):
+                close_reason = "upstream_error"
                 if not headers_sent:
-                    self.send_error(502, "Camera stream unavailable")
+                    stream_unavailable()
             finally:
                 upstream.close()
                 if stream_id:
                     with stream_activity_lock:
                         if stream_id in stream_activity:
                             stream_activity[stream_id]["active"] = False
+                            stream_activity[stream_id]["close_reason"] = close_reason
 
         def do_POST(self) -> None:
             if researcher is not None and researcher.handle_http(self, "POST"):
@@ -7967,6 +8495,12 @@ def start_http_server(host: str, port: int, runs_dir: Path, *, captures_dir: str
 
     class StreamHTTPServer(http.server.ThreadingHTTPServer):
         daemon_threads = True
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            error = sys.exc_info()[1]
+            if isinstance(error, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+                return
+            super().handle_error(request, client_address)
 
     httpd = StreamHTTPServer((host, port), Handler)
     httpd.output_settings = {"runs_roots": (runs_dir,), "capture_roots": (captures_dir,)}

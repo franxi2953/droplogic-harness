@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DropLogic Harness</title>
-    <link rel="stylesheet" href="/styles.css?v=20261007-settings-stream" />
+    <link rel="stylesheet" href="/styles.css?v=20261110-matrix-actions-2" />
     <link rel="stylesheet" href="/js/droplet-lineage.css?v=20261005-lineage" />
-    <link rel="stylesheet" href="/js/results-analysis.css?v=20260919-goals" />
+    <link rel="stylesheet" href="/js/results-analysis.css?v=20261112-availability" />
     <link rel="stylesheet" href="/js/context-stack.css?v=20261008-heap" />
   </head>
   <body>
@@ -69,6 +69,8 @@
           </section>
         </div>
       </section>
+
+      <div id="researcherAvailability" class="researcher-availability" role="alert" hidden></div>
 
       <section id="mainTab" class="tab-page active">
         <section class="main-layout" id="mainLayout">
@@ -185,6 +187,18 @@
                     <div id="matrixHover" class="matrix-hover" hidden></div>
 
                     <div id="matrixContextMenu" class="matrix-context-menu" hidden></div>
+                    <section id="matrixPrimitivePanel" class="matrix-primitive-panel" hidden aria-label="Droplet operation">
+                      <div class="matrix-primitive-head">
+                        <strong id="matrixPrimitiveTitle"></strong>
+                        <button id="matrixPrimitiveClose" type="button" aria-label="Close operation" title="Close">×</button>
+                      </div>
+                      <div id="matrixPrimitiveFields" class="matrix-primitive-fields"></div>
+                      <p id="matrixPrimitiveStatus" class="matrix-primitive-status"></p>
+                      <div class="matrix-primitive-actions">
+                        <button id="matrixPrimitiveCancel" type="button">Cancel</button>
+                        <button id="matrixPrimitiveConfirm" type="button">Plan operation</button>
+                      </div>
+                    </section>
                     <div id="matrixPaintCursor" class="matrix-paint-cursor" hidden><span aria-hidden="true"></span></div>
                     <canvas id="matrixMinimap" class="matrix-minimap" width="180" height="180" aria-label="Matrix minimap"></canvas>
                     <div id="matrixPaintPanel" class="matrix-paint-panel collapsed">
@@ -421,6 +435,12 @@
                   <button id="queueAgent" type="button" title="Queue for the agent">Queue</button>
                   <button id="stopAgent" class="danger-button" type="button" title="Stop agent">Stop</button>
                 </div>
+              </div>
+              <div class="composer-disclosures">
+                <details id="agentQueueDisclosure" class="queue-disclosure" hidden>
+                  <summary><span class="audio-disclosure-chevron" aria-hidden="true"></span><span>Queued messages</span><span id="agentQueueCount" class="queue-count">0</span></summary>
+                  <ol id="agentQueueList" class="queue-list"></ol>
+                </details>
                 <details id="audioDisclosure" class="audio-disclosure">
                   <summary><span class="audio-disclosure-chevron" aria-hidden="true"></span><span>Audio</span></summary>
                   <fieldset class="audio-control-group">
@@ -830,8 +850,8 @@
     <script src="/js/droplet-lineage.js?v=20261005-lineage"></script>
     <script src="/js/state-panel.js?v=20261001-stage-continuity"></script>
     <script src="/js/timeline-cursor.js?v=20260702-calibration"></script>
-    <script src="/js/results-analysis.js?v=20260919-goals"></script>
+    <script src="/js/results-analysis.js?v=20261112-availability"></script>
     <script src="/js/context-stack.js?v=20261018-cache-click-fix"></script>
-    <script src="/app.js?v=20261018-cache-click-fix"></script>
+    <script src="/app.js?v=20261112-stream-health-heartbeat"></script>
   </body>
 </html>

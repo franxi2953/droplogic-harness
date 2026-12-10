@@ -314,16 +314,18 @@ class LiveSnapshotMixin:
                     await asyncio.sleep(max(0.2, float(getattr(self.config, "live_state_interval_seconds", 1.0))))
                     continue
                 frame = await self.collect_streamer_frame()
-                self.live = self.merge_live_frame(self.live or {}, "streamer", frame)
-                await self.broadcast_live_json(
-                    {
-                        "type": "live_frame",
-                        "visualizer": "streamer",
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                        "sequence": live_frame_sequence(frame),
-                        "frame": frame,
-                    }
-                )
+                previous = (self.live.get("frames") or {}).get("streamer") if isinstance(self.live, dict) else None
+                if frame is not previous:
+                    self.live = self.merge_live_frame(self.live or {}, "streamer", frame)
+                    await self.broadcast_live_json(
+                        {
+                            "type": "live_frame",
+                            "visualizer": "streamer",
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                            "sequence": live_frame_sequence(frame),
+                            "frame": frame,
+                        }
+                    )
             except Exception as exc:
                 await self.record_live_loop_error("live_stream_error", exc)
             elapsed = time.monotonic() - started
@@ -819,6 +821,17 @@ class LiveSnapshotMixin:
     def annotate_live_frame(self, visualizer: str, frame: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(frame, dict):
             return frame
+        frame_id = frame.get("frame_id")
+        source_sequence = frame.get("source_sequence")
+        previous = ((self.live or {}).get("frames") or {}).get(visualizer) if isinstance(self.live, dict) else None
+        if (
+            frame_id is not None and source_sequence is not None
+            and isinstance(previous, dict)
+            and previous.get("frame_id") == frame_id
+            and previous.get("source_sequence") == source_sequence
+            and previous.get("base64")
+        ):
+            return previous
         sequence = self.next_live_sequence(f"frame:{visualizer}")
         captured_at = datetime.now(timezone.utc).isoformat()
         annotated = dict(frame)

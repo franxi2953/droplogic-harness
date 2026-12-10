@@ -231,6 +231,59 @@ class StateEventsMixin:
         return [{k: m.get(k) for k in ("operation_id", "source", "identity", "identity_value", "tool", "state")}
                 for m in getattr(self, "_state_monitors", {}).values() if m["run_id"] == self.recorder.run_id]
 
+    @staticmethod
+    def operation_terminal_event_types() -> set[str]:
+        return {spec["terminal_event"] for spec in STATE_SOURCES.values() if spec.get("terminal_event")} | {"operation_monitor_failed"}
+
+    def event_wait_operation_error(self, filters: dict, events: list[dict]) -> dict | None:
+        """Validate an explicit operation against this run's observers and durable log.
+
+        Finished observers leave the live registry, so their recorded events
+        remain authoritative. A suggested latest ID is diagnostic only: never
+        silently bind a wait to a different operation.
+        """
+        if "operation_id" not in filters:
+            return None
+        run_id = self.recorder.run_id
+        known: dict[str, dict] = {}
+        event_types = self.operation_terminal_event_types() | {"dashboard_operation_started", "state_changed"}
+        for event in events:
+            if event.get("run_id", run_id) != run_id or event.get("type") not in event_types:
+                continue
+            operation_id = event.get("operation_id")
+            if isinstance(operation_id, str) and operation_id and operation_id not in known:
+                known[operation_id] = {
+                    "operation_id": operation_id, "source": event.get("source"),
+                    "tool": event.get("tool"), "created_at": self._event_time_value(event),
+                }
+        for operation_id, monitor in getattr(self, "_state_monitors", {}).items():
+            if monitor.get("run_id") == run_id:
+                known[operation_id] = {
+                    "operation_id": operation_id, "source": monitor.get("source"),
+                    "tool": monitor.get("tool"), "created_at": monitor.get("created_at", 0),
+                }
+        requested = filters["operation_id"]
+        if isinstance(requested, str) and requested and requested in known:
+            return None
+        latest = max(known.values(), key=lambda item: item["created_at"], default=None)
+        latest_id = latest["operation_id"] if latest else None
+        hint = (
+            f"The latest known operation in this run is {latest_id!r} "
+            f"(source={latest['source']!r}, tool={latest['tool']!r}). "
+            if latest else "No operation has been recorded in this run. "
+        )
+        return {
+            "ok": False, "isError": True, "armed": False,
+            "error_code": "unknown_operation", "run_id": run_id,
+            "operation_id": requested, "latest_operation_id": latest_id,
+            "latest_operation": latest,
+            "error": (
+                f"Operation {requested!r} does not exist in this run. " + hint
+                + "No wait was armed. Continue in this turn: inspect the operation's returned outcome "
+                "or retry with its exact operation_id. The latest ID is a diagnostic hint, not an automatic replacement."
+            ),
+        }
+
     async def track_mcp_operation(self, tool: str, result: Any, *, call_event_id: Any = None) -> Any:
         if not hasattr(self, "_state_monitors"):
             return result

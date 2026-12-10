@@ -9,24 +9,19 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
-import uuid
 
+from .atomic_state import write_atomic_text
 from .context_heap import HeapSession, resource_hash
 
 FIELDS = ('entries', 'resources', 'base', 'pending', 'system',
           'system_base_token_limit', 'system_goal_tokens', 'system_token_limit',
           'initial_tools', 'epoch', 'turn', 'sequence', 'checkpoint',
-          'previous_stack', 'event_cursor', 'responses_replay_mode')
+          'previous_stack', 'event_cursor', 'responses_replay_mode', 'fixed_guides')
 
 
 def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    try:
-        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+    write_atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
 
 
 def _records(wire):
