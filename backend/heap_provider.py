@@ -68,7 +68,7 @@ async def dgx_context_config(config):
     response.raise_for_status()
     model = next((item for item in response.json().get('data', []) if item.get('id') == config.model), None)
     if not model or not model.get('capacity_verified') or not model.get('max_input_tokens'):
-        raise RuntimeError('DGX model is not loaded or its context capacity is unavailable. Load its stack in monitor.daicochiti.xyz/control/.')
+        raise RuntimeError('DGX model is not loaded or its context capacity is unavailable. Check the configured model on your DGX gateway.')
     limited = deepcopy(config)
     configured = effective_context_token_limit(config)
     limited.max_context_tokens = min(configured or int(model['max_input_tokens']), int(model['max_input_tokens']))

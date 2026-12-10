@@ -18,7 +18,8 @@ notify_major_steps = true
 notify_errors = true
 notify_completion = true
 notify_handoffs = true
-url = "https://example.invalid/webhooks/protocol-progress"
+# Set the HTTPS destination in your private configuration.
+url = ""
 # secret = "put-this-only-in-private-config.toml"
 secret_env = "PROTOCOL_WEBHOOK_SECRET"
 timeout_seconds = 15

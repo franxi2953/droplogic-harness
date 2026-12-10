@@ -279,14 +279,17 @@ external_files_enabled = false
         cloud_profiles = [p for p in config.ai.profiles if p.id != "dgx-gateway"]
 
         self.assertEqual(
-            [profile.model for profile in cloud_profiles],
-            ["claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-terra", "gpt-6-sol"],
+            {profile.model for profile in cloud_profiles},
+            {
+                "claude-opus-5", "claude-opus-4-8", "gpt-5.6-terra", "gpt-5.6-sol",
+                "gpt-6-terra", "gpt-6-sol", "anthropic/claude-opus-5", "anthropic/claude-opus-4.8",
+                "openai/gpt-5.6-terra", "openai/gpt-5.6-sol", "openai/gpt-6-sol", "openai/gpt-6.1-sol",
+            },
         )
-        self.assertTrue(all(profile.reasoning_effort == "xhigh" for profile in cloud_profiles))
-        self.assertEqual(
-            [profile.wire_api for profile in cloud_profiles],
-            ["anthropic_messages", "anthropic_messages", "responses", "responses", "responses", "responses"],
-        )
+        for profile in cloud_profiles:
+            with self.subTest(profile=profile.id):
+                self.assertEqual(profile.reasoning_effort, "xhigh")
+                self.assertEqual(profile.wire_api, "anthropic_messages" if "claude" in profile.model else "responses")
 
     def test_native_response_compaction_defaults_are_explicitly_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
