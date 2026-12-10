@@ -98,6 +98,13 @@ class RunRecorder:
 
     @staticmethod
     def new_run_id(name: str | None = None) -> str:
+        try:
+            from droplogic.output_paths import create_run_id
+        except ImportError:
+            # Allow the console to start before installing/upgrading DropLogic.
+            pass
+        else:
+            return create_run_id(name or "BoxMini experiment")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         ascii_name = unicodedata.normalize("NFKD", name or "BoxMini experiment").encode("ascii", "ignore").decode()
         slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")[:48].rstrip("-") or "experiment"

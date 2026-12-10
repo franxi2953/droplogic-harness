@@ -4,16 +4,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from platformdirs import user_documents_path
+
 
 def data_root() -> Path:
     configured = os.environ.get("DROPLOGIC_DATA_ROOT")
     if configured:
         return Path(configured).expanduser().resolve()
     try:
-        home = Path.home()
+        documents = user_documents_path()
     except RuntimeError:
-        home = Path.cwd()
-    return home / "Documents" / "DropLogic"
+        documents = Path.cwd() / "Documents"
+    return documents / "DropLogic"
 
 
 def experiment_dir(runs_dir: Path, run_id: str) -> Path:

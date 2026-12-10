@@ -16,8 +16,8 @@ class StartScriptSafetyTests(unittest.TestCase):
 
     def test_records_destructive_restart_actions(self) -> None:
         script = (ROOT / "start.ps1").read_text(encoding="utf-8")
-        self.assertIn('"logs"', script)
+        self.assertIn('scripts\\run_log_directory.py', script)
         self.assertIn('"start.log"', script)
-        self.assertIn("stopping dashboard process tree", script)
+        self.assertIn("stopping Harness process tree", script)
         self.assertIn("Do not use it during an active hardware run", script)
-        self.assertIn("dashboard server exited exit_code=$LASTEXITCODE", script)
+        self.assertIn("Harness server exited exit_code=$LASTEXITCODE", script)

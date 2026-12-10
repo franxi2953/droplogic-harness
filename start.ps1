@@ -7,7 +7,11 @@ param(
 Set-Location $PSScriptRoot
 
 $url = "http://127.0.0.1:8787"
-$logDirectory = Join-Path $PSScriptRoot "logs"
+$logDirectory = py -3.13 scripts\run_log_directory.py
+if ($LASTEXITCODE -ne 0 -or -not $logDirectory) {
+    throw "Cannot resolve the active Harness run log directory."
+}
+$logDirectory = ([string]$logDirectory).Trim()
 $launcherLog = Join-Path $logDirectory "start.log"
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 
