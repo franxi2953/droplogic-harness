@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>DropLogic · Context explorer</title>
+  <link rel="stylesheet" href="explorer.css">
+  <script src="explorer.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#explorer">Skip to context views</a>
+<header>
+  <p class="eyebrow">DropLogic / Harness / Context</p>
+  <h1>What reaches the model?</h1>
+  <p>A local, synthetic illustration of the current HEAP engine. No requests are sent.</p>
+</header>
+<nav aria-label="Context views">
+  <a href="#layers" data-view="layers">01 · Layers</a>
+  <a href="#resources" data-view="resources">02 · Resources</a>
+  <a href="#compaction" data-view="compaction">03 · Compaction</a>
+  <a href="#memory" data-view="memory">04 · Memory</a>
+  <a href="#handoff" data-view="handoff">05 · Handoff</a>
+</nav>
+<main id="explorer">
+<noscript><p class="notice">JavaScript is disabled. All five explanations remain visible below; interactive controls require JavaScript.</p></noscript>
+<section id="layers" aria-labelledby="layers-title">
+  <h2 id="layers-title">01 / A stable beginning, a growing middle, a fresh ending.</h2>
+  <p>Choose a region to inspect. The order is logical provider input order; the tools field and instruction envelope vary by transport.</p>
+  <div class="split">
+    <div class="stack" role="group" aria-label="Inspect a context region">
+      <button type="button" data-layer="tools" aria-pressed="true"><span>01 / TOOLS</span>Constant catalog <small>Base tools + discovery wrappers</small></button>
+      <button type="button" data-layer="system" aria-pressed="false"><span>02 / SYSTEM</span>Operating instructions <small>Stable inputs + active goal slot</small></button>
+      <button type="button" data-layer="heap" aria-pressed="false"><span>03 / MESSAGES · HEAP</span>Retained evidence <small>Resources → checkpoint → recent history</small></button>
+      <button type="button" data-layer="memory" aria-pressed="false"><span>04 / LONG-TERM MEMORY</span>Editable tail <small>Current scratchpad, up to 1,000 characters</small></button>
+      <button type="button" data-layer="state" aria-pressed="false"><span>05 / CURRENT_STATE</span>Temporary suffix <small>Fresh observation before each inference</small></button>
+    </div>
+    <div class="detail" id="layer-detail" role="status" aria-live="polite" aria-atomic="true">
+      <p class="eyebrow">01 / TOOLS</p><h3>Small catalog, explicit discovery.</h3>
+      <p>Normal HEAP starts with available base tools and search_tools/call_tool. Discovered definitions are appended to the HEAP.</p>
+      <p>DGX supplies the full catalog and fixed guides at run start.</p>
+    </div>
+  </div>
+  <details><summary>Read the full layer sequence</summary><p>TOOLS supplies callable API definitions. SYSTEM supplies Harness instructions, stable pinned inputs and a refreshable active goal slot. HEAP carries typed resources, the checkpoint and chronological evidence. The latest shared scratchpad follows the HEAP. CURRENT_STATE is last and is rebuilt independently of old tool results.</p></details>
+</section>
+<section id="resources" aria-labelledby="resources-title">
+  <h2 id="resources-title">02 / Discover now. Curate at a boundary.</h2>
+  <p>Search loads a versioned schema. Calls require a loaded matching definition and required guides. Reuse scores affect optional retention only at compaction.</p>
+  <div class="flow" aria-label="Normal HEAP discovery sequence"><span>Search tools</span><b aria-hidden="true">→</b><span>Load schema + guides</span><b aria-hidden="true">→</b><span>Validate call</span><b aria-hidden="true">→</b><span>Append result</span></div>
+  <div class="controls">
+    <label for="resource-budget">Optional schema budget <output id="resource-budget-value" for="resource-budget">800</output> synthetic units</label>
+    <input id="resource-budget" type="range" min="300" max="1200" step="100" value="800">
+    <label><input id="resource-used" type="checkbox"> Give inspect_sample three additional uses</label>
+  </div>
+  <div class="table-wrap"><table>
+    <caption>Synthetic schemas at a compaction boundary; no prior optional base</caption>
+    <thead><tr><th scope="col">Definition</th><th scope="col">Cost</th><th scope="col">Score</th><th scope="col">Disposition</th></tr></thead>
+    <tbody id="resource-rows"><tr><th scope="row">read_artifact</th><td>200</td><td>1</td><td>Required by recent call</td></tr><tr><th scope="row">summarize_sample</th><td>400</td><td>5</td><td>Optional</td></tr><tr><th scope="row">inspect_sample</th><td>300</td><td>3</td><td>Optional</td></tr><tr><th scope="row">export_sample</th><td>500</td><td>2</td><td>Optional</td></tr></tbody>
+  </table></div>
+  <p id="resource-result" class="notice" role="status" aria-live="polite" aria-atomic="true">Required definitions survive; optional candidates fill the remaining family budget in score order.</p>
+  <details><summary>Runtime selection rules beyond this small example</summary><p>The real schema budget is 8,000 estimated tokens, and guides have a separate 12,000-token budget. Required definitions may exceed these budgets. The host considers latest versions, avoids repeating bodies already in the recent suffix, and keeps a fitting prior optional base unless the proposed score improvement exceeds 10%. Final base order groups schemas before guides, preserving surviving family order. Scores reset after commit. DGX uses the full catalog instead of this discovery path.</p></details>
+</section>
+<section id="compaction" aria-labelledby="compaction-title">
+  <h2 id="compaction-title">03 / Retire a prefix. Keep the causal suffix.</h2>
+  <p>At a safe boundary, old evidence becomes a validated checkpoint. The latest five causal groups and everything after their first entry remain chronological.</p>
+  <div class="controls two">
+    <label for="capacity">Context capacity C<select id="capacity"><option value="130000">130,000 tokens · default</option><option value="64000">64,000 tokens · example</option><option value="32000">32,000 tokens · example</option></select></label>
+    <label for="request-size">Estimated request <output id="size-value" for="request-size">104,000</output> tokens<input id="request-size" type="range" min="20000" max="120000" step="1000" value="104000"></label>
+  </div>
+  <p id="budget-result" class="notice" role="status" aria-live="polite" aria-atomic="true">At default capacity: reserve 16,000; threshold 100,000. A request of 104,000 reaches the threshold.</p>
+  <div class="controls"><label><input id="pending" type="checkbox"> A tool call is still pending</label><button type="button" id="compact">Preview boundary</button><button type="button" id="reset-compact">Reset preview</button></div>
+  <div class="epoch" id="epoch-diagram" aria-label="Synthetic HEAP epoch before compaction">
+    <div class="epoch-old"><span class="eyebrow" id="old-label">Old prefix</span><p id="old-description">Earlier user constraints, calls and confirmed results.</p></div>
+    <div class="epoch-recent"><span class="eyebrow">Protected suffix</span><p>5 complete causal groups + interleaved messages and resources.</p></div>
+    <div class="epoch-tail"><span class="eyebrow">Fresh tail</span><p>Current memory → CURRENT_STATE.</p></div>
+  </div>
+  <p id="compact-result" role="status" aria-live="polite" aria-atomic="true">Epoch 0 · Preview only. The real compactor also validates the rebuilt full request.</p>
+  <details><summary>What happens if summarization or fitting fails?</summary><p>No pending calls may be compacted. Summaries must be nonempty and at most 3,000 estimated tokens. Failed summary validation leaves the original HEAP intact. A failed session save rolls back the commit. If the rebuilt request still does not fit, inference stops with a diagnostic. Original saved requests and artifacts remain available; historical checkpoints do not establish current physical state.</p></details>
+</section>
+<section id="memory" aria-labelledby="memory-title">
+  <h2 id="memory-title">04 / One small scratchpad, outside the history.</h2>
+  <p>Shared dashboard memory persists across runs using the same runs directory. Each edit replaces the complete block with an expected revision. Live state and newer user instructions take precedence.</p>
+  <div class="split">
+    <div>
+      <label for="memory-text">Synthetic scratchpad · 1,000 characters maximum</label>
+      <textarea id="memory-text" rows="4" maxlength="1000">Use artifact IDs when citing synthetic sample results.</textarea>
+      <p><output id="memory-count" for="memory-text">53</output> / 1,000 characters · demo revision <span id="memory-revision">1</span></p>
+      <label><input id="stale-memory" type="checkbox"> Simulate a stale expected revision</label>
+      <div class="controls"><button type="button" id="save-memory">Replace local block</button><button type="button" id="clear-memory">Clear local block</button></div>
+      <p id="memory-result" role="status" aria-live="polite" aria-atomic="true">This demo stores text in page memory only; reload restores the sample.</p>
+    </div>
+    <div class="detail">
+      <p class="eyebrow">Actual request order</p>
+      <ol class="memory-order"><li>Stable tools + SYSTEM</li><li>Growing HEAP <small>Cache endpoints stay before the mutable tail</small></li><li><strong>Latest LONG_TERM_MEMORY</strong></li><li>CURRENT_STATE</li></ol>
+      <p>The real revision is a SHA-256 of the content; this demo uses a counter. No local storage or files are written.</p>
+    </div>
+  </div>
+  <details><summary>Memory is different from pinned instructions and checkpoints</summary><p>Pinned operating context is captured in SYSTEM. A checkpoint summarizes a run's retired evidence. Shared memory lives in &lt;runs_dir&gt;/.agent-memory/memory.json and is limited to 1,000 content characters plus envelope metadata. Its edit content is redacted in the normal event log, although saved provider requests contain the text sent. Old named shared notes are disabled; run-local handoff notes remain separate.</p></details>
+</section>
+<section id="handoff" aria-labelledby="handoff-title">
+  <h2 id="handoff-title">05 / Change the envelope. Carry the latest run.</h2>
+  <p>The authoritative run snapshot carries checkpoint, epoch, resources and recent evidence across profiles. Switching back uses the latest shared snapshot.</p>
+  <div class="flow"><span>run-memory.json</span><b aria-hidden="true">→</b><span>Deterministic adapter</span><b aria-hidden="true">→</b><span>Destination format</span></div>
+  <div class="controls two">
+    <label for="transport">Destination transport<select id="transport"><option value="responses">Responses</option><option value="chat_completions">Chat Completions</option><option value="anthropic_messages">Anthropic Messages</option></select></label>
+    <label><input id="handoff-pending" type="checkbox"> Simulate an unresolved call in the source</label>
+  </div>
+  <p id="handoff-result" class="notice" role="status" aria-live="polite" aria-atomic="true">Choose a destination to inspect a synthetic read_artifact call/result pair.</p>
+  <figure><figcaption>Format preview · synthetic call ID demo-7 · no execution</figcaption><pre id="wire-preview" tabindex="0" aria-label="Synthetic destination wire format"><code>Call demo-7: read_artifact({"id":"sample-A"})
+Result demo-7: {"ok":true,"artifact":"sample-A"}</code></pre></figure>
+  <details><summary>What is preserved, archived, or blocked?</summary><p>Supported messages, accessible reasoning, IDs, images, artifacts and call/result pairing are converted. Original signed/encrypted reasoning is archived off-context in responses/handoffs/; signatures cannot cross providers. Unsupported blocks, wrong run IDs or pending calls block transfer before replacing shared state. The adapter never executes or retries recorded calls. Shared state is saved atomically before the profile copy. A transfer does not promise provider cache reuse.</p></details>
+</section>
+</main>
+<footer><p>Source reference: a4a8424383b8 · HEAP default, with DGX exceptions · Synthetic examples</p></footer>
+</body>
+</html>
