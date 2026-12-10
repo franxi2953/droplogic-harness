@@ -104,8 +104,8 @@ MCP or hardware, run:
 ```bash
 python scripts/probe_provider_conversation_contract.py \
   --config config.toml \
-  --profiles gpt-5-6-sol claude-opus-4-8 \
-  --output provider-contract-report.json \
+  --profiles YOUR_RESPONSES_PROFILE YOUR_ANTHROPIC_PROFILE \
+  --output ../provider-contract-report.json \
   --reasoning-effort low
 ```
 

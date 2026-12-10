@@ -110,14 +110,3 @@ over the MCP-only polling instructions.
 fast completion before subscribe, failed temperature routines, operation/run
 replacement, threshold and changed conditions, timeout without external events,
 retry exhaustion, persisted subscriptions/outbox, and context projection.
-DropLogic's `tests/test_execution_wait_observation.py` reproduces the original
-stale-wait contradiction and checks bounded waiting, completion, pause and failure.
-
-## Implementation checkout and deployment
-
-The matching DropLogic changes are in the sibling `DropLogic-event-observers`
-worktree, based on lab commit `e9aa6fb`. The older primary DropLogic checkout has
-pre-existing uncommitted changes, so it was not reset or replaced. Harness's
-lab-only Anthropic cache changes were preserved with a three-way merge. Original
-deployed files were backed up on lab under
-`C:/Users/example/event-wakeup-backup-1ac7b3` before activation.

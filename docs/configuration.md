@@ -24,7 +24,7 @@ Open **Tools → Settings** to edit the primary configuration visually. Model
 profiles can be added or removed; API keys, tokens and webhook secrets are
 masked, with explicit show/hide and clear controls. **Save & apply** validates
 settings, writes the primary config atomically and keeps a private
-`.settings-backup`. Credentials never enter run events or model context.
+`.settings-backup`. Treat run events and model context captures as private. Operator-supplied messages and tool output can contain sensitive values.
 
 Models, API credentials, webhook notifications and capture destinations apply
 without restarting hardware. An active AI request keeps its original model
