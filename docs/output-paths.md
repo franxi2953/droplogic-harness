@@ -18,7 +18,7 @@ root = '~/LabData/DropLogic'
 ```text
 Documents/DropLogic/
   Runs/
-    20261207T143000Z_melting-curve_a1b2c3d4/
+    <run-id>/
       run.json
       events.jsonl
       captures/                  # images, plans, recordings and exports

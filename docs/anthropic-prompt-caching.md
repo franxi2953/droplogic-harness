@@ -1,9 +1,6 @@
 # Claude prompt caching
 
-Implemented 2026-09-16 for the `anthropic_messages` adapter. It is enabled by
-default after restarting the harness. Responses and DGX retain their wire APIs;
-all transports share causal compaction boundaries and bounded metadata-only
-response recovery. Summary-call accounting applies to all transports.
+The `anthropic_messages` adapter supports provider prompt caching.
 
 ## Request layout and authority
 
@@ -23,11 +20,6 @@ Compaction clears the boundary because its old index no longer identifies the
 same prefix. Explicit mode uses at most four slots; automatic mode keeps its
 existing slot allocation. Metrics expose `restored_cache_boundary` and
 `previous_boundary_message_index` for diagnosis. TTL remains `1h`.
-
-This avoids relying solely on a compatible gateway's backward cache lookup.
-It does not prove RKAPI honors the TTL or guarantee a cache hit: assess actual
-usage on subsequent runs. Misses observed after 35–125 seconds with `1h` in
-every request cannot be explained simply by a five-minute expiry.
 
 Policy `stable_transcript_suffix_v4` moves selected guides out of `system` and
 into the replaceable message suffix.
@@ -136,7 +128,7 @@ reuse, measured from request start (generation time counts). Writes cost more
 supported. Changing TTL or model requires a fresh measurement;
 neither client-side markers nor an accepted HTTP request guarantee a cache hit.
 
-## Consumption and paper methodology
+## Interpreting usage
 
 For Anthropic, total input is the sum of three disjoint fields:
 
@@ -158,75 +150,8 @@ treated as agent planning or guide-selection turns. This does not retroactively
 recover usage missing from old runs, and other auxiliary features such as
 AI-generated run names have not been audited by this change.
 
-OpenRouter price normalization remains separate from measured gateway usage.
-Keep old paper runs unchanged and label future runs with their cache policy and
-TTL. Do not substitute hypothetical cache savings into measured historical runs.
+## Verification
 
-## Verification and current limitation
+Run `python -m pytest -q tests/test_anthropic_cache.py tests/test_provider_conversation_contract.py` for synthetic evidence of request construction and transcript continuity. To evaluate cache reuse against a configured endpoint, compare the provider's reported read, creation and uncached input tokens across successive requests. Live requests may incur charges.
 
-Regression coverage includes 30-round loops with a 26k-character current state,
-21k-character guide and 52k-character tool schema, in both cache modes. Each request
-contains one state snapshot and one guide copy, complete tool pairs and unchanged
-thinking signatures; only real exchanges grow the transcript. No snapshot-driven
-compaction occurs. Changed guide selection replaces the guide block; declaration
-alerts never alter the cached base instructions.
-
-An offline reconstruction of the captured `20000101_000000_example_00000000` round-10
-request reduced serialized size from 241,515 to 133,631 characters (~45%). The
-13-step ledger went from 12,914 to 4,471 characters. Essential machine state,
-objective, waits and actual tool exchanges were retained. This is a construction
-measurement, not a new model request or a claim about token billing/cache hits.
-
-Additional 120-round tests cover each transport, guide changes, event continuations,
-multiple budget boundaries, parallel tool batches, retained goals/current state,
-and metadata-only response repair without replaying tools. These are offline
-transport tests, not claims of physical protocol completion or measured cache hits.
-
-Unit/integration tests exercise immutable prefixes despite state/guide changes,
-large tool batches, signed thinking, complete tool-result pairing, budget and
-retry compaction, missing usage, TTL accounting, low-reuse protection, and summary
-accounting across all transports.
-
-A bounded synthetic diagnostic is provided. It makes billable requests to the
-selected configured Claude endpoint, with no MCP or hardware calls:
-
-```powershell
-py -3.13 scripts/probe_anthropic_cache.py --profile claude-opus-4-8 --rounds 5 --output artifacts/cache-probe.json
-```
-
-Use `--mode identical` as an exact-request control or `--mode incremental` for
-the explicit-only variant. It returns nonzero unless all post-first requests
-report at least 50% cache reuse. A small nonzero cache-read count is not success.
-Request hashes and raw usage are included in the report; keys are never included.
-
-On 2026-09-16 the configured gateway reported intermittent hits, including
-approximately 99.7% reuse in some automatic-mode requests, but also repeated
-near-total cache writes. An Opus 4.8 control sent an identical request three
-times (matching SHA-256) and received 13 cache-read versus 8,288 cache-creation
-tokens each time. The final append-only diagnostic likewise failed the stable
-reuse criterion for both Opus models. Consequently, a dependable cost reduction
-has **not** been established on this gateway. Routing/cache support or usage
-reporting may be responsible; these observations do not identify which one.
-
-See [recorded diagnostic usage](anthropic-cache-probe-results-2026-09-16.json).
-This is synthetic usage, not a new scientific primitive run or a direct audit of
-an Anthropic invoice. Evaluate the next real run's measured cache reads/writes;
-fixing prompt ordering alone cannot guarantee equal costs between models.
-
-## Sources
-
-- [Anthropic: prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
-  — automatic caching, tools/system/messages hierarchy, four-breakpoint limit,
-  20-block lookback, token fields, thinking preservation and TTL pricing.
-- [Anthropic: extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)
-  — preserving returned thinking blocks during tool continuations.
-
-The primary caching guidance was retrieved on 2026-09-16 and rechecked 2026-09-17.
-The early-compaction cost guard was harness policy, not an Anthropic requirement,
-and is removed in v3. `scripts/benchmark_context_cache.py` performs hardware-free
-live replays of saved real-run prompts with raw usage and full request/response
-artifacts. Each experiment uses its own static namespace to distinguish cold
-starts; `--thinking` retains captured reasoning settings. Responses profiles can
-serve as a measured text/schema baseline, with Claude signatures removed. Report
-gateway usage as such, including misses and errors; do not claim equivalence to
-the Codex application's private harness or a provider invoice.
+[Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Anthropic extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)

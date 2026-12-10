@@ -1,46 +1,7 @@
 # Selecting models by API provider
 
-The laboratory model picker and Settings default picker group profiles by API
-service: RKAPI, OpenRouter, DGX, or another configured endpoint. Model vendor
-and API provider are distinct: a Claude model can be served by either RKAPI
-or OpenRouter. The selected option includes the provider name.
+The dashboard groups configured profiles by API service. A model can be available through several services. Each profile needs a distinct ID, provider URL, wire API and a model ID supported by that endpoint. Use the provider's current catalog when entering these values.
 
-Settings groups model profiles under collapsible provider sections. Individual
-models start folded. Grouping does not reorder the configuration array, so
-editing, removing, and testing a profile still target its original identity.
+Open **Tools → Settings** to add profiles and configure credentials, then select the profile for the next turn. Choose an `api_key_env` environment variable or a named private key from `ai.api_keys`. Keep values and private gateway URLs outside version control. Testing a profile submits a model request and can incur charges.
 
-OpenRouter counterparts have independent `openrouter-…` profile IDs, use
-`https://openrouter.ai/api/v1`, and share `ai.api_keys.openrouter` in private
-`config.toml`. RKAPI credentials are never copied into OpenRouter profiles.
-Changing the shared key through Save & apply affects subsequent turns without
-an MCP restart. Existing selected profiles and the common context budget remain
-unchanged when installing counterparts.
-
-Exact counterparts confirmed in the OpenRouter catalog on 2026-10-09:
-
-| RKAPI model | OpenRouter model | API format |
-|---|---|---|
-| claude-opus-5 | anthropic/claude-opus-5 | Anthropic Messages |
-| claude-opus-4-8 | anthropic/claude-opus-4.8 | Anthropic Messages |
-| gpt-5.6-terra | openai/gpt-5.6-terra | Responses |
-| gpt-5.6-sol | openai/gpt-5.6-sol | Responses |
-| gpt-6-sol | openai/gpt-6-sol | Responses |
-| gpt-6.1-sol | openai/gpt-6.1-sol | Responses |
-
-GPT-6 Terra was absent from the catalog and its exact model endpoint returned
-404. It remains available through RKAPI; no different model is substituted.
-An API Recorder route is a separate provider, not an additional RKAPI model.
-
-`backend.provider_profiles.add_openrouter_profiles` builds an additive Settings
-document from configured RKAPI routes. It preserves existing counterpart edits
-and returns unavailable model names instead of inventing aliases.
-
-Validation:
-
-- `python -m pytest -q tests/test_provider_profiles.py tests/test_settings.py tests/test_responses_session_routing.py`
-- `node scripts/test_provider_groups.mjs`
-- `node scripts/test_live_ui_updates.mjs`
-
-Live API validation covered all six counterparts: an offline echo tool call
-followed by another request containing the tool result, using the Harness API
-client and configured reasoning options. No hardware tool was dispatched.
+For offline regression coverage, run `python -m pytest -q tests/test_provider_profiles.py tests/test_settings.py tests/test_responses_session_routing.py`. [Configuration and profile examples](configuration.md) · [Provider conversation contract](provider-conversation-contract.md)

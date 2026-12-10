@@ -8,4 +8,4 @@
 
 Validation: `npm test`, `npm run test:lineage`, `npm run test:navigation`, and `python -m pytest tests/test_run_event_window.py tests/test_dashboard_guards.py -q`. Navigation tests use a fake WebSocket; no hardware commands are issued.
 
-Deployment: static assets activate on browser reload. Backend changes require a harness restart; the current harness owns the MCP subprocess, so that restart must be coordinated with the lab operator. Preserve the lab's existing context-inspector edits when updating the repository.
+Deployment: static assets activate on browser reload. Backend changes require a harness restart; the current harness owns the MCP subprocess, so that restart must be coordinated with the lab operator.

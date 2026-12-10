@@ -34,15 +34,6 @@ An unresolved tool call blocks loading or switching. It is never retried by the
 adapter. Unsupported wire blocks and incompatible run IDs fail before writing
 any new state. Shared snapshots are saved atomically before profile copies.
 
-## Validation and activation
+## Offline tests
 
-Regression coverage includes 102 UI calibration jogs, existing imported logs,
-canonical manual results, GPT → Claude → GPT, stale profile copies, upgrade,
-pending actions, cross-run isolation and all three provider wire formats.
-The actual lab run's calibration events and saved GPT HEAP were also replayed
-in a local temporary directory, with no inference or hardware calls.
-
-Deployment writes source files only. It does not restart the Harness or MCP,
-modify active run files, or migrate the running process's in-memory context.
-The running process continues with its already imported code; activation waits
-until its next normal start after the important run is finished.
+Run `python -m pytest -q tests/test_context_transfer.py tests/test_external_context_events.py` to check provider handoff and external event import with local fixtures.

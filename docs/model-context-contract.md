@@ -197,11 +197,11 @@ action, and never infer goal completion. Genuine user questions/blocker messages
 and armed waits are not retried. Exhaustion is a visible error with the goal left
 active. Model requests, captures, usage and retry attempts remain recorded.
 
-## Example
+## Synthetic example
 
 ```json
 {
-  "current_time": "2026-10-12T16:00:00Z",
+  "current_time": "2000-01-01T00:00:00Z",
   "CURRENT_STATE_ESSENTIAL": {
     "HARDWARE": {
       "system": {"mcp_running": true, "loaded": true, "name": "boxmini"},

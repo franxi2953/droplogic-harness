@@ -56,7 +56,7 @@ intervening change. Notes are context for analysis, not measurement data.
 Each analysis session has `session.json`, `workspace/`, and `artifacts/` beneath
 `/runs/<session_id>`. With `[paths].root`, `/runs` maps to
 `Documents/DropLogic/.researcher/runs`; completed artifacts are copied to
-`Experiments/<run-id>/analysis/<session-id>/artifacts/`. The Docker workspace
+`Runs/<run-id>/analysis/<session-id>/artifacts/`. The Docker workspace
 and credentials remain outside the experiment folder. Conversations, tool
 events, model metadata and accepted
 requests live in `/runs/.researcher.sqlite3` with SQLite WAL persistence. These
