@@ -1,0 +1,62 @@
+site_name: DropLogic Harness
+site_description: A local console for experiments, model context, and run analysis.
+site_url: https://franxi2953.github.io/droplogic-harness/
+strict: true
+validation:
+  nav:
+    not_found: warn
+    omitted_files: warn
+  links:
+    not_found: warn
+    unrecognized_links: warn
+    anchors: warn
+theme:
+  name: material
+  language: en
+  logo: assets/droplets-mark-light.svg
+  favicon: assets/droplets-mark-light.svg
+  font: false
+  palette:
+    scheme: default
+  features:
+    - navigation.indexes
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+plugins:
+  - search
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences
+extra_css:
+  - stylesheets/extra.css
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation and first run: installation.md
+      - Visual user guide: visual-user-guide.md
+      - Navigation and history: harness-navigation.md
+      - Configuration: configuration.md
+      - Output paths: output-paths.md
+  - Model context:
+      - Visual context guide: visual-context.md
+      - Context contract: model-context-contract.md
+      - Context budget: model-context-budget.md
+      - Imports and model handoff: context-import-and-model-handoff.md
+      - Event observers: event-observers.md
+  - Providers and caching:
+      - Model selection: provider-model-selection.md
+      - Conversation contract: provider-conversation-contract.md
+      - Cache settings: prompt-cache-settings.md
+      - Claude prompt caching: anthropic-prompt-caching.md
+  - Runs and analysis:
+      - Run reports: reporting.md
+      - Report generation: report-mcp.md
+      - Results Analysis: results-analysis.md
+      - Recording batch runs: dgx-primitive-batch-howto.md
+  - Maintenance:
+      - Preparing a release: publication.md

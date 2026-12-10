@@ -19,4 +19,4 @@ git log --all --name-status --oneline
 git for-each-ref --format='%(refname)'
 ```
 
-Keep local review output private when it includes sensitive filenames or historical material. [Installation and smoke test](installation.md) · [Contributing](../CONTRIBUTING.md) · [Handling an exposure](../SECURITY.md)
+Keep local review output private when it includes sensitive filenames or historical material. [Installation and smoke test](installation.md) · [Contributing](https://github.com/franxi2953/droplogic-harness/blob/main/CONTRIBUTING.md) · [Handling an exposure](https://github.com/franxi2953/droplogic-harness/blob/main/SECURITY.md)
