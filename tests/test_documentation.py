@@ -1,16 +1,30 @@
 """Exercise failures in disposable repositories and built-site fixtures."""
+from contextlib import contextmanager
 import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 spec = importlib.util.spec_from_file_location("documentation", Path(__file__).resolve().parents[1] / "scripts/check_documentation.py")
 doc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(doc)
+
+
+@contextmanager
+def cp1252_default_encoding():
+    """Emulate Windows Python 3.13 text I/O when no encoding is supplied."""
+    original_read_text = Path.read_text
+
+    def windows_read_text(path, encoding=None, errors=None, **kwargs):
+        return original_read_text(path, encoding=encoding or "cp1252", errors=errors, **kwargs)
+
+    with patch.object(Path, "read_text", windows_read_text):
+        yield
 
 
 class SourceTests(unittest.TestCase):
@@ -30,7 +44,7 @@ class SourceTests(unittest.TestCase):
     def write(self, path, text):
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+        target.write_text(text, encoding="utf-8")
 
     def save(self):
         self.write("mkdocs.yml", yaml.safe_dump(self.config, sort_keys=False))
@@ -43,6 +57,22 @@ class SourceTests(unittest.TestCase):
         summary, errors, _ = doc.check_sources(self.root)
         self.assertEqual(errors, [])
         self.assertEqual(summary["canonical_pages"], 2)
+
+    def test_utf8_sources_with_cp1252_default(self):
+        # U+201D includes byte 0x9D in UTF-8, which CP1252 cannot decode.
+        self.config["site_name"] = "Documentación “例”"
+        self.registry["external_markdown"]["README.md"]["reason"] = "Entrada “例”"
+        self.write("mkdocs.yml", yaml.safe_dump(self.config, allow_unicode=True))
+        self.write("scripts/documentation-sources.json", json.dumps(self.registry, ensure_ascii=False))
+        self.write("README.md", "# Documentación “例”\n[Docs](docs/index.md)\n")
+        self.write("docs/model-context/example.md", "# Contexto “例”\n")
+        with cp1252_default_encoding():
+            with self.assertRaises(UnicodeDecodeError):
+                (self.root / "README.md").read_text()
+            summary, errors, config = doc.check_sources(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual(summary["canonical_pages"], 2)
+        self.assertEqual(config["site_name"], "Documentación “例”")
 
     def test_orphan_document(self):
         self.write("docs/model-context/orphan.md", "# Orphan\n")
@@ -117,11 +147,11 @@ class SiteTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "guide").mkdir()
-        (self.root / "index.html").write_text('<a href="guide/#section">Guide</a><iframe src="demo.html"></iframe><link href="style.css" rel="stylesheet">')
-        (self.root / "guide/index.html").write_text('<h1 id="section">Guide</h1><a href="../">Home</a>')
-        (self.root / "demo.html").write_text('<img src="picture.svg#mark" srcset="picture.svg 1x, picture.svg 2x">')
-        (self.root / "picture.svg").write_text('<svg><g id="mark"/></svg>')
-        (self.root / "style.css").write_text('body {background:url("picture.svg")}')
+        (self.root / "index.html").write_text('<a href="guide/#section">Guide</a><iframe src="demo.html"></iframe><link href="style.css" rel="stylesheet">', encoding="utf-8")
+        (self.root / "guide/index.html").write_text('<h1 id="section">Guide</h1><a href="../">Home</a>', encoding="utf-8")
+        (self.root / "demo.html").write_text('<img src="picture.svg#mark" srcset="picture.svg 1x, picture.svg 2x">', encoding="utf-8")
+        (self.root / "picture.svg").write_text('<svg><g id="mark"/></svg>', encoding="utf-8")
+        (self.root / "style.css").write_text('body {background:url("picture.svg")}', encoding="utf-8")
 
     def audit(self):
         return doc.audit_site(self.root, "https://example.test/repo/")
@@ -133,8 +163,22 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(summary["iframes"], 1)
         self.assertEqual(summary["local_references"], 8)
 
+    def test_utf8_site_with_cp1252_default(self):
+        (self.root / "index.html").write_text(
+            '<p>Documentación “例”</p><a href="picture.svg#例">SVG</a>'
+            '<a href="guide/#例">Guide</a><link href="style.css" rel="stylesheet">', encoding="utf-8")
+        (self.root / "guide/index.html").write_text('<h1 id="例">例</h1>', encoding="utf-8")
+        (self.root / "picture.svg").write_text('<svg><g id="例"/><g id="mark"/></svg>', encoding="utf-8")
+        (self.root / "style.css").write_text('/* “例” */ body {background:url("picture.svg#例")}', encoding="utf-8")
+        with cp1252_default_encoding():
+            with self.assertRaises(UnicodeDecodeError):
+                (self.root / "index.html").read_text()
+            summary, errors = self.audit()
+        self.assertEqual(errors, [])
+        self.assertEqual(summary["local_references"], 7)
+
     def test_broken_anchor(self):
-        (self.root / "guide/index.html").write_text('<h1 id="other">Guide</h1>')
+        (self.root / "guide/index.html").write_text('<h1 id="other">Guide</h1>', encoding="utf-8")
         self.assertIn("missing anchor", "\n".join(self.audit()[1]))
 
     def test_missing_asset_and_iframe(self):
@@ -145,16 +189,16 @@ class SiteTests(unittest.TestCase):
         self.assertIn("broken link/asset: style.css: picture.svg", errors)
 
     def test_absolute_link_escaping_pages_prefix(self):
-        (self.root / "index.html").write_text('<a href="/guide/">Guide</a>')
+        (self.root / "index.html").write_text('<a href="/guide/">Guide</a>', encoding="utf-8")
         self.assertIn("escapes Pages prefix", "\n".join(self.audit()[1]))
 
     def test_absolute_pages_link_and_percent_encoded_anchor(self):
-        (self.root / "index.html").write_text('<a href="/repo/guide/#s%C3%A9ction">Guide</a>')
-        (self.root / "guide/index.html").write_text('<h1 id="séction">Guide</h1>')
+        (self.root / "index.html").write_text('<a href="/repo/guide/#s%C3%A9ction">Guide</a>', encoding="utf-8")
+        (self.root / "guide/index.html").write_text('<h1 id="séction">Guide</h1>', encoding="utf-8")
         self.assertEqual(self.audit()[1], [])
 
     def test_external_links_are_not_contacted(self):
-        (self.root / "index.html").write_text('<a href="https://external.invalid/missing">External</a>')
+        (self.root / "index.html").write_text('<a href="https://external.invalid/missing">External</a>', encoding="utf-8")
         self.assertEqual(self.audit()[1], [])
 
 

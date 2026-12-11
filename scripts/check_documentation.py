@@ -39,7 +39,7 @@ def public_files(root):
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root, check=True, capture_output=True,
     )
-    return {p for p in result.stdout.decode().split("\0") if p}
+    return {p for p in result.stdout.decode("utf-8").split("\0") if p}
 
 
 def markdown_file(path):
@@ -48,8 +48,8 @@ def markdown_file(path):
 
 def check_sources(root):
     root = Path(root).resolve()
-    config = yaml.load((root / "mkdocs.yml").read_text(), Loader=UniqueLoader)
-    registry = json.loads((root / "scripts/documentation-sources.json").read_text())
+    config = yaml.load((root / "mkdocs.yml").read_text(encoding="utf-8"), Loader=UniqueLoader)
+    registry = json.loads((root / "scripts/documentation-sources.json").read_text(encoding="utf-8"))
     if registry.get("version") != 1:
         raise ValueError("unsupported documentation registry version")
     public = public_files(root)
@@ -104,7 +104,7 @@ def check_sources(root):
         if not rule.get("reason") or rule.get("kind") not in {"entrypoint", "runtime", "legal"}:
             errors.append(f"invalid external classification: {path}")
             continue
-        content = (root / path).read_text()
+        content = (root / path).read_text(encoding="utf-8")
         if rule["kind"] == "entrypoint":
             target = rule.get("target", "")
             if not target.startswith("docs/") or target[5:] not in docs:
@@ -124,7 +124,7 @@ def check_sources(root):
     for path in sorted({"docs/" + p for p in docs} | external):
         if not (root / path).is_file():
             continue
-        for target in re.findall(re.escape(repo_prefix) + r"([^\s)#>]+)", (root / path).read_text()):
+        for target in re.findall(re.escape(repo_prefix) + r"([^\s)#>]+)", (root / path).read_text(encoding="utf-8")):
             if unquote(target) not in public:
                 errors.append(f"repository link missing: {path}: {target}")
     return {"canonical_pages": len(docs), "nav_entries": len(entries),
@@ -161,7 +161,7 @@ def audit_site(site, site_url):
 
     def document(path):
         if path not in parsed:
-            parsed[path] = References(path.read_text())
+            parsed[path] = References(path.read_text(encoding="utf-8"))
         return parsed[path]
 
     sources = sorted(site.rglob("*.html")) + sorted(site.rglob("*.css"))
@@ -171,7 +171,7 @@ def audit_site(site, site_url):
         if source.suffix == ".html":
             links = document(source).links
         else:
-            links = [("css", a or b or c) for a, b, c in re.findall(r'''url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]*))\s*\)''', source.read_text())]
+            links = [("css", a or b or c) for a, b, c in re.findall(r'''url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]*))\s*\)''', source.read_text(encoding="utf-8"))]
         for tag, link in links:
             if urlsplit(link).scheme in {"data", "mailto", "tel", "javascript"}:
                 continue
