@@ -52,7 +52,9 @@ python -m pip install -r requirements-docs.txt
 python -m mkdocs serve
 ```
 
-Open <http://127.0.0.1:8000>. In Windows PowerShell, create the environment with `py -3.13 -m venv .venv-docs`, then use `.\.venv-docs\Scripts\python.exe` for the pip and MkDocs commands. Run `python -m mkdocs build --strict --site-dir /tmp/harness-docs-preview` for a static build outside the repository; on Windows, use `--site-dir "$env:TEMP/harness-docs-preview"`.
+Open <http://127.0.0.1:8000>. In Windows PowerShell, create the environment with `py -3.13 -m venv .venv-docs`, then use `.\.venv-docs\Scripts\python.exe` for the pip and MkDocs commands. Run `python scripts/check_documentation.py --build --site-dir /tmp/harness-docs-preview` to check source coverage, build strictly and audit local links, anchors and assets; on Windows, use `--site-dir "$env:TEMP/harness-docs-preview"`.
+
+Reader documentation lives once under `docs/`, in folders matching the site navigation. See [documentation maintenance](docs/maintenance/documentation.md) for adding pages, checking external Markdown and distinguishing runtime instructions.
 
 The **Documentation** GitHub Actions workflow runs only from **Run workflow**. Its default builds and checks the site without deploying. After configuring GitHub Pages to use **GitHub Actions**, a maintainer can explicitly select **Publish to GitHub Pages** in a manual run. Deployment uses the `github-pages` environment and its configured protection rules. No push or pull request triggers deployment.
 

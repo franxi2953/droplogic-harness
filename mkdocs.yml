@@ -47,6 +47,7 @@ nav:
       - Context contract: model-context/model-context-contract.md
       - Context budget: model-context/model-context-budget.md
       - Imports and model handoff: model-context/context-import-and-model-handoff.md
+      - Researcher context: model-context/researcher-context.md
       - Event observers: model-context/event-observers.md
   - Providers and caching:
       - Model selection: providers-and-caching/provider-model-selection.md
@@ -54,9 +55,15 @@ nav:
       - Cache settings: providers-and-caching/prompt-cache-settings.md
       - Claude prompt caching: providers-and-caching/anthropic-prompt-caching.md
   - Runs and analysis:
+      - Benchmarks: runs-and-analysis/benchmarks.md
+      - Researcher interface: runs-and-analysis/researcher-interface.md
       - Run reports: runs-and-analysis/reporting.md
       - Report generation: runs-and-analysis/report-mcp.md
       - Results Analysis: runs-and-analysis/results-analysis.md
       - Recording batch runs: runs-and-analysis/dgx-primitive-batch-howto.md
   - Maintenance:
+      - Contributing: maintenance/contributing.md
+      - Security: maintenance/security.md
+      - Frontend vendor maintenance: maintenance/frontend-vendor.md
+      - Documentation maintenance: maintenance/documentation.md
       - Preparing a release: maintenance/publication.md

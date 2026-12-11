@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "external_markdown": {
+    "README.md": {
+      "kind": "entrypoint",
+      "reason": "Repository introduction, first launch and links to canonical guides.",
+      "target": "docs/index.md",
+      "max_lines": 90
+    },
+    "CONTRIBUTING.md": {
+      "kind": "entrypoint",
+      "reason": "Conventional contribution entry with a link to the full guide.",
+      "target": "docs/maintenance/contributing.md",
+      "max_lines": 12
+    },
+    "SECURITY.md": {
+      "kind": "entrypoint",
+      "reason": "Conventional security entry and vulnerability reporting channel.",
+      "target": "docs/maintenance/security.md",
+      "max_lines": 12
+    },
+    "benchmarks/README.md": {
+      "kind": "entrypoint",
+      "reason": "Directory entry linking the canonical benchmark guide.",
+      "target": "docs/runs-and-analysis/benchmarks.md",
+      "max_lines": 8
+    },
+    "researcher/INTERFACE.md": {
+      "kind": "entrypoint",
+      "reason": "Compatibility entry linking the canonical HTTP and lifecycle contract.",
+      "target": "docs/runs-and-analysis/researcher-interface.md",
+      "max_lines": 8
+    },
+    "researcher/context/README.md": {
+      "kind": "entrypoint",
+      "reason": "Directory entry linking the human explanation of runtime attachments.",
+      "target": "docs/model-context/researcher-context.md",
+      "max_lines": 8
+    },
+    "researcher/context/core_researcher/README.md": {
+      "kind": "entrypoint",
+      "reason": "Directory entry; runtime instructions remain alongside it.",
+      "target": "docs/model-context/researcher-context.md",
+      "max_lines": 8
+    },
+    "frontend/vendor/README.md": {
+      "kind": "entrypoint",
+      "reason": "Bundle provenance and license attribution with a link to maintenance.",
+      "target": "docs/maintenance/frontend-vendor.md",
+      "max_lines": 10
+    },
+    "context/harness-instructions.md": {
+      "kind": "runtime",
+      "reason": "System instructions loaded by the HEAP provider.",
+      "evidence": "backend/heap_provider.py"
+    },
+    "context/boxmini/harness-mode.md": {
+      "kind": "runtime",
+      "reason": "BoxMini operating layer loaded by harness context.",
+      "evidence": "backend/harness_context.py"
+    },
+    "researcher/context/core_researcher/core_researcher_context.md": {
+      "kind": "runtime",
+      "reason": "First Researcher instruction attachment and entrypoint.",
+      "evidence": "researcher/context/core_researcher/manifest.json"
+    },
+    "researcher/context/core_researcher/figure_style.md": {
+      "kind": "runtime",
+      "reason": "Researcher figure instructions attached by the runtime manifest.",
+      "evidence": "researcher/context/core_researcher/manifest.json"
+    },
+    "researcher/context/core_researcher/scientific_reporting.md": {
+      "kind": "runtime",
+      "reason": "Researcher reporting instructions attached by the runtime manifest.",
+      "evidence": "researcher/context/core_researcher/manifest.json"
+    },
+    "frontend/vendor/elkjs-LICENSE.md": {
+      "kind": "legal",
+      "reason": "Full EPL-2.0 license distributed alongside the unmodified bundle.",
+      "evidence": "frontend/vendor/elk.bundled.js"
+    }
+  }
+}

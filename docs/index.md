@@ -46,8 +46,9 @@ Choose where local files are written with [output configuration](getting-started
 | Context and observations | [Visual context](model-context/visual-context.md) · [Event observers](model-context/event-observers.md) |
 | Models and request behavior | [Model selection](providers-and-caching/provider-model-selection.md) · [Provider contract](providers-and-caching/provider-conversation-contract.md) |
 | Prompt caching | [Cache settings](providers-and-caching/prompt-cache-settings.md) · [Claude caching](providers-and-caching/anthropic-prompt-caching.md) |
-| Reports and analysis | [Run reports](runs-and-analysis/reporting.md) · [Results Analysis](runs-and-analysis/results-analysis.md) |
-| Release preparation | [Publication checklist](maintenance/publication.md) |
+| Reports and analysis | [Run reports](runs-and-analysis/reporting.md) · [Results Analysis](runs-and-analysis/results-analysis.md) · [Benchmarks](runs-and-analysis/benchmarks.md) · [Researcher interface](runs-and-analysis/researcher-interface.md) |
+| Researcher instructions | [Researcher context](model-context/researcher-context.md) |
+| Maintenance | [Contributing](maintenance/contributing.md) · [Security](maintenance/security.md) · [Frontend vendor](maintenance/frontend-vendor.md) · [Documentation](maintenance/documentation.md) · [Publication checklist](maintenance/publication.md) |
 
 Use the search field to find a setting, tool name, or topic across all guides.
 
