@@ -66,9 +66,9 @@ For installation variants and the external DropLogic library, see [Installation 
 
 Use the numbered controls in this local diagram with a mouse or **Tab**, then **Enter** or **Space**. Its two view buttons switch between the control and analysis layouts. Explanations also appear in the tables below.
 
-<iframe class="dl-diagram" src="../user-guide-assets/interface-map.html" title="Illustrated Harness tour with keyboard-accessible explanations" width="100%" height="704" loading="lazy"></iframe>
+<iframe class="dl-diagram" src="../../user-guide-assets/interface-map.html" title="Illustrated Harness tour with keyboard-accessible explanations" width="100%" height="704" loading="lazy"></iframe>
 
-[Open the illustrated interface tour in its own page](user-guide-assets/interface-map.html).
+[Open the illustrated interface tour in its own page](../user-guide-assets/interface-map.html).
 
 ### Main Control: records, live views and conversation
 
@@ -89,7 +89,7 @@ Matrix movement has an explicit distinction: a drag/release can show **Confirm m
 
 ### Inspect a control-agent model call
 
-Open **Tools → Context Analysis**. **AI Context Per Call**, **Last Context Breakdown** and **Tool Call History** explain the control agent's recorded calls. Select a call on the context chart to open **Context round**, then choose **Context stack**, **Inspector** or **Raw JSON**. **Copy context** copies that recorded context. This view describes the Harness control agent; it is not a promise to expose every internal turn of the native Researcher CLI. See [Model context contract](model-context-contract.md) for the recorded context format.
+Open **Tools → Context Analysis**. **AI Context Per Call**, **Last Context Breakdown** and **Tool Call History** explain the control agent's recorded calls. Select a call on the context chart to open **Context round**, then choose **Context stack**, **Inspector** or **Raw JSON**. **Copy context** copies that recorded context. This view describes the Harness control agent; it is not a promise to expose every internal turn of the native Researcher CLI. See [Model context contract](../model-context/model-context-contract.md) for the recorded context format.
 
 ## 3. Analyze a recorded experiment
 
@@ -99,7 +99,7 @@ Open **Tools → Context Analysis**. **AI Context Per Call**, **Last Context Bre
 
 Use Docker with Linux containers (Docker Desktop on Windows, or a working Docker engine on Linux/WSL). Enable `[researcher]`, choose permitted access modes, and configure a supported `[[ai.profiles]]` entry and credentials in the private configuration. Only **`responses`** profiles for the official Codex CLI and **`anthropic_messages`** profiles for the official Claude Code CLI appear here. A model available to the control agent through a different protocol does not automatically work in Researcher. Custom gateways must support the selected native CLI protocol, streaming and tool calls.
 
-On Windows, `.\start.ps1 -Open` starts the optional service as described above. On WSL/Linux, from the activated repository environment, run `python scripts/start_researcher.py`, then start the dashboard normally. This helper reads the default `config.toml`; it has no `--config` option. Its first run builds the image and downloads dependencies. The image includes scientific Python packages, Matplotlib, ReportLab, PDF utilities and the native CLIs; they do not need to be installed in the dashboard environment. See [Results Analysis](results-analysis.md) for the full configuration.
+On Windows, `.\start.ps1 -Open` starts the optional service as described above. On WSL/Linux, from the activated repository environment, run `python scripts/start_researcher.py`, then start the dashboard normally. This helper reads the default `config.toml`; it has no `--config` option. Its first run builds the image and downloads dependencies. The image includes scientific Python packages, Matplotlib, ReportLab, PDF utilities and the native CLIs; they do not need to be installed in the dashboard environment. See [Results Analysis](../runs-and-analysis/results-analysis.md) for the full configuration.
 
 ### Click through the workspace
 
@@ -117,9 +117,9 @@ Closing the browser or Harness does not stop detached Docker jobs. A terminal re
 
 ## 4. Understand the boundary before choosing permissions
 
-![Illustrated Researcher boundary: the browser talks to Harness; Harness initiates authenticated requests to Docker; sources are read-only and analysis outputs are writable.](user-guide-assets/researcher-boundary.svg)
+![Illustrated Researcher boundary: the browser talks to Harness; Harness initiates authenticated requests to Docker; sources are read-only and analysis outputs are writable.](../user-guide-assets/researcher-boundary.svg)
 
-[Open the boundary diagram](user-guide-assets/researcher-boundary.svg). The paths and IDs shown are synthetic. The following table gives its complete text equivalent.
+[Open the boundary diagram](../user-guide-assets/researcher-boundary.svg). The paths and IDs shown are synthetic. The following table gives its complete text equivalent.
 
 | Location | Role and access |
 | --- | --- |
@@ -178,4 +178,4 @@ Ask for explicit endpoints, condition/replicate identity, units, quality checks 
 | File absent in the container | Check selected experiment/source and configured mounts. A path in an old log is not automatically a mount; check `/sources` and its provenance. |
 | Reply exists but no report | Check the terminal task status, **Session outputs**, requested permissions and requested deliverables. Text from a failed/interrupted turn is not a completed report. |
 
-Implementation references used for this guide: `frontend/index.html`, `frontend/app.js`, `frontend/js/results-analysis.js`, `frontend/js/droplet-lineage.js`, `backend/researcher.py`, `scripts/start_researcher.py`, `start.ps1`, `researcher/service.py`, `researcher/harness.py`, `researcher/guidelines.py` and `researcher/context/core_researcher/`. For more detail, see [Results Analysis](results-analysis.md), [Configuration](configuration.md), [Output paths](output-paths.md) and [Run reports](reporting.md).
+Implementation references used for this guide: `frontend/index.html`, `frontend/app.js`, `frontend/js/results-analysis.js`, `frontend/js/droplet-lineage.js`, `backend/researcher.py`, `scripts/start_researcher.py`, `start.ps1`, `researcher/service.py`, `researcher/harness.py`, `researcher/guidelines.py` and `researcher/context/core_researcher/`. For more detail, see [Results Analysis](../runs-and-analysis/results-analysis.md), [Configuration](configuration.md), [Output paths](output-paths.md) and [Run reports](../runs-and-analysis/reporting.md).

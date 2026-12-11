@@ -37,26 +37,26 @@ extra_css:
 nav:
   - Home: index.md
   - Getting started:
-      - Installation and first run: installation.md
-      - Visual user guide: visual-user-guide.md
-      - Navigation and history: harness-navigation.md
-      - Configuration: configuration.md
-      - Output paths: output-paths.md
+      - Installation and first run: getting-started/installation.md
+      - Visual user guide: getting-started/visual-user-guide.md
+      - Navigation and history: getting-started/harness-navigation.md
+      - Configuration: getting-started/configuration.md
+      - Output paths: getting-started/output-paths.md
   - Model context:
-      - Visual context guide: visual-context.md
-      - Context contract: model-context-contract.md
-      - Context budget: model-context-budget.md
-      - Imports and model handoff: context-import-and-model-handoff.md
-      - Event observers: event-observers.md
+      - Visual context guide: model-context/visual-context.md
+      - Context contract: model-context/model-context-contract.md
+      - Context budget: model-context/model-context-budget.md
+      - Imports and model handoff: model-context/context-import-and-model-handoff.md
+      - Event observers: model-context/event-observers.md
   - Providers and caching:
-      - Model selection: provider-model-selection.md
-      - Conversation contract: provider-conversation-contract.md
-      - Cache settings: prompt-cache-settings.md
-      - Claude prompt caching: anthropic-prompt-caching.md
+      - Model selection: providers-and-caching/provider-model-selection.md
+      - Conversation contract: providers-and-caching/provider-conversation-contract.md
+      - Cache settings: providers-and-caching/prompt-cache-settings.md
+      - Claude prompt caching: providers-and-caching/anthropic-prompt-caching.md
   - Runs and analysis:
-      - Run reports: reporting.md
-      - Report generation: report-mcp.md
-      - Results Analysis: results-analysis.md
-      - Recording batch runs: dgx-primitive-batch-howto.md
+      - Run reports: runs-and-analysis/reporting.md
+      - Report generation: runs-and-analysis/report-mcp.md
+      - Results Analysis: runs-and-analysis/results-analysis.md
+      - Recording batch runs: runs-and-analysis/dgx-primitive-batch-howto.md
   - Maintenance:
-      - Preparing a release: publication.md
+      - Preparing a release: maintenance/publication.md

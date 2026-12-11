@@ -10,4 +10,4 @@ report/capture filesystem servers or expose general file editing or terminal
 tools. Legacy `mcp.auxiliary_servers` entries are ignored; remove them from old
 private configurations. No existing reports, captures or runs are deleted.
 
-Configure output folders in `config.toml`; see [output paths](output-paths.md).
+Configure output folders in `config.toml`; see [output paths](../getting-started/output-paths.md).

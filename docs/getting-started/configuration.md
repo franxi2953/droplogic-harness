@@ -16,7 +16,7 @@ Keep credentials in the private primary `config.toml`; the Harness Settings pane
 | `[mcp]`, `[mcp.env]` | DropLogic process and environment |
 | `[speech]` | Optional voice input |
 | `[protocol_webhook]` | Optional signed protocol progress and handoff notifications |
-| `[researcher]`, `[[researcher.sources]]` | Docker analysis runtime, writable sessions, extra read-only results mounts and allowed permissions; see [Results Analysis](results-analysis.md) |
+| `[researcher]`, `[[researcher.sources]]` | Docker analysis runtime, writable sessions, extra read-only results mounts and allowed permissions; see [Results Analysis](../runs-and-analysis/results-analysis.md) |
 
 ## Settings in the Harness
 
