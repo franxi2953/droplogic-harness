@@ -4,7 +4,7 @@ The harness owns context assembly and the same state-authority rules for all
 providers. Claude Messages uses a cached conversation prefix plus a replaceable
 state suffix; Responses and Chat Completions use the same replaceable current
 state suffix after each tool round. See
-[Claude caching](anthropic-prompt-caching.md) for ordering, compaction and billing.
+[Claude caching](../providers-and-caching/anthropic-prompt-caching.md) for ordering, compaction and billing.
 
 ## Authoritative state refresh
 

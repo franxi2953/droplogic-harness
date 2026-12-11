@@ -84,7 +84,7 @@ remain viewable via `/run-artifact` only when referenced by that run's log.
 Filesystem MCP integration has been removed. Output path configuration grants
 no host filesystem or terminal tool to the control agent. The constrained
 run-summary generator and recorded artifact downloads remain available.
-[Results Analysis](results-analysis.md) adds a separate Docker agent with
+[Results Analysis](../runs-and-analysis/results-analysis.md) adds a separate Docker agent with
 read-only source mounts, a writable analysis directory, and a file browser.
 
 Restart the harness to apply configuration changes. Configure DropLogic before

@@ -4,13 +4,13 @@ The Harness assembles each model request from operating instructions, retained e
 
 This guide follows the implementation at revision `a4a8424383b8`. Every example below is synthetic. The interactive document runs locally in the browser with no packages, fonts, services, model requests, or hardware calls.
 
-[Open the interactive context explorer](context-visual/index.html). Inside it, use Tab and Enter for the numbered navigation links; buttons also support Space. Each view has a text explanation, and changes are announced to assistive technology. The full text remains available with JavaScript disabled.
+[Open the interactive context explorer](../context-visual/index.html). Inside it, use Tab and Enter for the numbered navigation links; buttons also support Space. Each view has a text explanation, and changes are announced to assistive technology. The full text remains available with JavaScript disabled.
 
-<iframe class="dl-diagram" src="../context-visual/index.html" title="Interactive explorer of HEAP context layers, resource curation, compaction, memory and model handoff" loading="lazy" style="width:100%;height:44rem;border:1px solid #111;background:#fff;"></iframe>
+<iframe class="dl-diagram" src="../../context-visual/index.html" title="Interactive explorer of HEAP context layers, resource curation, compaction, memory and model handoff" loading="lazy" style="width:100%;height:44rem;border:1px solid #111;background:#fff;"></iframe>
 
 ## 1. How the request is assembled
 
-![Five logical context regions: constant tools, system instructions, growing HEAP, editable long-term memory, and the temporary current-state suffix. The HEAP receives appended evidence and becomes a new epoch after compaction.](context-visual/context-map.svg)
+![Five logical context regions: constant tools, system instructions, growing HEAP, editable long-term memory, and the temporary current-state suffix. The HEAP receives appended evidence and becomes a new epoch after compaction.](../context-visual/context-map.svg)
 
 The five viewer regions describe the actual saved provider input. They are logical regions: Responses, Chat Completions, and Anthropic Messages use different JSON envelopes and instruction fields. The tool catalog is a separate API field, rather than a conversational message.
 
@@ -115,4 +115,4 @@ These symbols and local fixture tests substantiate the behavior described here. 
 | Transfers and event import | `context_transfer.RunHeapSession/transcode_entries`, `context_events.py` | `tests/test_context_transfer.py`, `tests/test_external_context_events.py`: latest snapshot, parallel call pairs, blocked pending calls, calibration exclusion |
 | Default configuration and server routing | `config.AiConfig`, `server.py` HEAP branch and `heap_resources()` | `tests/test_context_heap.py` and `tests/test_context_transfer.py` provider fixtures |
 
-For the detailed contracts, continue with [model context](model-context-contract.md), [model handoff](context-import-and-model-handoff.md), and [provider conversation handling](provider-conversation-contract.md).
+For the detailed contracts, continue with [model context](model-context-contract.md), [model handoff](context-import-and-model-handoff.md), and [provider conversation handling](../providers-and-caching/provider-conversation-contract.md).
