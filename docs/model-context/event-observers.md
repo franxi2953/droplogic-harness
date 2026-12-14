@@ -110,3 +110,5 @@ over the MCP-only polling instructions.
 fast completion before subscribe, failed temperature routines, operation/run
 replacement, threshold and changed conditions, timeout without external events,
 retry exhaustion, persisted subscriptions/outbox, and context projection.
+
+For how operator calls and audit-only observations enter the HEAP, see [External events in model context](external-context-events.md).

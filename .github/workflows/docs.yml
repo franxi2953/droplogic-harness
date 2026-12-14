@@ -30,8 +30,10 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-docs.txt
       - run: python -m pip install -r requirements-docs.txt
+      - name: Test documentation checker
+        run: python -m unittest discover -s tests -p test_documentation.py -v
       - name: Build and validate documentation
-        run: python -m mkdocs build --strict --site-dir "${{ runner.temp }}/harness-docs-site"
+        run: python scripts/check_documentation.py --build --site-dir "${{ runner.temp }}/harness-docs-site"
       - name: Save preview
         uses: actions/upload-artifact@v4
         with:

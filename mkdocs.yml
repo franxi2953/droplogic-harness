@@ -19,6 +19,7 @@ exclude_docs: |
   model-context/context-import-and-model-handoff.md
 not_in_nav: |
   model-context/event-observers.md
+  model-context/external-context-events.md
   model-context/researcher-context.md
   getting-started/results-analysis.md
 theme:

@@ -49,5 +49,5 @@ rewritten by this migration. Full original evidence remains in the event log.
 
 The mechanism preserves causal events when they occur; it does not add a new
 historical state snapshot merely because the user sent another message. Run
-isolation is enforced by run identity and shared-memory ownership. Neither
+isolation is enforced by run identity and run-local memory ownership. Neither
 imported evidence nor a historical checkpoint replaces live `CURRENT_STATE`.
