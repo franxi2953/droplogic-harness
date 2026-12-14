@@ -68,12 +68,11 @@ The static tools/system cache can survive this history rebuild. Signed thinking
 in retained exchanges is preserved verbatim. The target after compaction is at
 most 70% of the hard ceiling where protected content permits it.
 
-`LONG_TERM_MEMORY` lives in the shared runs root and holds at most 1,000
-characters of short durable phrases. In HEAP mode its current content is a
+`LONG_TERM_MEMORY` lives in the current run and holds at most 1,000
+estimated tokens of short durable phrases. In HEAP mode its current content is a
 replaceable suffix immediately before `CURRENT_STATE`, so edits preserve the
 stable tools/system/history prefix. Use `long_term_memory_edit` with the current
-revision to replace it; empty content clears it. An unchanged block is eligible
-for a cache boundary; edits keep the preceding HEAP reusable. Memory text is redacted from
+revision to replace it; empty content clears it. The block is not cached; edits keep the preceding HEAP reusable. Memory text is redacted from
 dashboard event logs; native tool exchanges remain in the model transcript.
 
 After three eligible warm Claude rounds with less than 10% reported cache reuse,

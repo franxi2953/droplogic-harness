@@ -49,7 +49,7 @@ During ordinary rounds, earlier entries stay in place. Resource votes do not reo
 
 <div id="memory" class="dl-context-panel-title" role="heading" aria-level="3">Memory</div>
 
-A small **shared scratchpad** carries durable facts between runs that use the same runs directory. It is limited to **1,000 content characters**. Its latest text is read before every inference and placed after the HEAP.
+A small **run-local scratchpad** carries durable facts between turns of the current experiment. It is limited to **1,000 estimated tokens**; a new run starts empty. Its latest text is read before every inference and placed after the HEAP, without caching this block.
 
 For example, it can preserve a confirmed calculation or an operator preference. Live positions, temporary plans and transcripts belong in state or history. The agent replaces the block using `long_term_memory_edit(content, expected_revision)`; the revision prevents an older edit from overwriting a newer one. An empty replacement clears it.
 

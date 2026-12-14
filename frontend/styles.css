@@ -4123,6 +4123,50 @@ textarea {
   white-space: pre-wrap;
 }
 
+.queue-disclosure > summary {
+  color: var(--text);
+}
+
+.queue-count {
+  margin-left: auto;
+  min-width: 18px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(100, 210, 255, 0.14);
+  color: #c9efff;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-list {
+  max-height: 180px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 5px 5px;
+  list-style: none;
+}
+
+.queue-list li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 5px;
+  padding: 6px 2px;
+  border-top: 1px solid rgba(100, 210, 255, 0.12);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.queue-position {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-prompt {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .audio-control-group {
   grid-column: 1;
   display: grid;

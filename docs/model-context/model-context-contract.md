@@ -139,8 +139,8 @@ observation timestamps stay in sessions, telemetry, paired tool results and logs
 
 ## Long-term memory
 
-`LONG_TERM_MEMORY` is a small persistent block shared by all Harness runs.
-Its replaceable content is limited to 1,000 characters and is attached just
+`LONG_TERM_MEMORY` is a small persistent block private to the current Harness run.
+A new run starts empty. Its replaceable content is limited to 1,000 estimated tokens and is attached just
 before `CURRENT_STATE`. `long_term_memory_edit` replaces the complete block
 using the displayed revision (empty content clears it); it does not rewrite the
 HEAP, system instructions, tool schemas, or live state.
@@ -248,7 +248,7 @@ semantic labels even when the transport uses `role=user`, including older
 captures without HEAP hints. Responses cache fallback captures preserve the
 HEAP metadata, resource scores and conversation identity.
 
-The only shared agent memory is the 1,000-character editable scratchpad.
+The editable scratchpad is private to each run and limited to 1,000 estimated tokens.
 Named shared notes have no store API or agent tools and legacy named notes are
 never attached or promoted into the scratchpad. Researcher handoff notes use
 `run_note_*` and stay inside the corresponding run's `notes/` directory.

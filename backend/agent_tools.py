@@ -172,6 +172,36 @@ def visualizer_capture_tool() -> dict[str, Any]:
     }
 
 
+def chat_image_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": LIST_IMAGES_TOOL,
+            "description": "List recent image artifacts recorded for this run. Returns managed paths; no filesystem browsing is available.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": SEND_IMAGE_TOOL,
+            "description": (
+                "Send one image to the dashboard conversation and configured Telegram chat. "
+                "Use source=matrix or streamer for a fresh visualizer image, or source=artifact "
+                "with a path returned by dashboard_list_images or another run tool. "
+                "Only images belonging to this run or recorded capture artifacts can be sent."
+                " Write captions in English."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["matrix", "streamer", "artifact"]},
+                    "artifact_path": {"type": "string", "maxLength": 1500},
+                    "caption": {"type": "string", "maxLength": 700},
+                },
+                "required": ["source"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
 # Authoritative event names that the harness actually records and can route
 # through ``dashboard_wait_for_event``.  Keep this catalog conservative: an
 # event must not be advertised merely because a similarly named field exists
