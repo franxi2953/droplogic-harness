@@ -29,7 +29,7 @@ Select an `api_key_env` environment variable or a named private key from `ai.api
 | Change | Takes effect |
 | --- | --- |
 | Model or API key | On the next model request. A request already running keeps its original settings. |
-| Notifications, Telegram connection or capture destinations | After **Save & apply**. |
+| Notification options, Telegram connection or capture destinations | After **Save & apply**. The webhook destination URL is changed in the private file and requires a Harness restart. |
 | Experiment folder | For new runs. Existing records remain in their original folders. |
 | Harness host or ports | After restarting the Harness. |
 | MCP command or hardware runtime folders | After explicitly restarting MCP. |
