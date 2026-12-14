@@ -46,7 +46,7 @@
       },
       memory: {
         title: 'Memory', anchor: 'memory', label: '03 / Current run scratchpad',
-        description: 'The latest saved LONG_TERM_MEMORY block carries short durable facts between runs using the same runs directory.',
+        description: 'The latest saved LONG_TERM_MEMORY block carries short durable facts between turns in the current run.',
         paragraphs: ['Its content is limited to 1,000 estimated tokens and belongs only to this run. Confirmed calculations and operator preferences can belong here; live positions, temporary plans and transcripts belong in state or history.', 'The agent replaces the block using long_term_memory_edit(content, expected_revision). The revision prevents a stale write from replacing newer notes. Empty content clears it.'],
         example: 'LONG_TERM_MEMORY · revision 3\nUse artifact IDs when citing sample results.',
         note: 'Memory follows the HEAP in the request, so it appears above it here. It is different from pinned instructions and a run checkpoint. Newer user instructions and live state take precedence.'
