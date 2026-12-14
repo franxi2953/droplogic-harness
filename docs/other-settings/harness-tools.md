@@ -4,7 +4,7 @@
 
 The Harness adds tools for **managing the experiment around the hardware operations**: asking the operator, waiting for events, recording notes, sending updates and submitting results for analysis.
 
-These tools are implemented by the Harness and appear alongside DropLogic's MCP tools in the agent's catalog. They are not added to the standalone DropLogic MCP server. In normal HEAP mode, the agent discovers them through the same [tool discovery](../model-context/guide-and-tool-selection.md#tool-discovery) mechanism.
+These tools are implemented by the Harness and appear alongside [DropLogic](https://github.com/franxi2953/DropLogic/tree/main)'s MCP tools in the agent's catalog. They are not added to the standalone [DropLogic MCP server](https://github.com/franxi2953/DropLogic/tree/main). In normal HEAP mode, the agent discovers them through the same [tool discovery](../model-context/guide-and-tool-selection.md#tool-discovery) mechanism.
 
 ## Goals and operator input
 
@@ -49,7 +49,7 @@ Delivery depends on the configured channel. See [Webhooks and Telegram](notifica
 | `run_note_list`, `run_note_read`, `run_note_write` | Keep short, experiment-specific notes available to the analysis agent. |
 | `long_term_memory_edit` | Replace the current run’s small scratchpad (up to 1,000 estimated tokens). |
 
-Run notes can preserve essential preparation details or an operator-requested annotation. They are separate from the recorded event history. Shared memory is for durable facts and preferences; [Context construction](../model-context/context-construction.md#memory) explains its place in the context.
+Run notes can preserve essential preparation details or an operator-requested annotation. They are separate from the recorded event history. The run-local scratchpad is for durable facts and preferences; [Context construction](../model-context/context-construction.md#memory) explains its place in the context.
 
 ## Reports and analysis
 
