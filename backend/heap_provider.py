@@ -751,7 +751,7 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
         completion_budget = 4000
         input_budget = min(80000, context_limit - completion_budget)
         evidence = checkpoint_evidence(ap.redact_image_wire_payload(candidate['evidence']))
-        batch_budget = input_budget - 4000
+        batch_budget = min(input_budget - 4000, 6000) if dgx_checkpoint else input_budget - 4000
         batches = checkpoint_batches(evidence, batch_budget)
         summary = candidate['prior_checkpoint']
         for chunk_index, batch in enumerate(batches):

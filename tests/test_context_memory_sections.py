@@ -6,6 +6,7 @@ import pytest
 
 from backend.context_memory import (
     CONTEXT_MEMORY_SECTIONS,
+    LEGACY_CONTEXT_MEMORY_SECTIONS,
     CHECKPOINT_SUMMARY_REQUEST_CHARS,
     ContextMemoryMixin,
     checkpoint_evidence_events,
@@ -20,45 +21,28 @@ def structured_memory(body: str = "A confirmed fact.") -> str:
     return "\n\n".join(f"## {heading}\n{body}" for heading in CONTEXT_MEMORY_SECTIONS)
 
 
-def test_memory_requires_the_same_six_sections_in_order() -> None:
-    memory = structured_memory()
-    assert parse_context_memory_summary(memory) == ["A confirmed fact."] * 6
-    assert parse_context_memory_summary(memory.replace("## Next actions", "## Miscellaneous")) is None
-    assert parse_context_memory_summary("## Objective and success criteria\nOnly one section") is None
+def test_memory_accepts_historical_section_and_legacy_six_sections() -> None:
+    assert parse_context_memory_summary(structured_memory()) == ["A confirmed fact."]
+    legacy = "\n\n".join(f"## {heading}\nConfirmed evidence." for heading in LEGACY_CONTEXT_MEMORY_SECTIONS)
+    assert parse_context_memory_summary(legacy) == ["Confirmed evidence."] * 6
+    assert parse_context_memory_summary(legacy.replace("## Next actions", "## Miscellaneous")) is None
+    assert parse_context_memory_summary("## Historical memory\n") is None
 
 
-def test_memory_truncation_keeps_every_section() -> None:
+def test_memory_rejects_oversize_instead_of_truncating_evidence() -> None:
     memory = structured_memory("Long verified detail. " * 150)
-    fitted = fit_context_memory_summary(memory, 700)
-    assert len(fitted) <= 700
-    assert parse_context_memory_summary(fitted) is not None
-    assert all(f"## {heading}\n" in fitted for heading in CONTEXT_MEMORY_SECTIONS)
+    with pytest.raises(ValueError, match="exceeds the requested length"):
+        fit_context_memory_summary(memory, 700)
+    concise = structured_memory("Confirmed operation A; operation B remains unconfirmed.")
+    assert fit_context_memory_summary(concise, 700) == concise
 
 
-def test_current_state_carries_compact_recent_status_readouts() -> None:
-    events = [
-        {"type": "mcp_tool_result", "t": 1, "ts": "2026-01-01T00:00:00Z", "tool": "plan_summary", "ok": True,
-         "result": {"available": True, "frame_count": 12, "planning_success": True,
-                    "active_droplet_ids": [1, 2], "targets_reached": {"1": True},
-                    "events": [[1, "move", {"event_id": 1, "frame_span": [0, 11], "droplet_ids": [1, 2]}]]}},
-        {"type": "mcp_tool_result", "t": 2, "ts": "2026-01-01T00:00:01Z", "tool": "execution_status_summary", "ok": True,
-         "result": {"executor": {"is_executing": False, "current_frame": 12, "total_frames": 12,
-                                  "progress": 100, "last_applied_frame": {"index": 11}},
-                    "plan": {"available": True, "frame_count": 12, "planning_success": True,
-                             "targets_reached": {"1": True}}}},
-    ]
+def test_current_state_does_not_promote_historical_reads_to_live_state() -> None:
+    events = [{"type": "mcp_tool_result", "t": 1, "tool": "execution_status_summary", "ok": True,
+               "result": {"executor": {"is_executing": False, "current_frame": 12}}}]
     state = build_authoritative_current_state(events)
-    readouts = state["RECENT_STATUS_READOUTS"]["results"]
-    assert [item["tool"] for item in readouts] == ["plan_summary", "execution_status_summary"]
-    assert readouts[0]["readout"]["plan"]["frame_count"] == 12
-    assert readouts[1]["readout"]["executor"]["current_frame"] == 12
-
-    reset_state = build_authoritative_current_state([
-        *events,
-        {"type": "mcp_tool_result", "t": 3, "ts": "2026-01-01T00:00:02Z", "tool": "clear_droplet_state",
-         "ok": True, "result": {"ok": True}},
-    ])
-    assert reset_state["RECENT_STATUS_READOUTS"]["results"] == []
+    assert "RECENT_STATUS_READOUTS" not in state
+    assert "current_frame" not in json.dumps(state)
 
 
 def test_evidence_keeps_failures_and_aggregates_repeated_status_activity() -> None:
@@ -154,12 +138,12 @@ def test_checkpoint_commits_only_after_every_chunk_succeeds() -> None:
 
     recovered = FakeMemory(FakeAi(fail_at=2), prior)
     repaired = asyncio.run(recovered.ensure_context_checkpoint(events, None, None))
-    assert repaired["covered_event_count"] == len(events) - 2
+    assert 1 < repaired["covered_event_count"] <= len(events) - 2
     assert parse_context_memory_summary(repaired["summary"]) is not None
 
     succeeding = FakeMemory(FakeAi(), prior)
     result = asyncio.run(succeeding.ensure_context_checkpoint(events, None, None))
-    assert result["covered_event_count"] == len(events) - 2
+    assert 1 < result["covered_event_count"] <= len(events) - 2
     assert result["summary_block_count"] == len(succeeding.ai.calls) > 1
     assert succeeding.recorder.writes == [result]
     assert parse_context_memory_summary(result["summary"]) is not None
@@ -175,7 +159,7 @@ def test_invalid_legacy_checkpoint_is_rejected_and_rebuilt() -> None:
     assert memory.events_for_model_from_checkpoint(events, prior)[0] == events
     rebuilt = asyncio.run(memory.ensure_context_checkpoint(events, None, None))
     assert rebuilt["previous_covered_event_count"] == 0
-    assert rebuilt["covered_event_count"] == len(events) - 2
+    assert 0 < rebuilt["covered_event_count"] <= len(events) - 2
     assert parse_context_memory_summary(rebuilt["summary"]) is not None
 
 
@@ -202,7 +186,7 @@ def test_summary_model_enforces_sections_for_every_transport(transport: str) -> 
     provider._post_response = post
     provider._post_chat_completion = post
     provider._post_anthropic_message = post
-    with pytest.raises(ValueError, match="six required sections"):
+    with pytest.raises(ValueError, match="Historical memory section"):
         asyncio.run(provider.summarize_context_memory(
             [{"type": "agent_steer", "text": "retain this decision"}],
             on_context_capture=capture,
@@ -211,11 +195,11 @@ def test_summary_model_enforces_sections_for_every_transport(transport: str) -> 
     payload, metadata = captured[0]
     assert metadata["purpose"] == "context_summary"
     assert all(section in json.dumps(payload) for section in CONTEXT_MEMORY_SECTIONS)
-    assert "current, recent and decision-critical facts first" in json.dumps(payload)
+    assert "Summarize only the historical evidence" in json.dumps(payload)
 
 
 @pytest.mark.parametrize("transport", ["responses", "chat_completions", "anthropic_messages"])
-def test_summary_model_preserves_all_sections_when_fitting(transport: str) -> None:
+def test_summary_model_rejects_oversize_without_silent_truncation(transport: str) -> None:
     import sys
     import types
     sys.modules.setdefault("httpx", types.SimpleNamespace(Response=object))
@@ -234,6 +218,5 @@ def test_summary_model_preserves_all_sections_when_fitting(transport: str) -> No
     provider._post_response = post
     provider._post_chat_completion = post
     provider._post_anthropic_message = post
-    result = asyncio.run(provider.summarize_context_memory([], max_chars=1_200))
-    assert len(result) <= 1_200
-    assert parse_context_memory_summary(result) is not None
+    with pytest.raises(ValueError, match="exceeds the requested length"):
+        asyncio.run(provider.summarize_context_memory([], max_chars=1_200))

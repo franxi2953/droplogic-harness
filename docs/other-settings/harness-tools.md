@@ -47,7 +47,7 @@ Delivery depends on the configured channel. See [Webhooks and Telegram](notifica
 | Tools | Purpose |
 | --- | --- |
 | `run_note_list`, `run_note_read`, `run_note_write` | Keep short, experiment-specific notes available to the analysis agent. |
-| `long_term_memory_edit` | Replace the small shared scratchpad used across runs. |
+| `long_term_memory_edit` | Replace the current run’s small scratchpad (up to 1,000 estimated tokens). |
 
 Run notes can preserve essential preparation details or an operator-requested annotation. They are separate from the recorded event history. Shared memory is for durable facts and preferences; [Context construction](../model-context/context-construction.md#memory) explains its place in the context.
 
