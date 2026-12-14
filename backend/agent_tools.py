@@ -26,7 +26,7 @@ def chat_image_tools() -> list[dict[str, Any]]:
         },
         {
             "name": SEND_IMAGE_TOOL,
-            "description": "Show a current matrix/streamer image or a saved image from this run's image catalog in the operator chat.",
+            "description": "Show a current matrix/streamer image or a saved image from this run's image catalog in the operator chat and configured Telegram chat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,8 +128,8 @@ def protocol_notify_tool() -> dict[str, Any]:
     return {
         "name": PROTOCOL_NOTIFY_TOOL,
         "description": (
-            "Send one concise protocol-progress notification through the configured signed Harness "
-            "webhook. Use only at protocol start, after a major step, on an error/blocker, or at final "
+            "Send one concise protocol-progress notification through the configured Telegram chat "
+            "and/or signed Harness webhook. Use only at protocol start, after a major step, on an error/blocker, or at final "
             "completion; never for each low-level hardware action. Automatic event forwarding is off by "
             "default, so this explicit tool is the normal way to notify an operator. The image stays outside model context: "
             "pass a saved local snapshot_path only, never base64. Capture with visualizer_frame using "
@@ -367,7 +367,12 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                 "or wait, and do not claim completion merely because the wakeup was armed. Event names must come "
                 "from dashboard_list_events; unknown or invented event names are rejected. If the matching event "
                 "already occurred during the current agent turn, it is returned immediately instead of leaving a "
-                "stale wait armed."
+                "stale wait armed. An explicit filter.operation_id must exist in this run: an unknown ID returns "
+                "an immediate error with the latest known operation ID and arms no wait. A matching terminal "
+                "result for that exact operation is returned immediately even if it occurred in an earlier turn. "
+                "Two exclusive modes: named events omit watch and conditions; state observation uses exactly "
+                "event_types=['state_changed'] with optional conditions. Use watch to start an observer, "
+                "or an existing operation_id filter to follow its state events. Mixing modes is rejected without arming a wait."
             ),
             "inputSchema": {
                 "type": "object",
@@ -382,7 +387,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                     "filter": {
                         "type": "object",
                         "additionalProperties": {"type": ["string", "number", "boolean", "null"]},
-                        "description": "Optional exact top-level event-field matches, such as routine_id or tool.",
+                        "description": "Optional exact event-field matches. Copy operation_id exactly from the operation result; unknown IDs return an error and the latest known operation ID, without arming a wait.",
                     },
                     "watch": {
                         "type": "object",
@@ -400,7 +405,7 @@ def dashboard_event_wakeup_tools() -> list[dict[str, Any]]:
                             "op": {"type": "string", "enum": ["eq", "ne", "gt", "gte", "lt", "lte", "changed"]},
                             "value": {"type": ["string", "number", "boolean", "null"]},
                         }, "required": ["path", "op"], "additionalProperties": False},
-                        "description": "All comparisons must match. changed uses state.<field> and the previous observed sample. Prefer terminal events for long operations; crossing a temperature threshold alone is not thermal settling.",
+                        "description": "Only for event_types=[state_changed] with watch. All comparisons must match. changed uses state.<field> and the previous observed sample. Omit for named completion events. A temperature threshold alone is not thermal settling.",
                     },
                     "instruction": {
                         "type": "string",

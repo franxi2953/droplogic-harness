@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Context reuse · DropLogic Harness</title>
+  <link rel="stylesheet" href="explorer.css">
+  <script src="explorer.js" defer></script>
+</head>
+<body data-demo="caching">
+<main>
+  <header>
+    <p class="eyebrow">Prompt caching / request structure</p>
+    <h1>Reusing the unchanged context</h1>
+    <p class="intro">Read each stack from the base upward. The Harness preserves the earlier prefix as new work is added.</p>
+  </header>
+  <div class="cache-requests">
+    <section class="cache-request" aria-labelledby="request-a-title">
+      <h2 id="request-a-title">Request A</h2>
+      <div class="cache-tail">
+        <div class="block muted">Current state A</div>
+        <div class="block muted">Latest memory</div>
+      </div>
+      <div class="cache-extension cache-extension-empty" aria-hidden="true"></div>
+      <div class="cache-prefix">
+        <p class="eyebrow">Reusable prefix</p>
+        <div class="block protected">Earlier HEAP</div>
+        <div class="block constant-block">Constant context</div>
+      </div>
+      <p class="direction">BASE · READ FROM HERE ↑</p>
+    </section>
+    <section class="cache-request" aria-labelledby="request-b-title">
+      <h2 id="request-b-title">Request B</h2>
+      <div class="cache-tail">
+        <div class="block muted">Fresh current state B</div>
+        <div class="block muted">Latest memory</div>
+      </div>
+      <div class="cache-extension"><div class="block">New HEAP entries</div></div>
+      <div class="cache-prefix">
+        <p class="eyebrow">The same prefix</p>
+        <div class="block protected">The same earlier HEAP</div>
+        <div class="block constant-block">The same constant context</div>
+      </div>
+      <p class="direction">BASE · READ FROM HERE ↑</p>
+    </section>
+  </div>
+  <p class="caption">The Harness supplies cache identifiers or boundary markers as supported by the selected API. Memory and state remain after the reusable prefix.</p>
+</main>
+<footer>Illustration of consecutive requests · actual reuse is measured in provider usage</footer>
+</body>
+</html>

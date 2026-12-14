@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import heapq
 import json
+import logging
 import os
 import sys
-import threading
 import time
 import traceback
 from contextlib import AsyncExitStack
@@ -14,8 +14,32 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession as SdkClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from anyio import BrokenResourceError, ClosedResourceError
+
+
+class ClientSession(SdkClientSession):
+    """A timed-out response must not close the session's receive loop.
+
+    MCP 1.28 pops the response stream before awaiting delivery. If the caller
+    times out during that await, it closes its stream; the resulting resource
+    error otherwise ends the shared receive loop and all subsequent RPCs.
+    Only discard delivery when that particular caller has closed its receiver.
+    """
+
+    async def _handle_response(self, message):
+        response_id = self._normalize_request_id(message.message.root.id)
+        stream = self._response_streams.get(response_id)
+        try:
+            await super()._handle_response(message)
+        except (ClosedResourceError, BrokenResourceError):
+            if stream is None or stream.statistics().open_receive_streams != 0:
+                raise
+            logging.getLogger(__name__).warning(
+                "Discarded MCP response %s after its caller closed; session preserved",
+                response_id,
+            )
 
 
 class PriorityMcpLock:
@@ -165,13 +189,7 @@ class McpStdioClient:
 
     @staticmethod
     def _is_closed_resource_error(error: BaseException) -> bool:
-        """Recognise anyio/MCP closed transports without importing anyio.
-
-        The dashboard is also shipped in environments where the MCP optional
-        dependencies are installed only at runtime.  Checking the stable
-        exception name/module keeps this client importable there while still
-        catching wrapped ``ClosedResourceError`` instances.
-        """
+        """Recognise wrapped anyio/MCP closed transport exceptions."""
         current: BaseException | None = error
         seen: set[int] = set()
         while current is not None and id(current) not in seen:
@@ -193,6 +211,13 @@ class McpStdioClient:
         decide how to restore/reinitialize hardware.
         """
         self._restart_requires_explicit = True
+        # Persist before stop(): cleanup would otherwise label this as an
+        # ordinary requested shutdown and hide the original transport failure.
+        self._record_lifecycle(
+            "transport_error", during=during,
+            error_type=type(error).__name__, error=str(error),
+            traceback="".join(traceback.format_exception(type(error), error, error.__traceback__))[-12000:],
+        )
         close_error: BaseException | None = None
         try:
             await self.stop()

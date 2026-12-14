@@ -90,7 +90,7 @@ const state = {
   selectedRunId: "",
   activeRunId: "",
   viewingHistorical: false,
-  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "", activeTab: "folders", customPaths: false },
+  settings: { open: false, loading: false, saving: false, revision: "", config: null, secretPaths: [], configuredSecretPaths: [], testing: "", activeTab: "folders", customPaths: false, telegramStatus: null },
   forceConversationRender: false,
   liveRenderQueued: false,
   liveRenderNeedsMatrix: false,
@@ -170,6 +170,10 @@ const state = {
     directRetryTimer: null,
     directRetryCount: 0,
     directChecking: false,
+    healthMetrics: null,
+    healthError: "",
+    deliveredSequence: null,
+    deliveredAt: 0,
   },
   streamerLevels: {
     panelOpen: false,
@@ -232,6 +236,7 @@ const state = {
   },
   matrixMoveGesture: null,
   matrixMoveConfirmation: false,
+  matrixPrimitive: null,
   matrixMovePreview: {
     rotation: 0,
     hover: null,
@@ -806,10 +811,10 @@ function frameFreshness(frame, updatedAt = "") {
 
 function frameFreshnessIsNewer(next, previous) {
   if (!previous) return true;
-  if (next.sequence !== null && previous.sequence !== null) return next.sequence >= previous.sequence;
+  if (next.sequence !== null && previous.sequence !== null) return next.sequence > previous.sequence;
   if (next.sequence !== null && previous.sequence === null) return true;
   if (next.sequence === null && previous.sequence !== null) return false;
-  if (next.capturedMs !== null && previous.capturedMs !== null) return next.capturedMs >= previous.capturedMs;
+  if (next.capturedMs !== null && previous.capturedMs !== null) return next.capturedMs > previous.capturedMs;
   return true;
 }
 
@@ -1237,6 +1242,7 @@ function isConversationStreamEvent(event) {
     "agent_steer",
     "agent_response",
     "agent_message",
+    "agent_image",
     "agent_started",
     "agent_thinking",
     "agent_finished",
@@ -1612,13 +1618,14 @@ function render() {
   if (queueButton) {
     const queueLength = Math.max(0, Number(state.status?.agent_queue_length || 0));
     queueButton.disabled = historical;
-    queueButton.textContent = queueLength ? `Queue ${queueLength}` : "Queue";
+    queueButton.textContent = "Queue";
     queueButton.title = queueLength
       ? `${queueLength} prompt${queueLength === 1 ? "" : "s"} waiting`
       : "Queue this prompt after the current agent turn";
   }
+  renderAgentQueue();
   const stopButton = $("stopAgent");
-  if (stopButton) stopButton.disabled = historical || !state.agentBusy;
+  if (stopButton) stopButton.disabled = historical || (!state.agentBusy && !state.status?.event_wakeups?.length);
   const cancelButton = $("cancelAgent");
   if (cancelButton) cancelButton.disabled = historical || !state.agentBusy;
   applyDashboardLayout({ repaint: false });
@@ -1946,7 +1953,26 @@ function renderConversation() {
       ...fullDisplay,
       body: typewriterTextForEvent(event, fullDisplay.body),
     };
-    if (event.type === "agent_prompt" || event.type === "agent_steer" || event.type === "agent_response" || event.type === "agent_message") {
+    if (event.type === "agent_image") {
+      const runId = state.selectedRunId || state.status?.run_id || "";
+      const path = String(event.path || "");
+      const url = `/run-artifact?${new URLSearchParams({ run_id: runId, path })}`;
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "conversation-image-preview";
+      preview.title = "Open image";
+      const image = document.createElement("img");
+      image.src = url;
+      image.alt = event.caption || `${event.source || "Agent"} image`;
+      image.loading = "lazy";
+      preview.append(image);
+      preview.addEventListener("click", () => openConversationImage(url, image.alt));
+      li.append(preview);
+      if (event.caption) {
+        body.textContent = event.caption;
+        li.append(body);
+      }
+    } else if (event.type === "agent_prompt" || event.type === "agent_steer" || event.type === "agent_response" || event.type === "agent_message") {
       appendRichText(body, display.body);
       appendTypewriterCursor(body, event);
       li.append(body, copyButton(body, fullDisplay.body));
@@ -2018,6 +2044,28 @@ function renderConversationHistoryLoader(onClick = loadOlderConversationEvents) 
   return item;
 }
 
+function openConversationImage(url, caption) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "conversation-image-dialog";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "conversation-image-close";
+  close.textContent = "Close";
+  close.addEventListener("click", () => dialog.close());
+  const image = document.createElement("img");
+  image.src = url;
+  image.alt = caption;
+  dialog.append(close, image);
+  if (caption) {
+    const label = document.createElement("p");
+    label.textContent = caption;
+    dialog.append(label);
+  }
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 function conversationEvents() {
   return state.events.filter((item) => isConversationEvent(item) && passesConversationFilters(item));
 }
@@ -2084,6 +2132,7 @@ function isConversationEvent(item) {
     "agent_finished",
     "agent_response",
     "agent_message",
+    "agent_image",
     "mcp_tool_call",
     "mcp_tool_result",
     "mcp_started",
@@ -2302,7 +2351,7 @@ function summarize(event) {
 function conversationClass(event) {
   if (event.type === "agent_prompt") return "prompt";
   if (event.type === "agent_steer") return "prompt steer";
-  if (event.type === "agent_response" || event.type === "agent_message") return "response";
+  if (event.type === "agent_response" || event.type === "agent_message" || event.type === "agent_image") return "response";
   if (event.type === "agent_started" || event.type === "agent_thinking" || event.type === "agent_finished") return "thinking";
   if (event.type === "context_compacted" || event.type === "context_ai_summary" || event.type.startsWith("context_checkpoint_")) return "context";
   if (event.type?.startsWith("goal_")) return "goal";
@@ -2328,6 +2377,7 @@ function conversationTitle(event) {
   if (event.type === "agent_provider_retry") return "provider retry";
   if (event.type === "agent_finished") return "agent";
   if (event.type === "agent_message") return "agent";
+  if (event.type === "agent_image") return "Image";
   if (event.type === "mcp_tool_call") return `${toolConversationCategory(event)} call: ${event.tool}`;
   if (event.type === "mcp_tool_result") return `${toolConversationCategory(event)} result: ${event.tool}`;
   if (event.type === "dashboard_tool_call") return `${toolConversationCategory(event)} call: ${event.tool}`;
@@ -3859,7 +3909,7 @@ function appendThinkingSummary(summaryNode, title, summaryText) {
 }
 
 function conversationGroup(event) {
-  if (event.type === "agent_prompt" || event.type === "agent_steer" || event.type === "agent_response" || event.type === "agent_message") return "text";
+  if (event.type === "agent_prompt" || event.type === "agent_steer" || event.type === "agent_response" || event.type === "agent_message" || event.type === "agent_image") return "text";
   if (event.type === "agent_started" || event.type === "agent_thinking" || event.type === "agent_finished") return "thinking";
   if (isToolConversationEvent(event)) return "tools";
   if (event.type === "context_compacted" || event.type === "context_ai_summary") return "context";
@@ -4055,6 +4105,12 @@ function renderSettings() {
         </section>
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "notifications" ? "active" : ""}" data-settings-panel="notifications">
+        <section class="settings-section"><h3>Telegram conversation</h3>
+          <div class="settings-grid">${settingInput(["telegram","enabled"], "Telegram enabled")}${settingInput(["telegram","chat_id"], "Private chat ID")}${settingInput(["telegram","bot_token"], "Bot token", {wide:true})}</div>
+          <p class="settings-note">Dedicated bot · private chat · active run. Final replies and operator handoffs appear here; incoming messages use the agent queue.</p>
+          <div class="settings-actions"><button type="button" data-test-settings="telegram">Send test message</button><span class="settings-test-result" data-test-result="telegram" role="status"></span></div>
+          ${state.settings.telegramStatus?.error ? `<p class="settings-error" role="status">${escapeHtml(state.settings.telegramStatus.error)}</p>` : ""}
+        </section>
         <section class="settings-section"><h3>Protocol notifications</h3><p class="settings-note">The webhook is silent by default. An agent or operator must explicitly call <code>dashboard_send_protocol_update</code> (or use the test button below) to send a notification. System startup and ordinary MCP tools do not send messages automatically.</p>
           <div class="settings-grid">${settingInput(["protocol_webhook","enabled"], "Webhook enabled")}${settingInput(["protocol_webhook","url"], "Webhook URL", {wide:true})}${settingInput(["protocol_webhook","secret"], "Signing secret")}${settingInput(["protocol_webhook","secret_env"], "Secret environment variable")}</div>
           <details class="settings-collapsible"><summary>Automatic notifications <span class="settings-summary-hint">off by default</span></summary><p class="settings-note">Enable this only when you want recorded events forwarded without an explicit tool call. Choose the categories separately; these controls never affect explicit notifications.</p><div class="settings-grid">${settingInput(["protocol_webhook","automatic_events_enabled"], "Allow automatic event notifications")}${settingInput(["protocol_webhook","notify_start"], "Protocol start")}${settingInput(["protocol_webhook","notify_major_steps"], "Major protocol steps")}${settingInput(["protocol_webhook","notify_errors"], "Errors and blockers")}${settingInput(["protocol_webhook","notify_completion"], "Completion and cancellation")}${settingInput(["protocol_webhook","notify_handoffs"], "Operator handoffs and reminders")}</div></details>
@@ -4064,7 +4120,7 @@ function renderSettings() {
       </section>
       <section class="settings-tab-panel ${state.settings.activeTab === "runtime" ? "active" : ""}" data-settings-panel="runtime">
         ${["speech","mcp","researcher"].map(key=>`<section class="settings-section"><details class="settings-collapsible"><summary>${{speech:"Voice input",mcp:"Hardware MCP launch",researcher:"Results analysis"}[key]}</summary><div class="settings-grid">${settingsFields(c[key], [key])}</div></details></section>`).join("")}
-        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
+        <section class="settings-section"><details class="settings-collapsible"><summary>Advanced dashboard settings</summary><div class="settings-grid">${settingsFields(c, [], ["host","port","paths","ai","protocol_webhook","telegram","speech","mcp","researcher","history_runs_dirs"])}</div></details></section>
       </section>
     </div>`;
   syncDerivedSettingsPaths();
@@ -4146,6 +4202,7 @@ function handleSettingsMessage(data) {
       settingsError(); state.settings.config=data.config; state.settings.revision=data.revision;
       state.settings.secretPaths=data.secret_paths||[]; state.settings.configuredSecretPaths=data.configured_secret_paths||[];
       state.settings.profileTemplate=data.profile_template; state.settings.configPath=data.config_path;
+      state.settings.telegramStatus=data.telegram_status || null;
       $("settingsMessage").textContent = [data.message, ...(data.deferred||[])].filter(Boolean).join(" ");
       renderSettings();
     }
@@ -4885,13 +4942,14 @@ function ensureRealtimeWatchdogs() {
   if (state.realtimeWatchdogTimer) return;
   state.realtimeWatchdogTimer = window.setInterval(() => {
     const now = Date.now();
+    refreshVisualFrameAges();
 
     if (state.ws?.readyState === WebSocket.OPEN) {
       const heartbeatOutstanding = state.wsLastHeartbeatAt > state.wsLastMessageAt;
       if (!heartbeatOutstanding && now - state.wsLastHeartbeatAt >= WS_HEARTBEAT_INTERVAL_MS) {
         state.wsLastHeartbeatAt = now;
         try {
-          send({ type: "get_status" });
+          send({ type: "heartbeat" });
         } catch {}
       }
       if (
@@ -4964,6 +5022,7 @@ function connect() {
   state.ws.onmessage = (message) => {
     state.wsLastMessageAt = Date.now();
     const data = JSON.parse(message.data);
+    if (data.type === "heartbeat") return;
     if (handleSettingsMessage(data)) return;
     if (data.type === "researcher_notification") {
       window.ResultsAnalysis?.notification(data);
@@ -5543,6 +5602,40 @@ window.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("resize", updateCalibrationOverlayGeometry);
   $("matrixMoveConfirmOk")?.addEventListener("click", confirmMatrixDropletMove);
   $("matrixMoveConfirmCancel")?.addEventListener("click", cancelMatrixDropletMove);
+  $("matrixPrimitiveClose")?.addEventListener("click", closeMatrixPrimitive);
+  $("matrixPrimitiveCancel")?.addEventListener("click", closeMatrixPrimitive);
+  $("matrixPrimitiveConfirm")?.addEventListener("click", confirmMatrixPrimitive);
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !state.matrixPrimitive) return;
+    event.preventDefault();
+    if (state.matrixPrimitive.choosing) {
+      state.matrixPrimitive.choosing = null;
+      renderMatrixPrimitivePanel();
+    } else closeMatrixPrimitive();
+  });
+  $("matrixPrimitiveFields")?.addEventListener("input", (event) => {
+    const operation = state.matrixPrimitive;
+    const field = event.target?.dataset?.primitiveField;
+    if (!operation || !field) return;
+    const value = event.target.type === "checkbox" ? event.target.checked
+      : event.target.tagName === "SELECT" ? event.target.value : Number(event.target.value);
+    const [name, index, axis] = field.split(":");
+    if (name === "step") operation.steps[Number(index)][Number(axis)] = value;
+    else if (name === "size") operation.splitSize[Number(index)] = value;
+    else if (name === "offset") operation.splitOffset[Number(index)] = value;
+    else if (name === "travel") operation.travel[Number(index)] = value;
+    else operation[name] = value;
+    syncMatrixPrimitiveStatus();
+  });
+  $("matrixPrimitiveFields")?.addEventListener("click", (event) => {
+    const operation = state.matrixPrimitive;
+    if (!operation) return;
+    if (event.target?.dataset?.primitiveAdd) operation.steps.push([0, 3]);
+    else if (event.target?.dataset?.primitiveRemove !== undefined) operation.steps.splice(Number(event.target.dataset.primitiveRemove), 1);
+    else if (event.target?.dataset?.primitivePick) operation.choosing = event.target.dataset.primitivePick;
+    else return;
+    renderMatrixPrimitivePanel();
+  });
   const matrixScene = $("matrixScene");
   if (matrixScene) {
     matrixScene.addEventListener("wheel", (event) => {
@@ -5663,6 +5756,20 @@ window.addEventListener("DOMContentLoaded", () => {
     matrixScene.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       if (activeMatrixPaintValue() !== null) return;
+      if (state.matrixPrimitive?.choosing) {
+        handleMatrixPrimitiveClick(event);
+        return;
+      }
+      const rect = matrixScene.getBoundingClientRect();
+      const target = matrixTargetForPoint({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+      const dropletId = target?.droplet ? Number(target.droplet.id) : NaN;
+      if (Number.isFinite(dropletId)) {
+        setMatrixSelectedDropletIds([dropletId]);
+        renderMatrixPanel(state.live || {});
+        schedulePlanTimelineRender();
+        openMatrixContextMenu(event, target);
+        return;
+      }
       if (queueMatrixWaypointFromContext(event)) return;
       openMatrixContextMenu(event);
     });
@@ -6172,6 +6279,50 @@ function queueAgentPrompt() {
   input.value = "";
 }
 
+function pendingAgentQueue() {
+  const count = Math.max(0, Number(state.status?.agent_queue_length || 0));
+  if (!count) return [];
+  if (Array.isArray(state.status?.agent_queue)) {
+    return state.status.agent_queue.map((item) => String(item?.prompt || ""));
+  }
+  const pending = [];
+  for (const event of state.events || []) {
+    if (event?.type === "agent_queued") pending.push(String(event.prompt || ""));
+    if (event?.type === "agent_dequeued") {
+      const index = pending.indexOf(String(event.prompt || ""));
+      if (index >= 0) pending.splice(index, 1);
+    }
+  }
+  const visible = pending.slice(-count);
+  return [...Array(Math.max(0, count - visible.length)).fill("Queued before loaded history"), ...visible];
+}
+
+function renderAgentQueue() {
+  const disclosure = $("agentQueueDisclosure");
+  const list = $("agentQueueList");
+  const badge = $("agentQueueCount");
+  if (!disclosure || !list || !badge) return;
+  const prompts = pendingAgentQueue();
+  const count = Math.max(0, Number(state.status?.agent_queue_length || 0));
+  disclosure.hidden = count === 0;
+  if (!count) disclosure.open = false;
+  badge.textContent = String(count);
+  const signature = JSON.stringify(prompts);
+  if (list.dataset.renderKey === signature) return;
+  list.dataset.renderKey = signature;
+  list.replaceChildren(...prompts.map((prompt, index) => {
+    const item = document.createElement("li");
+    const number = document.createElement("span");
+    number.className = "queue-position";
+    number.textContent = String(index + 1).padStart(2, "0");
+    const content = document.createElement("span");
+    content.className = "queue-prompt";
+    content.textContent = prompt;
+    item.append(number, content);
+    return item;
+  }));
+}
+
 function createAndJoinNewRun() {
   try {
     beginRunHistoryLoad("__new__");
@@ -6194,7 +6345,7 @@ function createAndJoinNewRun() {
 }
 
 function stopAgent() {
-  if (!state.agentBusy) return;
+  if (!state.agentBusy && !state.status?.event_wakeups?.length) return;
   send({ type: "cancel_agent" });
 }
 
@@ -7608,9 +7759,11 @@ function setStreamerConnectionState(value) {
   const viewer = $("streamerFrame")?.closest(".viewer.streamer");
   const status = $("streamerConnectionStatus");
   if (!viewer || !status) return;
-  viewer.classList.toggle("stream-disconnected", value === "disconnected");
-  status.hidden = value !== "disconnected";
-  if (value === "disconnected") {
+  viewer.classList.toggle("stream-disconnected", value === "disconnected" || value === "stale");
+  status.hidden = value !== "disconnected" && value !== "stale";
+  status.textContent = value === "stale" ? state.streamerView.healthError
+    : state.streamerView.healthError || "Stream disconnected. Retrying...";
+  if (value === "disconnected" || value === "stale") {
     const processingStatus = $("streamerProcessingStatus");
     if (processingStatus) processingStatus.hidden = true;
   } else if (value === "connected") {
@@ -7638,6 +7791,39 @@ async function checkDirectStreamerHealth() {
     const activity = await response.json();
     if (id !== view.directStreamId) return;
     const lastByteAt = Number(activity.last_byte_at || 0) * 1000;
+    const source = activity.source || {};
+    const streamer = source.streamer || {};
+    const metrics = streamer.frame_metrics || null;
+    view.healthMetrics = metrics;
+    view.deliveredSequence = activity.last_frame_sequence ?? null;
+    view.deliveredAt = Number(activity.last_frame_at || 0) * 1000;
+    const meta = $("streamerMeta");
+    if (meta) {
+      meta.textContent = streamerMetaText(meta.dataset.baseText || "direct stream");
+      meta.title = metrics
+        ? `Capture ${Number(metrics.capture_fps || 0).toFixed(1)}/s; processed ${Number(metrics.processed_fps || 0).toFixed(1)}/s; backlog ${metrics.processing_backlog_frames || 0}; errors ${metrics.capture_error_count || 0}`
+        : source.error || streamer.error || "Frame status unavailable";
+    }
+    if (activity.active && view.deliveredAt && !view.directLoaded) {
+      view.directLoaded = true;
+      view.directRetryCount = 0;
+      if (view.firstFrameTimer) window.clearTimeout(view.firstFrameTimer);
+      view.firstFrameTimer = null;
+      setStreamerConnectionState("connected");
+      syncStreamerSnapshotDemand();
+    }
+    const rawAge = Number(metrics?.raw_frame_age_seconds);
+    const processedAge = Number(metrics?.processed_frame_age_seconds);
+    if (metrics && Number.isFinite(processedAge) && processedAge > STREAMER_STALE_MS / 1000) {
+      view.healthError = "Frame processing has stopped updating.";
+      setStreamerConnectionState("stale");
+      return;
+    }
+    view.healthError = source.available === false
+      ? "Camera service unavailable. Retrying..." : "";
+    if (view.directLoaded && lastByteAt && Date.now() - lastByteAt <= STREAMER_STALE_MS) {
+      setStreamerConnectionState("connected");
+    }
     if (Date.now() - view.directStartedAt > STREAMER_STALE_MS
         && (!activity.active || !lastByteAt || Date.now() - lastByteAt > STREAMER_STALE_MS)) {
       failDirectStreamer();
@@ -7677,6 +7863,8 @@ function refreshDirectStreamerSrc(force = false) {
     stopDirectStreamerMonitoring();
     view.directStreamId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     view.directStartedAt = Date.now();
+    view.deliveredSequence = null;
+    view.deliveredAt = 0;
     const streamUrl = new URL(url, window.location.href);
     streamUrl.searchParams.set("stream_id", view.directStreamId);
     view.directSrc = url;
@@ -7781,7 +7969,11 @@ function renderMatrixSceneError(error) {
   const canvas = $("matrixScene");
   const viewer = canvas?.closest(".viewer");
   const message = error?.message || String(error || "Matrix render failed");
-  if (meta) meta.textContent = `render error: ${message}`;
+  if (meta) {
+    delete meta.dataset.baseText;
+    delete meta.dataset.sceneChangedAt;
+    meta.textContent = `render error: ${message}`;
+  }
   if (!canvas || !viewer) return;
   viewer.classList.add("has-scene");
   const { ctx, width, height } = prepareCanvas(canvas);
@@ -8606,6 +8798,21 @@ function timelineFrame(scene, frameIndex) {
   return frames[frameIndex] || null;
 }
 
+function timelineDropletGeometry(scene, dropletId, frameIndex) {
+  const geometry = effectiveTimeline(scene)?.droplet_geometry;
+  if (!geometry || geometry.encoding !== "shared_shapes_v1") return null;
+  const rows = geometry.frames?.[String(frameIndex)];
+  if (!Array.isArray(rows)) return null;
+  const row = rows.find((item) => Number(item?.[0]) === Number(dropletId));
+  if (!Array.isArray(row) || !Array.isArray(row[1])) return null;
+  const shapeIndex = Number(row[2]);
+  const shape = geometry.shapes?.[shapeIndex];
+  const point = normalizeMatrixPoint(row[1]);
+  const normalizedShape = normalizeMatrixCells(shape);
+  if (!point || !normalizedShape.length) return null;
+  return { point, shape: normalizedShape };
+}
+
 function timelineFramesRequireExactIndex(timeline, frames = timeline?.frames) {
   return Boolean(
     timeline?.live_frame_lookup === "exact_index"
@@ -8706,10 +8913,13 @@ function dropletIdsFromSummaryAndActions(scene, frameIndex) {
 }
 
 function dropletAtTimelineFrame(scene, dropletId, frameIndex) {
-  const point = dropletPositionAtFrame(scene, dropletId, frameIndex);
+  const geometry = timelineDropletGeometry(scene, dropletId, frameIndex);
+  const point = geometry?.point || dropletPositionAtFrame(scene, dropletId, frameIndex);
   if (!point) return null;
   const template = dropletTemplate(scene, dropletId);
-  const shape = normalizeMatrixCells(template?.shape).length
+  const shape = geometry?.shape?.length
+    ? geometry.shape
+    : normalizeMatrixCells(template?.shape).length
     ? normalizeMatrixCells(template.shape)
     : [[0, 0]];
   const cells = shape.map((offset) => [point[0] + offset[0], point[1] + offset[1]]);
@@ -13913,7 +14123,8 @@ function updateStreamerLevelsDisplayMode() {
   viewer.classList.toggle("levels-active", active);
   viewer.classList.toggle("levels-ready", active && state.streamerLevels.processedReady);
   const processingStatus = $("streamerProcessingStatus");
-  if (processingStatus) processingStatus.hidden = !active || state.streamerLevels.processedReady || viewer.classList.contains("stream-disconnected");
+  if (processingStatus) processingStatus.hidden = !active || state.streamerLevels.processedReady
+    || state.streamerView.directLoaded || viewer.classList.contains("stream-disconnected");
   if (!active) {
     state.streamerLevels.processedReady = false;
     state.streamerLevels.processedSourceKey = "";
@@ -13933,6 +14144,7 @@ function renderStreamerProcessedFrame(sourceFrame = null) {
   if (status) {
     status.hidden = !streamerLevelsProcessingEnabled()
       || state.streamerLevels.processedReady
+      || state.streamerView.directLoaded
       || viewer?.classList.contains("stream-disconnected");
   }
   return ready;
@@ -14060,14 +14272,39 @@ function ensureStreamerLevelsLiveLoop() {
 }
 
 function streamerMetaText(baseText) {
+  const view = state.streamerView;
+  const metrics = view.directActive ? view.healthMetrics : null;
+  const delivered = Number(view.deliveredSequence);
+  const sourceSequence = Number(metrics?.sequence);
+  const sequence = Number.isFinite(delivered) && delivered > 0 ? delivered : sourceSequence;
+  const updatedAt = view.deliveredAt || Number(metrics?.updated_at) * 1000;
+  const age = Number.isFinite(updatedAt) && updatedAt > 0
+    ? Math.max(0, (Date.now() - updatedAt) / 1000) : null;
+  const prefix = view.deliveredAt ? "frame" : "source";
+  const frameText = view.directActive && Number.isFinite(sequence) && sequence > 0
+    ? `${prefix} ${sequence} · ${age === null ? "?" : age.toFixed(1)}s` : baseText;
   const zoom = Number(state.streamerView.zoom) || 1;
   const resolution = streamerResolutionForZoom(zoom);
   if (resolution.full_resolution) {
     const zoomLabel = zoom > 1.01 ? ` z${zoom.toFixed(1)}x` : "";
-    return `${baseText}${zoomLabel} full-res`;
+    return `${frameText}${zoomLabel} full-res`;
   }
   const zoomLabel = zoom > 1.01 ? ` z${zoom.toFixed(1)}x ${resolution.max_width}x${resolution.max_height}` : "";
-  return `${baseText}${zoomLabel}`;
+  return `${frameText}${zoomLabel}`;
+}
+
+function refreshVisualFrameAges() {
+  const streamerMeta = $("streamerMeta");
+  if (streamerMeta && state.streamerView.directActive) {
+    streamerMeta.textContent = streamerMetaText(streamerMeta.dataset.baseText || "direct stream");
+  }
+  const matrixMeta = $("matrixMeta");
+  const updatedAt = Number(matrixMeta?.dataset.sceneChangedAt);
+  if (matrixMeta?.dataset.baseText && state.timeline.followLive && Number.isFinite(updatedAt) && updatedAt > 0) {
+    const age = Math.max(0, (Date.now() - updatedAt) / 1000);
+    matrixMeta.textContent = `scene ${age.toFixed(1)}s · ${matrixMeta.dataset.baseText}`;
+    matrixMeta.title = `Last scene change ${age.toFixed(1)}s ago; snapshot age on arrival ${matrixMeta.dataset.snapshotAge || "?"}s; browser render ${matrixMeta.dataset.renderMs || "?"}ms`;
+  }
 }
 
 function streamerResolutionForZoom(zoom = state.streamerView.zoom) {
@@ -14899,6 +15136,7 @@ function renderMatrixScene(scene, options = {}) {
 }
 
 function renderMatrixSceneNow(scene, options = {}) {
+  const renderStarted = performance.now();
   const canvas = $("matrixScene");
   const meta = $("matrixMeta");
   const img = $("matrixFrame");
@@ -14980,6 +15218,7 @@ function renderMatrixSceneNow(scene, options = {}) {
   drawMatrixQueuedPaths(ctx, geom, droplets);
   const hitboxes = drawMatrixDroplets(ctx, geom, droplets);
   drawMatrixMovePreview(ctx, geom, scene, droplets);
+  drawMatrixPrimitivePreview(ctx, geom);
   drawMatrixSelectionBox(ctx);
   const renderStats = recordMatrixRenderStats(scene);
   drawMatrixOverlay(ctx, width, height, scene, renderStats);
@@ -15016,7 +15255,16 @@ function renderMatrixSceneNow(scene, options = {}) {
   const pathLabel = pathCount ? ` paths ${pathCount}` : "";
   const fovLabel = microscopeFoV ? ` fov ${formatElectrodeCoordinate(microscopeFoV.row)},${formatElectrodeCoordinate(microscopeFoV.col)}` : "";
   const fpsLabel = renderStats ? ` render ${formatMatrixRenderFps(renderStats.fps)}/s` : "";
-  meta.textContent = `${source} ${index}/${count} active ${active}${pathLabel}${fovLabel}${zoomLabel}${fpsLabel}`;
+  const sceneIdentity = matrixSceneRenderIdentity(scene);
+  if (meta.dataset.sceneIdentity !== sceneIdentity) {
+    meta.dataset.sceneIdentity = sceneIdentity;
+    meta.dataset.sceneChangedAt = String(Date.now());
+  }
+  meta.dataset.baseText = `${source} ${index}/${count} active ${active}${pathLabel}${fovLabel}${zoomLabel}${fpsLabel}`;
+  meta.dataset.snapshotAge = String(sourceScene?.dashboard_snapshot_age_seconds ?? scene.dashboard_snapshot_age_seconds ?? "?");
+  meta.dataset.renderMs = (performance.now() - renderStarted).toFixed(1);
+  meta.textContent = meta.dataset.baseText;
+  refreshVisualFrameAges();
   updateMatrixLiveBadge(scene);
 }
 
@@ -17924,6 +18172,7 @@ function commitMatrixMovePreview() {
 function handleMatrixSceneClick(event) {
   const canvas = $("matrixScene");
   if (!canvas) return;
+  if (handleMatrixPrimitiveClick(event)) return;
   const rect = canvas.getBoundingClientRect();
   const point = {
     x: event.clientX - rect.left,
@@ -17947,6 +18196,242 @@ function handleMatrixSceneClick(event) {
   renderMatrixPanel(state.live || {});
   schedulePlanTimelineRender();
   openMatrixContextMenu(event);
+}
+
+function matrixPrimitiveDroplet(id) {
+  if (id === null || id === undefined) return null;
+  const scene = state.live?.scene?.result || state.live?.scene;
+  return matrixDropletsWithOverrides(scene?.droplets || [])
+    .find((droplet) => Number(droplet?.id) === Number(id) && droplet?.active !== false) || null;
+}
+
+function openMatrixPrimitive(kind, sourceId) {
+  if (!state.timeline.followLive || state.matrixCommands.planning || !matrixPrimitiveDroplet(sourceId)) return;
+  hideMatrixContextMenu();
+  cancelMatrixDropletMove();
+  state.matrixPrimitive = {
+    kind,
+    sourceId,
+    targetId: null,
+    steps: [[3, 0]],
+    simultaneous: true,
+    splitSize: [2, 2],
+    splitAnchor: "edge_center",
+    splitOffset: [0, 0],
+    halo: 2,
+    travel: [0, 8],
+    choosing: kind === "merge" ? "target" : null,
+  };
+  setMatrixSelectedDropletIds([sourceId]);
+  renderMatrixPrimitivePanel();
+  scheduleMatrixSceneRender();
+  if (window.matchMedia("(max-width: 600px)").matches) {
+    $("matrixScene")?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+}
+
+function closeMatrixPrimitive() {
+  state.matrixPrimitive = null;
+  $("matrixPrimitivePanel").hidden = true;
+  scheduleMatrixSceneRender();
+}
+
+function matrixPrimitiveField(label, key, value, min = -128, max = 128) {
+  return `<label>${label}<input type="number" data-primitive-field="${key}" value="${value}" min="${min}" max="${max}" step="1"></label>`;
+}
+
+function matrixExtractionStart(operation, cells) {
+  const bbox = bboxFromCells(cells);
+  if (!bbox) return null;
+  const [height, width] = operation.splitSize;
+  const [dr, dc] = operation.travel;
+  const start = operation.splitAnchor === "exact"
+    ? [bbox.row_min, bbox.col_min]
+    : [dr > 0 ? bbox.row_max - height + 1 : dr < 0 ? bbox.row_min : Math.round((bbox.row_min + bbox.row_max - height + 1) / 2),
+      dc > 0 ? bbox.col_max - width + 1 : dc < 0 ? bbox.col_min : Math.round((bbox.col_min + bbox.col_max - width + 1) / 2)];
+  return [start[0] + operation.splitOffset[0], start[1] + operation.splitOffset[1]];
+}
+
+function renderMatrixPrimitivePanel() {
+  const operation = state.matrixPrimitive;
+  const panel = $("matrixPrimitivePanel");
+  if (!panel) return;
+  panel.hidden = !operation;
+  if (!operation) return;
+  panel.classList.toggle("picking", Boolean(operation.choosing));
+  const fields = $("matrixPrimitiveFields");
+  const title = $("matrixPrimitiveTitle");
+  if (operation.kind === "merge") {
+    title.textContent = `Merge · #${operation.sourceId}`;
+    fields.innerHTML = `<p>Click the destination droplet in the matrix.</p><div class="matrix-primitive-target">${operation.targetId === null ? "No destination selected" : `#${operation.sourceId} → #${operation.targetId}`}</div>`;
+  } else if (operation.kind === "split") {
+    title.textContent = `Isometric split · #${operation.sourceId}`;
+    fields.innerHTML = `<div class="matrix-primitive-steps">${operation.steps.map((step, index) => `
+      <div class="matrix-primitive-step"><span>${index + 1}</span>
+        ${matrixPrimitiveField("Rows", `step:${index}:0`, step[0], -32, 32)}
+        ${matrixPrimitiveField("Columns", `step:${index}:1`, step[1], -32, 32)}
+        <button type="button" data-primitive-remove="${index}" aria-label="Remove step ${index + 1}" title="Remove step" ${operation.steps.length === 1 ? "disabled" : ""}>×</button>
+      </div>`).join("")}</div>
+      <button type="button" class="matrix-primitive-add" data-primitive-add="step">+ Add step</button>`;
+  } else {
+    title.textContent = `Extract · #${operation.sourceId}`;
+    fields.innerHTML = `<div class="matrix-primitive-grid">
+      ${matrixPrimitiveField("Height", "size:0", operation.splitSize[0], 1, 32)}
+      ${matrixPrimitiveField("Width", "size:1", operation.splitSize[1], 1, 32)}
+      ${matrixPrimitiveField("Halo", "halo", operation.halo, 0, 16)}
+      <label>Anchor<select data-primitive-field="splitAnchor"><option value="edge_center" ${operation.splitAnchor === "edge_center" ? "selected" : ""}>Edge center</option><option value="exact" ${operation.splitAnchor === "exact" ? "selected" : ""}>Exact</option></select></label>
+      ${matrixPrimitiveField("Start row offset", "offset:0", operation.splitOffset[0])}
+      ${matrixPrimitiveField("Start col offset", "offset:1", operation.splitOffset[1])}
+      ${matrixPrimitiveField("Travel rows", "travel:0", operation.travel[0], -128, 128)}
+      ${matrixPrimitiveField("Travel cols", "travel:1", operation.travel[1], -128, 128)}
+    </div><div class="matrix-primitive-picks">
+      <button type="button" data-primitive-pick="start" class="${operation.choosing === "start" ? "selected" : ""}">Pick start</button>
+      <button type="button" data-primitive-pick="destination" class="${operation.choosing === "destination" ? "selected" : ""}">Pick destination</button>
+    </div>`;
+  }
+  syncMatrixPrimitiveStatus();
+}
+
+function matrixPrimitivePreview() {
+  const operation = state.matrixPrimitive;
+  const source = matrixPrimitiveDroplet(operation?.sourceId);
+  const cells = uniqueMatrixCells(dropletDisplayCells(source));
+  const scene = state.live?.scene?.result || state.live?.scene;
+  const shape = matrixShape(scene);
+  if (!operation || !source || !cells.length) return { valid: false, reason: "Source droplet unavailable", groups: [] };
+  const groups = [];
+  if (operation.kind === "merge") {
+    const target = matrixPrimitiveDroplet(operation.targetId);
+    if (!target || Number(target.id) === Number(source.id)) return { valid: false, reason: "Select another droplet", groups };
+    const targetCells = uniqueMatrixCells(dropletDisplayCells(target));
+    const targetBox = bboxFromCells(targetCells);
+    const total = cells.length + targetCells.length;
+    if (!targetBox) return { valid: false, reason: "Destination shape unavailable", groups };
+    const width = Math.ceil(Math.sqrt(total));
+    const estimate = Array.from({ length: total }, (_, index) => [targetBox.row_min + Math.floor(index / width), targetBox.col_min + index % width]);
+    groups.push({ cells: estimate, label: `~${total} electrodes`, approximate: true });
+    groups.push({ cells: targetCells, label: `#${target.id}`, faint: true });
+  } else if (operation.kind === "split") {
+    const bbox = bboxFromCells(cells);
+    if (!bbox) return { valid: false, reason: "Source shape unavailable", groups };
+    if (cells.length !== (bbox.row_max - bbox.row_min + 1) * (bbox.col_max - bbox.col_min + 1)) {
+      return { valid: false, reason: "Split requires a full rectangular source", groups: [] };
+    }
+    let branches = [cells];
+    for (const step of operation.steps) {
+      const [dr, dc] = step;
+      if (![dr, dc].every((value) => Number.isInteger(value) && Math.abs(value) <= 32) || (!dr && !dc) || (dr && dc)) {
+        return { valid: false, reason: "Each step needs one axis within 32 electrodes", groups: [] };
+      }
+      const next = [];
+      for (const branch of branches) {
+        const coordinates = [...new Set(branch.map((cell) => dr ? cell[0] : cell[1]))].sort((a, b) => a - b);
+        if (coordinates.length % 2 || coordinates.length < 2) return { valid: false, reason: "Shape cannot be bisected on that axis", groups: [] };
+        const middle = coordinates.length / 2;
+        next.push(branch.filter((cell) => (dr ? cell[0] : cell[1]) < coordinates[middle])
+          .map((cell) => [cell[0] - dr, cell[1] - dc]));
+        next.push(branch.filter((cell) => (dr ? cell[0] : cell[1]) >= coordinates[middle])
+          .map((cell) => [cell[0] + dr, cell[1] + dc]));
+      }
+      branches = next;
+    }
+    branches.forEach((branch, index) => groups.push({ cells: branch, label: `${index + 1}` }));
+  } else {
+    const [height, width] = operation.splitSize;
+    if (![height, width, operation.halo, ...operation.splitOffset, ...operation.travel].every(Number.isInteger)
+      || height < 1 || width < 1 || height > 32 || width > 32 || operation.halo < 0 || operation.halo > 16
+      || Math.max(...operation.splitOffset.map(Math.abs)) > 128 || Math.max(...operation.travel.map(Math.abs)) > 128
+      || Math.max(height, width) > 2 * Math.min(height, width)) {
+      return { valid: false, reason: "Use a compact footprint (at most 2:1)", groups: [] };
+    }
+    const [dr, dc] = operation.travel;
+    if ((!dr && !dc) || (dr && dc)) return { valid: false, reason: "Travel must follow one axis", groups: [] };
+    const start = matrixExtractionStart(operation, cells);
+    const makeCells = (row, col) => Array.from({ length: height * width }, (_, index) => [row + Math.floor(index / width), col + index % width]);
+    const startCells = makeCells(...start);
+    if (startCells.some(([row, col]) => !cells.some((cell) => cell[0] === row && cell[1] === col))) {
+      return { valid: false, reason: "Start footprint must fit inside the reservoir", groups: [{ cells: startCells, label: "Start" }] };
+    }
+    groups.push({ cells: startCells, label: "Start", faint: true });
+    groups.push({ cells: makeCells(start[0] + dr, start[1] + dc), label: "Product" });
+  }
+  const outOfBounds = groups.some((group) => group.cells.some(([row, col]) => row < 0 || col < 0 || row >= Number(shape?.[0]) || col >= Number(shape?.[1])));
+  return { valid: !outOfBounds, reason: outOfBounds ? "Preview extends beyond the matrix" : "Estimated positions · planner checks geometry and collisions", groups };
+}
+
+function syncMatrixPrimitiveStatus() {
+  const operation = state.matrixPrimitive;
+  if (!operation) return;
+  const preview = matrixPrimitivePreview();
+  const picking = { target: "Select the destination droplet on the matrix", start: "Select the product start on the matrix", destination: "Select the product destination on the matrix" }[operation.choosing];
+  $("matrixPrimitiveStatus").textContent = picking || preview.reason;
+  $("matrixPrimitiveStatus").classList.toggle("invalid", !picking && !preview.valid);
+  $("matrixPrimitiveConfirm").disabled = Boolean(picking) || !preview.valid || !state.timeline.followLive || state.matrixCommands.planning;
+  $("matrixPrimitiveConfirm").textContent = `Plan ${operation.kind === "split" ? "split" : operation.kind}`;
+  scheduleMatrixSceneRender();
+}
+
+function handleMatrixPrimitiveClick(event) {
+  const operation = state.matrixPrimitive;
+  if (!operation?.choosing) return false;
+  const canvas = $("matrixScene");
+  const rect = canvas.getBoundingClientRect();
+  const target = matrixTargetForPoint({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+  if (!target?.electrode) return true;
+  if (operation.kind === "merge") {
+    const id = Number(target.droplet?.id);
+    if (Number.isFinite(id) && id !== operation.sourceId) {
+      operation.targetId = id;
+      operation.choosing = null;
+    }
+  } else {
+    const source = matrixPrimitiveDroplet(operation.sourceId);
+    const bbox = bboxFromCells(dropletDisplayCells(source));
+    if (operation.choosing === "start" && bbox) {
+      operation.splitAnchor = "exact";
+      operation.splitOffset = [target.electrode.row - bbox.row_min, target.electrode.col - bbox.col_min];
+      operation.choosing = null;
+    } else if (operation.choosing === "destination") {
+      const start = matrixExtractionStart(operation, dropletDisplayCells(source));
+      if (start) operation.travel = [target.electrode.row - start[0], target.electrode.col - start[1]];
+      operation.choosing = null;
+    }
+  }
+  renderMatrixPrimitivePanel();
+  return true;
+}
+
+function confirmMatrixPrimitive() {
+  const operation = state.matrixPrimitive;
+  if (!operation || !matrixPrimitivePreview().valid || !state.timeline.followLive || state.matrixCommands.planning) return;
+  const argumentsByKind = {
+    merge: { droplet_ids: [operation.sourceId], target: operation.targetId },
+    split: { droplet_id: operation.sourceId, steps: operation.steps, simultaneous: operation.simultaneous },
+    extraction: { reservoir_droplet_id: operation.sourceId, split_mode: "1to2", split_size: operation.splitSize, split_anchor: operation.splitAnchor, split_offset: operation.splitOffset, steps: operation.travel, halo_size: operation.halo },
+  };
+  const tool = { merge: "plan_merge", split: "plan_isometric_split", extraction: "plan_reservoir_extraction" }[operation.kind];
+  send({ type: "mcp_tool", tool, arguments: argumentsByKind[operation.kind] });
+  closeMatrixPrimitive();
+}
+
+function drawMatrixPrimitivePreview(ctx, geom) {
+  if (!state.matrixPrimitive) return;
+  const preview = matrixPrimitivePreview();
+  ctx.save();
+  preview.groups.forEach((group, index) => {
+    if (!group.cells.length) return;
+    ctx.fillStyle = preview.valid ? (group.faint ? "rgba(100, 210, 255, 0.13)" : "rgba(100, 210, 255, 0.3)") : "rgba(255, 75, 100, 0.28)";
+    ctx.strokeStyle = preview.valid ? "rgba(100, 210, 255, 0.9)" : "rgba(255, 75, 100, 0.9)";
+    drawDropletCells(ctx, geom, group.cells);
+    ctx.setLineDash([4, 3]);
+    drawDropletCellOutline(ctx, geom, group.cells);
+    ctx.setLineDash([]);
+    const point = matrixCellCenter(geom, group.cells[0]);
+    ctx.fillStyle = "#f5f5f7";
+    ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI";
+    ctx.fillText(group.label || String(index + 1), point.x, point.y - 8);
+  });
+  ctx.restore();
 }
 
 function moveStageToMatrixPoint(point) {
@@ -18018,7 +18503,7 @@ function moveStageToTarget(target) {
   });
 }
 
-function openMatrixContextMenu(event) {
+function openMatrixContextMenu(event, targetOverride = null) {
   const menu = $("matrixContextMenu");
   const canvas = $("matrixScene");
   if (!menu || !canvas) return;
@@ -18027,7 +18512,7 @@ function openMatrixContextMenu(event) {
     x: event.clientX - rect.left,
     y: event.clientY - rect.top,
   };
-  const target = matrixTargetForPoint(point);
+  const target = targetOverride || matrixTargetForPoint(point);
   if (!target) {
     hideMatrixContextMenu();
     return;
@@ -18085,6 +18570,15 @@ function openMatrixContextMenu(event) {
       beginMatrixDropletPlacement(dropletId);
     });
     menu.appendChild(moveDroplet);
+
+    for (const [kind, label] of [["merge", "Merge with..."], ["split", "Isometric split"], ["extraction", "Extract from reservoir"]]) {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.textContent = label;
+      action.disabled = state.matrixCommands.planning || !state.timeline.followLive;
+      action.addEventListener("click", () => openMatrixPrimitive(kind, dropletId));
+      menu.appendChild(action);
+    }
 
     const deleteDroplet = document.createElement("button");
     deleteDroplet.type = "button";

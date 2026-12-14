@@ -9,7 +9,7 @@ and serves files. There is no host shell tool for this agent.
 1. Install/start Docker Desktop using Linux containers.
 2. Preserve the existing private `config.toml`, model profiles and credentials.
    The new `[researcher]` settings are optional: defaults enable the integration.
-3. Run `./start.ps1 -Open`. The first launch builds the scientific image and may
+3. Run `python scripts/start_researcher.py` from the Harness repository root using its Python environment, then start the Harness with `python backend/server.py --config config.toml`. The first launch builds the scientific image and may
    take several minutes. Later launches reuse the container when code and
    configuration match. If Docker is unavailable, Harness still opens and the
    analysis panel explains that the researcher is offline.
@@ -41,7 +41,7 @@ the container: these permissions do not provide secret isolation from agent code
 | Container path | Host source | Access |
 | --- | --- | --- |
 | `/sources/dashboard` | Resolved Harness runs directory | Read-only |
-| `/sources/captures` | Legacy separate DropLogic captures directory, when configured | Read-only |
+| `/sources/captures` | Legacy separate [DropLogic](https://github.com/franxi2953/DropLogic/tree/main) captures directory, when configured | Read-only |
 | `/sources/<id>` | Explicit additional results directory | Read-only |
 | `/runs` | `researcher.runs_dir` | Read/write, shared across analysis sessions |
 | `/config/config.toml` | Generated private AI configuration | Read-only |
@@ -167,7 +167,7 @@ Closing a browser or Harness leaves Docker jobs running. Harness reconciles
 terminal results from persistent task records after reconnecting and records them
 in the originating run. Restarting the container marks previously running jobs
 `interrupted` and preserves queued messages; it does not replay uncertain commands.
-Re-running `start.ps1` never replaces a reachable container with accepted active
+Re-running `python scripts/start_researcher.py` never replaces a reachable container with accepted active
 jobs: configuration/image updates wait until an idle restart. This is a local
 trusted-operator preview; arbitrary full-access agent code can change its own
 container and shared session files.

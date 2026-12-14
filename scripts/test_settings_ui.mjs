@@ -23,6 +23,8 @@ async def main():
              'protocol_webhook':{'url':'https://hooks.example.invalid/progress','secret':'test-hook-secret'}}
         p.write_text(toml_document(doc))
         app=CockpitApp(load_config(str(p),apply_environment=False))
+        from backend.telegram_bridge import TelegramBridge
+        TelegramBridge.start = lambda self: None  # UI fixture never polls Telegram.
         async def no_hardware(*args,**kwargs):
             raise RuntimeError('UI tests must not start hardware')
         app.mcp.start=no_hardware
@@ -38,6 +40,17 @@ const browser = await chromium.launch({headless:true});
 const page = await browser.newPage({viewport:{width:1440,height:960}});
 page.setDefaultTimeout(12000);
 const errors=[]; page.on('pageerror', error=>errors.push(String(error)));
+async function openDetails(label) {
+  const summary = page.locator('#settingsForm summary').filter({hasText: label}).first();
+  if (await summary.locator('..').getAttribute('open') === null) await summary.click();
+}
+async function openAI() {
+  await page.locator('[data-settings-tab="ai"]').click();
+  await openDetails('Shared API keys');
+  await openDetails('Model profiles');
+  const profile = page.locator('.settings-profile').first();
+  if (await profile.getAttribute('open') === null) await profile.locator('summary').first().click();
+}
 const input = (path) => page.locator(`[data-setting-path='${JSON.stringify(path)}']`);
 try {
   const deadline=Date.now()+12000;
@@ -46,6 +59,7 @@ try {
   await page.goto('http://127.0.0.1:18887/',{waitUntil:'domcontentloaded'});
   await page.locator('.menu-category').filter({hasText:'Tools'}).locator('summary').click();
   await page.locator('#settingsBtn').click();
+  await openAI();
   await input(['ai','api_keys','shared']).waitFor(); console.log('Settings loaded');
   assert.equal(await input(['ai','api_keys','shared']).inputValue(),'');
   assert.equal(await input(['ai','api_keys','shared']).getAttribute('type'),'password');
@@ -61,6 +75,7 @@ try {
   await page.locator('[data-test-result="model"]').filter({hasText:'Connected'}).waitFor();
   console.log('Saving settings'); await page.locator('#settingsSave').click();
   await page.waitForFunction(()=>document.querySelector('#settingsSave').disabled===false);
+  await openAI();
   assert.equal(await input(['ai','profiles',0,'model']).inputValue(),'new-fixture-model');
   assert.equal(await input(['ai','api_keys','shared']).inputValue(),'');
   await input(['ai','api_keys','shared']).locator('..').locator('[data-reveal-setting]').click();
@@ -68,24 +83,44 @@ try {
   // Revealing then saving without editing must retain, rather than clear, it.
   console.log('Saving settings'); await page.locator('#settingsSave').click();
   await page.waitForFunction(()=>document.querySelector('#settingsSave').disabled===false);
+  await openAI();
   await page.locator('[data-add-profile]').click();
   assert.equal(await page.locator('.settings-profile').count(),2);
+  await openDetails('Model profiles');
+  if (await page.locator('.settings-profile').filter({has: page.locator('[data-remove-profile="1"]')}).getAttribute('open') === null)
+    await page.locator('.settings-profile').filter({has: page.locator('[data-remove-profile="1"]')}).locator('summary').first().click();
   await page.locator('[data-remove-profile="1"]').click();
   assert.equal(await page.locator('.settings-profile').count(),1);
+  await page.locator('[data-settings-tab="notifications"]').click();
   await page.locator('[data-test-settings="webhook"]').click();
   await page.locator('[data-test-result="webhook"]').filter({hasText:'Connected'}).waitFor();
   await input(['protocol_webhook','enabled']).selectOption('true');
+  await openDetails('Delivery and image limits');
   await input(['protocol_webhook','handoff_reminder_seconds']).fill('120');
   console.log('Saving settings'); await page.locator('#settingsSave').click();
   await page.waitForFunction(()=>document.querySelector('#settingsSave').disabled===false);
   assert.equal(await input(['protocol_webhook','enabled']).inputValue(),'true');
+  await page.locator('[data-settings-tab="notifications"]').click();
+  await input(['telegram','chat_id']).fill('123');
+  await input(['telegram','bot_token']).fill('fixture-bot-token');
+  await input(['telegram','enabled']).selectOption('true');
+  await page.locator('[data-test-settings="telegram"]').click();
+  await page.locator('[data-test-result="telegram"]').filter({hasText:'Connected'}).waitFor();
+  await page.locator('#settingsSave').click();
+  await page.waitForFunction(()=>document.querySelector('#settingsSave').disabled===false);
+  assert.equal(await input(['telegram','bot_token']).inputValue(), '');
+  assert.match(await input(['telegram','bot_token']).getAttribute('placeholder'), /Configured/);
+  assert.equal(await input(['telegram','enabled']).inputValue(), 'true');
   await page.locator('#settingsClose').click();
   assert.equal(await page.locator('#settingsOverlay').isVisible(),false);
   assert.equal(await page.locator('#settingsForm input').count(),0);
   await page.locator('.menu-category').filter({hasText:'Tools'}).locator('summary').click();
   await page.locator('#settingsBtn').click();
+  await openAI();
   await input(['ai','profiles',0,'model']).waitFor();
+  await openAI();
   assert.equal(await input(['ai','profiles',0,'model']).inputValue(),'new-fixture-model');
+  await page.locator('[data-settings-tab="notifications"]').click();
   await mkdir(resolve(root,'runtime/ui-tests'),{recursive:true});
   await page.screenshot({path:resolve(root,'runtime/ui-tests/settings.png')});
   await page.setViewportSize({width:720,height:900});
@@ -94,7 +129,7 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#settingsOverlay').isVisible(),false);
   assert.deepEqual(errors,[]);
-  console.log('Settings UI passed: masked secrets, reveal/hide, save/apply, profiles, tests, responsive layout.');
+  console.log('Settings UI passed: masked secrets, reveal/hide, save/apply, profiles, tests, Telegram configuration, responsive layout.');
 } catch (error) { console.error(startup); console.error(errors); await mkdir(resolve(root,'runtime/ui-tests'),{recursive:true}); await page.screenshot({path:resolve(root,'runtime/ui-tests/settings-error.png')}); throw error;
 } finally {
   await browser.close(); server.kill('SIGTERM');

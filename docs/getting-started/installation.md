@@ -1,46 +1,84 @@
-# Installation and first run
+# Installation and first steps
 
-The dashboard can run on its own with Python 3.13. Its HTTP server serves the checked-in frontend, so previewing it does not require a JavaScript build, Docker, an API key or a BoxMini. Run commands from the repository root.
+DropLogic Harness is the browser interface for the [DropLogic MCP server](https://github.com/franxi2953/DropLogic/tree/main). Use Python 3.13. Run both on the operating system that can access your hardware and its drivers.
 
-## WSL and Linux
+## 1. Install [DropLogic](https://github.com/franxi2953/DropLogic/tree/main)
+
+Clone the repositories side by side. If you already have them, use your existing checkouts.
+
+```bash
+git clone https://github.com/franxi2953/DropLogic.git DropLogic
+git clone https://github.com/franxi2953/droplogic-harness.git droplogic-harness
+cd droplogic-harness
+```
+
+Create and activate a Python environment:
+
+**Linux / WSL (Bash)**
 
 ```bash
 python3.13 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp -n config.example.toml config.toml
 ```
 
-If Python cannot create the virtual environment, install the venv component for that Python interpreter.
-
-## Windows PowerShell
+**Windows (PowerShell)**
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (!(Test-Path config.toml)) { Copy-Item config.example.toml config.toml }
+.\.venv\Scripts\Activate.ps1
 ```
 
-## First local run
+In Fish, use `source .venv/bin/activate.fish` to activate it.
 
-Keep the listener on `127.0.0.1` and the model credentials empty. In a new installation, the default output root is the system Documents folder under `DropLogic`. If you want a disposable preview, point the existing `[paths]` table's `root` setting at an empty user-owned directory outside this repository. Set `enabled = false` in the existing `[researcher]`, `[speech]` and `[protocol_webhook]` tables for a dashboard-only session.
+Install the [library and MCP dependencies](https://github.com/franxi2953/DropLogic/tree/main) in that environment:
 
-On WSL or Linux, start the server using the activated environment.
+```bash
+python -m pip install -e "../DropLogic[agent]"
+```
+
+For physical hardware, follow the [runtime and driver installation guide](https://github.com/franxi2953/DropLogic/blob/main/docs/installation.en.md). Python package installation does not install device drivers.
+
+## 2. Install the Harness
+
+In the same terminal and environment:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+Copy `config.example.toml` to `config.toml` if you do not already have one. **Leave the MCP settings unchanged.** The defaults use this Python environment and the sibling [DropLogic checkout](https://github.com/franxi2953/DropLogic/tree/main).
+
+## 3. Start
 
 ```bash
 python backend/server.py --config config.toml
 ```
 
-On Windows, use the virtual environment's interpreter.
+Open <http://127.0.0.1:8787>, then select **Laboratory → Start MCP**. Check **Runtime Status** before initializing or controlling hardware. See the [visual user guide](visual-user-guide.md) for the interface controls.
 
-```powershell
-.\.venv\Scripts\python.exe backend\server.py --config config.toml
-```
+Keep the terminal open. **Ctrl+C** stops the Harness and its MCP process. Use the same command to start it again.
 
-Open <http://127.0.0.1:8787> in the host browser. A fresh run should appear, with MCP stopped. Leave **Start MCP**, model chat and calibration unused during this preview. An independent HTTP check from another terminal is `curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8787/` (in PowerShell, use `(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8787/).StatusCode`). Expect 200. The main and live WebSocket listeners use the next two ports. If any port is occupied by another service, set the root-level `port` in the TOML to the first of three free consecutive ports and open that address. Stop the foreground server with Ctrl+C.
+??? note "Additional note: custom MCP locations and configuration"
 
-## Optional integrations
+    The default checkout names are `DropLogic` and `droplogic`, next to the Harness folder. For another location, set `DROPLOGIC_REPO` to its absolute path before starting the Harness.
 
-- **DropLogic MCP.** Obtain the matching DropLogic source and its required device drivers for the operating system that controls the hardware. A typical layout places `DropLogic/` next to `droplogic-harness/`. Install the library into the MCP interpreter, for example `python -m pip install -e "../DropLogic[agent]"`. Set `DROPLOGIC_REPO` when using another location. Review the private `[mcp]` command, arguments, working directory and device configuration before starting it. Use the platform that has the device drivers for a live experiment.
-- **Stdio proxy.** Configure an external MCP client to run the virtual environment's Python with the absolute path to `backend/mcp_proxy.py` and `--config` followed by the absolute path to your private configuration. The proxy runs the dashboard listeners and starts DropLogic MCP. Stop the standalone dashboard before using those same ports.
-- **Results Analysis.** The optional service requires Docker with Linux containers and a supported model profile for inference. On Windows `.\start.ps1 -Open` uses the **py -3.13** interpreter and attempts to start the researcher before serving the dashboard. For that launcher, install dependencies into the interpreter selected by `py -3.13`. The direct server command above works with an isolated virtual environment. [Results Analysis](../runs-and-analysis/results-analysis.md)
+    The [MCP server](https://github.com/franxi2953/DropLogic/tree/main) reads `config.json` in that checkout by default. To select another hardware configuration, change the filename after `--config` in `[mcp].args` in your private `config.toml`. Use an absolute path if the file is outside that checkout. This is the hardware configuration, separate from the Harness TOML.
+
+    To use another Python environment, set `[mcp].command` to its Python executable. For example:
+
+    ```toml
+    [mcp]
+    command = "/path/to/another/environment/bin/python"
+    args = ["-m", "droplogic.mcp.server", "--transport", "stdio", "--allow-real-hardware", "--config", "/path/to/hardware-config.json"]
+    ```
+
+    On Windows, a literal TOML string preserves backslashes: `command = 'C:\path\to\environment\Scripts\python.exe'`.
+
+    The default MCP arguments allow real hardware. Check the hardware configuration before using its controls. WSL needs access to the device and Linux drivers; Windows-only drivers require Windows Python.
+
+## Optional setup
+
+- **Model access:** choose a model and provide its credentials. [Model selection](../getting-started/configuration.md#model-profiles).
+- **Output folders and ports:** change them in your private `config.toml`. [Configuration](configuration.md) · [Output paths](output-paths.md).
+- **Results Analysis:** configure `[researcher]`, make Docker available, then run `python scripts/start_researcher.py`. It starts the separate analysis service. [Results Analysis](../getting-started/results-analysis.md).
+- **External MCP clients:** use `backend/mcp_proxy.py` instead of a simultaneous `server.py` process. [Configuration](configuration.md).

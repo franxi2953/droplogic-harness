@@ -1,0 +1,7 @@
+Logo sources
+============
+
+These assets are used in the repository README affiliation panel. The logos remain the property of their respective organisations.
+
+- occhipinti.png: Occhipinti Group logo provided by the repository author, https://www.occhipintigroup.com/. The rounded rectangle has a white background; its outer corners remain transparent.
+- dimichele.png: Di Michele Lab logo provided by the repository author, https://www.dimichelelab.org/.

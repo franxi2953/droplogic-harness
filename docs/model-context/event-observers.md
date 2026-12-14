@@ -1,6 +1,6 @@
 # Harness event observers
 
-Harness owns waiting and continuation scheduling. DropLogic MCP owns physical
+Harness owns waiting and continuation scheduling. [DropLogic](https://github.com/franxi2953/DropLogic/tree/main) MCP owns physical
 operations and their observable status. The model decides which outcome matters,
 arms a subscription, and ends its turn. An observation never invokes a model
 unless it matches an armed subscription (or that subscription times out).

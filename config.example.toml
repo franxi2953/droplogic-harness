@@ -26,6 +26,14 @@ timeout_seconds = 15
 max_image_bytes = 8000000
 handoff_reminder_seconds = 900
 
+# --- Telegram conversation (optional) -----------------------------------------
+# Create a bot, start a private chat with it, and enter that user's chat ID.
+# Uses long polling; no public webhook endpoint is needed.
+[telegram]
+enabled = false
+bot_token = ""
+chat_id = ""
+
 # --- Output folders -----------------------------------------------------------
 # Relative paths resolve beside this file, NOT relative to root below.
 # Windows paths use single quotes, e.g. 'D:\Experiments\dashboard'.
@@ -237,11 +245,12 @@ reasoning_context = "all_turns"
 responses_cache_mode = "explicit"
 
 # --- Hardware MCP -------------------------------------------------------------
-# Windows launcher. On Linux/macOS use command = "python" and remove "-3.13".
+# Uses the Python environment running the Harness and the sibling DropLogic repo.
+# Override command only if the MCP is installed in another Python environment.
 # --config here selects the DropLogic HARDWARE configuration, not this file.
 [mcp]
-command = "py"
-args = ["-3.13", "-m", "droplogic.mcp.server", "--transport", "stdio", "--allow-real-hardware", "--config", "config.json"]
+# command = "/path/to/another/venv/bin/python"
+args = ["-m", "droplogic.mcp.server", "--transport", "stdio", "--allow-real-hardware", "--config", "config.json"]
 
 [mcp.env]
 # PYTHONPATH and the sibling library path are detected automatically.

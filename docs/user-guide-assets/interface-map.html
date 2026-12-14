@@ -1,172 +1,91 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Harness interface — illustrated tour</title>
-  <style>
-    :root { color-scheme: light; color: #111; background: #fff; font-family: Georgia, "Times New Roman", serif; }
-    * { box-sizing: border-box; }
-    body { margin: 0; padding: 1rem; line-height: 1.45; }
-    h1 { font-size: 1.45rem; font-weight: normal; margin: 0 0 .3rem; }
-    h2 { font-size: 1.1rem; margin: 0; }
-    p { margin: .35rem 0 .7rem; }
-    button { font: inherit; color: #111; background: #fff; border: 1px solid #111; padding: .45rem .65rem; cursor: pointer; }
-    button:hover { text-decoration: underline; }
-    button:focus-visible, a:focus-visible { outline: 3px double #111; outline-offset: 3px; }
-    button[aria-pressed="true"] { color: #fff; background: #111; }
-    .views { display: flex; gap: .5rem; margin: .7rem 0; }
-    .map { border: 1px solid #111; }
-    .bar { padding: .55rem; border-bottom: 1px solid #111; display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
-    .brand { margin-right: auto; font-size: 1.2rem; }
-    .layout { display: grid; grid-template-columns: 2fr 1fr; }
-    .visuals { display: grid; grid-template-columns: 1fr 1fr; }
-    .panel { padding: .6rem; min-width: 0; }
-    .visuals .panel + .panel, .conversation { border-left: 1px solid #111; }
-    .panel > button { width: 100%; text-align: left; }
-    .timeline { border-top: 1px solid #111; }
-    .caption { font-size: .85rem; }
-    .number { display: inline-block; min-width: 1.4em; margin-right: .3em; font-weight: bold; }
-    .placeholder { border: 1px dashed #111; padding: .75rem; margin-top: .6rem; }
-    svg { display: block; width: 100%; height: 100px; margin-top: .6rem; }
-    .analysis { grid-template-columns: 1fr 1.1fr 1.4fr; }
-    .analysis > .panel + .panel { border-left: 1px solid #111; }
-    .stack { display: grid; gap: .55rem; }
-    .detail { border-top: 2px solid #111; padding-top: .65rem; margin-top: .8rem; min-height: 7rem; }
-    .detail p { margin-bottom: 0; }
-    code { overflow-wrap: anywhere; font-size: .9em; }
-    [hidden] { display: none !important; }
-    @media (max-width: 600px) {
-      body { padding: .65rem; }
-      .layout, .analysis { grid-template-columns: 1fr; }
-      .conversation, .analysis > .panel + .panel { border-left: 0; border-top: 1px solid #111; }
-      svg { height: 65px; }
-      .caption { font-size: .8rem; }
-    }
-    @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
-    @media print { .detail { min-height: 0; } [hidden] { display: block !important; } }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness — screenshot tour</title>
+<style>
+:root{color-scheme:light;font-family:Georgia,"Times New Roman",serif;color:#161616;background:#fff}
+*{box-sizing:border-box}body{margin:0;padding:12px;line-height:1.5}h1{font-size:1.4rem;font-weight:normal;margin:0}p{margin:.4rem 0}.caption{font-size:.88rem;color:#555}
+button{font:inherit;cursor:pointer}button:focus-visible,a:focus-visible{outline:3px solid #2378b8;outline-offset:3px}
+.views,.legend{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.views button,.legend button{border:1px solid #aaa;border-radius:6px;background:#fff;color:#222;padding:6px 10px}.views [aria-pressed=true]{background:#191b24;color:#fff;border-color:#191b24}
+.viewport{overflow:auto;border:1px solid #343745;border-radius:10px;background:#101014}.stage{position:relative;min-width:720px}.stage img{display:block;width:100%;height:auto}.pin{position:absolute;left:calc(var(--x)*1%);top:calc(var(--y)*1%);transform:translate(-50%,-50%);display:grid;place-items:center;border-radius:50%;width:30px;height:30px;padding:0;background:#d8f3ff;color:#102e42;border:2px solid #fff;box-shadow:0 0 0 2px #12608c,0 3px 12px #0009;font:bold 14px/1 system-ui,sans-serif}.pin:hover,.pin[aria-pressed=true]{background:#fff1b9;color:#302000;box-shadow:0 0 0 2px #e5ad38,0 3px 12px #0009}
+.legend button{font-size:.85rem;padding:4px 8px}.legend [aria-pressed=true]{border-color:#12608c;background:#edf8ff}.detail{border-left:3px solid #12608c;padding:10px 14px;background:#f4f7fa;min-height:106px}.detail h2{font-size:1.05rem;margin:0}.detail p{margin:5px 0 0}.tooltip{position:fixed;z-index:5;max-width:min(320px,calc(100vw - 24px));padding:10px 13px;background:#fff;color:#161616;border:1px solid #a4b7c5;border-radius:8px;box-shadow:0 5px 22px #0003;font-size:.9rem;pointer-events:none}.tooltip strong{display:block;margin-bottom:4px}.tooltip p{margin:0}.footer{font-size:.8rem;color:#555;margin-top:12px}[hidden]{display:none!important}
+@media(max-width:600px){body{padding:8px}.views button{font-size:.9rem}.detail{min-height:150px}.caption{font-size:.8rem}}
+@media print{.viewport{overflow:visible}.stage{min-width:0}.tooltip{display:none}}
+</style>
 </head>
 <body>
-  <h1>Where to click in Harness</h1>
-  <p class="caption">Illustration, not a screenshot. All experiment data is invented. Buttons explain real controls; they never contact Harness.</p>
-  <div class="views" role="group" aria-label="Choose the illustrated view">
-    <button type="button" id="show-main" aria-pressed="true" aria-controls="main-map">Main Control view</button>
-    <button type="button" id="show-analysis" aria-pressed="false" aria-controls="analysis-map">Results Analysis view</button>
-  </div>
-  <section class="map" id="main-map" aria-label="Main Control schematic">
-    <div class="bar">
-      <span class="brand">Harness</span>
-      <button type="button" data-note="runs"><span class="number">1</span>Runs</button>
-      <button type="button" data-note="lab"><span class="number">2</span>Laboratory</button>
-      <button type="button" data-note="tools"><span class="number">3</span>Tools</button>
-    </div>
-    <div class="layout">
-      <div>
-        <div class="visuals">
-          <div class="panel">
-            <button type="button" data-note="streamer"><span class="number">4</span>Streamer</button>
-            <svg viewBox="0 0 240 100" role="img" aria-labelledby="stream-title stream-desc">
-              <title id="stream-title">Camera placeholder</title><desc id="stream-desc">An empty white camera area with a dashed border, not a real frame.</desc>
-              <rect x="1" y="1" width="238" height="98" fill="white" stroke="#111" stroke-dasharray="4 4"/>
-              <text x="120" y="55" text-anchor="middle" font-family="Georgia, serif" font-size="14">No streamer frame yet</text>
-            </svg>
-            <p class="caption">Overlay · Histogram</p>
-          </div>
-          <div class="panel">
-            <button type="button" data-note="matrix"><span class="number">5</span>Matrix · Droplets</button>
-            <svg viewBox="0 0 240 100" role="img" aria-labelledby="matrix-title matrix-desc">
-              <title id="matrix-title">Synthetic electrode grid</title><desc id="matrix-desc">A grid with two outlined drops labelled A and B. Positions are illustrative, not experimental evidence.</desc>
-              <defs><pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#777" stroke-width=".7"/></pattern></defs>
-              <rect x="0" y="0" width="240" height="100" fill="url(#grid)" stroke="#111"/>
-              <circle cx="70" cy="50" r="17" fill="white" stroke="#111" stroke-width="2"/><text x="70" y="55" text-anchor="middle" font-family="Georgia, serif">A</text>
-              <circle cx="170" cy="50" r="17" fill="white" stroke="#111" stroke-width="2"/><text x="170" y="55" text-anchor="middle" font-family="Georgia, serif">B</text>
-            </svg>
-            <p class="caption">Invented droplets A and B</p>
-          </div>
-        </div>
-        <div class="panel timeline">
-          <button type="button" data-note="timeline"><span class="number">6</span>Time / Frames · Go Live · Plan Executor</button>
-          <p class="caption">Plan timeline — viewing and execution are distinct actions.</p>
-        </div>
-      </div>
-      <div class="panel conversation">
-        <button type="button" data-note="conversation"><span class="number">7</span>Conversation</button>
-        <div class="placeholder">Synthetic run: demo-001<br>No messages shown.</div>
-        <p class="caption">Jump to beginning · Jump to latest</p>
-        <p class="caption">Set · Pause · Clear</p>
-        <p class="caption">Send · Queue · Stop</p>
-      </div>
-    </div>
-  </section>
-  <section class="map" id="analysis-map" aria-label="Results Analysis schematic" hidden>
-    <div class="bar"><span class="brand">Results Analysis</span><span class="caption">Experiment / demo-001 · illustrative state</span></div>
-    <div class="layout analysis">
-      <div class="panel stack">
-        <button type="button" data-note="sources"><span class="number">8</span>Files &amp; results</button>
-        <p class="caption">Source → This experiment</p>
-        <button type="button" data-note="outputs"><span class="number">9</span>Session outputs</button>
-        <p class="caption">All sessions · ↑</p>
-        <div class="placeholder">report/<br>figures/<br>tables/</div>
-      </div>
-      <div class="panel">
-        <button type="button" data-note="preview"><span class="number">10</span>PREVIEW · ↓ Download</button>
-        <svg viewBox="0 0 180 140" role="img" aria-labelledby="report-title report-desc">
-          <title id="report-title">Synthetic report placeholder</title><desc id="report-desc">A document outline with a title and three text lines. No measured values are displayed.</desc>
-          <rect x="38" y="2" width="104" height="135" fill="white" stroke="#111"/>
-          <text x="90" y="35" text-anchor="middle" font-family="Georgia, serif" font-size="12">Demo report</text>
-          <path d="M52 56H128 M52 73H128 M52 90H112" stroke="#111"/>
-        </svg>
-      </div>
-      <div class="panel stack">
-        <button type="button" data-note="session"><span class="number">11</span>Research agent · +</button>
-        <button type="button" data-note="goal"><span class="number">12</span>Set · Pause · Complete · Clear</button>
-        <button type="button" data-note="permissions"><span class="number">13</span>Model for next message · Permissions</button>
-        <div class="placeholder caption">Analyze these results…</div>
-        <button type="button" data-note="send"><span class="number">14</span>Send / Steer · Queue</button>
-      </div>
-    </div>
-  </section>
-  <section class="detail" aria-labelledby="detail-title" aria-live="polite" aria-atomic="true">
-    <h2 id="detail-title">1 · Runs</h2>
-    <p id="detail-text">Open Runs in the top bar, then select an experiment to view its history. New Run creates a record. Delete Selected deletes selected records. In the application, Make active changes which run is active.</p>
-  </section>
-  <noscript><p>This tour needs JavaScript to select explanations. The parent guide includes every workflow and control in text; the Main Control schematic remains visible here.</p></noscript>
-  <script>
-    'use strict';
-    const notes = {
-      runs: ['1 · Runs', 'Open Runs in the top bar, then select an experiment to view its history. New Run creates a record. Delete Selected deletes selected records. In the application, Make active changes which run is active.'],
-      lab: ['2 · Laboratory', 'This menu contains Cartridge Calibration, Start MCP, Stop MCP and Runtime Status. These are operational controls. Leave hardware actions unused in a dashboard-only preview.'],
-      tools: ['3 · Tools', 'Open Context Analysis for control-agent model calls, Advanced Tools for explicit tool calls, Controls & Shortcuts for gestures, or Settings to edit configuration. Settings → Save & apply changes the main configuration.'],
-      streamer: ['4 · Streamer', 'Histogram opens Auto once, Auto live, Reset, Black and White display levels. Overlay shows the electrode overlay. The download icon exports the raw camera frame. Empty frames are expected without a live source.'],
-      matrix: ['5 · Matrix / Droplets', 'Click Droplets for Droplet lineage. Search by name or ID, select a node, and use View in Matrix. Matrix movement can request a plan; Plan Executor runs it. This invented grid has no connection to a device.'],
-      timeline: ['6 · Plan timeline', 'Time and Frames choose the scale. Wheel zooms, Shift+wheel pans, and dragging scrubs. Go Live returns to the executing frame. Stop Recording stops timeline recording; it is not a hardware emergency stop. Plan Executor contains Play, Pause and Trim Tail.'],
-      conversation: ['7 · Conversation', 'Use Jump to beginning or Jump to latest for history. Set uses the prompt as a goal. Send starts the control agent; while busy it becomes Steer, and Queue adds a later request. This agent may operate experiment tools.'],
-      sources: ['8 · Files & results', 'Use Source → This experiment to browse the selected run. Other sources depend on available captures and configuration. Click a file to preview it, a folder to enter it, or ↑ for the parent folder. Experiment sources are read-only.'],
-      outputs: ['9 · Session outputs', 'Session outputs opens the selected analysis session’s artifacts. All sessions browses shared analysis sessions. Use ↻ Refresh after files change. Session folders are organizational, not isolated from other full-access analysis tasks.'],
-      preview: ['10 · PREVIEW / Download', 'Select a file in Files & results for a preview. PDFs, images and text have different viewers. ↓ Download retrieves the original file. Text previews can be truncated; active HTML is shown as source.'],
-      session: ['11 · Research agent / +', 'Choose an Analysis session or click + (New analysis session) for another conversation associated with this run. Check Researcher online before sending. The agent executes in Docker.'],
-      goal: ['12 · Analysis goal', 'Write the objective in the prompt box and click Set. This stores a goal without starting a model request. Pause changes to Resume. Complete records completion; Clear removes the goal. The analysis goal is separate from the control-agent goal.'],
-      permissions: ['13 · Model and permissions', 'Choose Model for next message and Permissions before sending. Read files only uses native CLI restrictions. Full container permits shell and writes within Docker and shared analysis folders; original source mounts stay read-only. Accepted requests keep their settings.'],
-      send: ['14 · Send / Steer / Queue', 'Send or Ctrl+Enter submits a real inference request in the application. While a task is running, Steer interrupts its CLI turn and resumes with the new instruction; Queue adds work without interrupting. Cancel on a task requests cancellation. Partial files may remain.']
-    };
-    function explain(key) {
-      const [title, text] = notes[key];
-      document.getElementById('detail-title').textContent = title;
-      document.getElementById('detail-text').textContent = text;
-      document.querySelectorAll('[data-note]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.note === key)));
+<div class="views" role="group" aria-label="Choose a screenshot">
+<button type="button" data-view="main" aria-pressed="true">Main Control</button>
+<button type="button" data-view="lab" aria-pressed="false">Laboratory</button>
+<button type="button" data-view="analysis" aria-pressed="false">Results Analysis</button>
+<button type="button" data-view="settings" aria-pressed="false">Settings</button>
+</div>
+<div class="viewport"><div class="stage" id="stage"><img id="screenshot" src="screenshots/main-control.png" width="1440" height="1000" alt="Actual Main Control UI with empty Streamer and Matrix panels and a conversation panel on the right."><div id="pins"></div></div></div>
+<div class="legend" id="legend" role="group" aria-label="Screenshot controls"></div>
+<section class="detail" aria-live="polite" aria-atomic="true"><h2 id="detail-title"></h2><p id="detail-text"></p></section>
+<div id="tooltip" class="tooltip" role="tooltip" hidden><strong></strong><p></p></div>
+<p class="footer">Hover or select a number for details. Tab + Enter works too. The screenshot can be scrolled sideways on small screens. These controls only navigate the tour.</p>
+<noscript><p>JavaScript is needed for the numbered explanations. The Main Control screenshot remains visible. Return to the visual user guide for the text instructions.</p></noscript>
+<script>
+'use strict';
+const views={
+settings:{image:'settings.png',alt:'Actual Settings dialog: Folders, AI & APIs, Notifications and Runtime tabs, with Reload and Save & apply at the bottom.',points:[
+[1,18.3,19.5,'Folders','Choose one Root folder for new experiment data. Custom folder mapping and All folder mappings expose individual locations. Existing experiments stay in their original folders.'],
+[2,25.5,19.5,'AI & APIs','Add model profiles and their API credentials here. A profile contains its endpoint, API format and model name. Keys are masked; reveal or clear them explicitly. Testing a profile sends a real model request.'],
+[3,33.6,19.5,'Notifications','Configure optional protocol progress notifications. They require an explicit action by default; automatic forwarding is a separate option. Send test notification sends a real request.'],
+[4,41.6,19.5,'Runtime','Configure Results analysis, Hardware MCP launch and Voice input. The default MCP setup needs no path edits. Changes to MCP launch settings or Docker mounts require restarting the corresponding service.'],
+[5,74.5,88,'Reload','Discard unsaved edits and read the saved configuration again.'],
+[6,81.5,88,'Save & apply','Validate and save settings to the private configuration file, keeping a backup. The result lists changes that need a restart. New model settings apply to the next request.']
+]},
+main:{image:'main-control.png',alt:'Actual Main Control UI: empty Streamer and Matrix, state below, conversation on the right.',points:[
+[1,84,5.8,'Runs','Open saved experiments or create a New Run. Selecting history does not make it active; Make active does. Delete Selected deletes records.'],
+[2,89.7,5.8,'Laboratory','Open this menu to Start MCP and inspect Runtime Status before initializing hardware. Choose the Laboratory screenshot above to see the menu.'],
+[3,96.5,5.8,'Tools','Find Context Analysis, Controls & Shortcuts, Advanced Tools and Settings. Context Analysis explains recorded model calls; Settings changes configuration.'],
+[4,7,16,'Streamer','Camera frames appear here when a source is connected. Histogram adjusts display levels; Overlay shows the electrode overlay. The download icon saves the raw frame.'],
+[5,43,16,'Matrix','Inspect droplets and electrode state. Droplets opens lineage. Matrix gestures can request movement plans; consult Controls & Shortcuts before operating hardware.'],
+[6,8,84,'State and timeline','Use the vertical tabs for State, Timeline and Presets. Timeline lets you inspect recorded frames; Go Live returns to execution. Stop Recording is not a hardware stop.'],
+[7,77,24,'Conversation','Read control-agent messages and tool calls here. Write in the bottom prompt box and Send; Queue schedules another request. The control agent can operate experiment tools.']
+]},
+lab:{image:'laboratory.png',alt:'Actual Main Control UI with the Laboratory menu expanded, including Start MCP, Stop MCP and Runtime Status.',points:[
+[1,76,11,'Cartridge Calibration','Open the calibration controls for the configured cartridge. This changes hardware-related configuration.'],
+[2,76,14.7,'Start MCP','Start the configured MCP process. With the default installation, it uses the same Python environment as the Harness and the sibling library checkout.'],
+[3,76,18.5,'Stop MCP','Stop the MCP process. This disconnects the Harness from its experiment tools.'],
+[4,76,22.3,'Runtime Status','Inspect the MCP and configured system status before using Initialize BoxMini or other hardware controls.']
+]},
+analysis:{image:'results-analysis.png',alt:'Actual Results Analysis UI: Files & results on the left, file preview in the center, Research agent on the right. Researcher is offline.',points:[
+[1,84,14,'Service status','Check Researcher online before sending a request. This capture is offline because the analysis service was not started.'],
+[2,4,26,'Files & results','Choose Source → This experiment for acquisition records. Open folders and files; the up arrow returns to the parent folder. Original sources are read-only.'],
+[3,9,32,'Session outputs','Browse the selected analysis session’s generated figures, tables and reports. All sessions opens the shared session folders.'],
+[4,43,37,'File preview','Select a file on the left to view it here. Supported text, images and PDFs have viewers; Download retrieves the original file.'],
+[5,78,23.4,'Analysis session','Choose a conversation or press + for a new analysis session associated with this experiment. Core Researcher works in Docker.'],
+[6,78,31,'Analysis goal','Set stores a persistent goal without starting a model request. Pause, Complete and Clear update that goal. It is separate from the control-agent goal.'],
+[7,79,75.4,'Model and permissions','Choose a model and Read files only or Full container. Full container allows shell commands and edits in shared analysis folders; original source mounts stay read-only.'],
+[8,94,92,'Send and steer','Write a question in the prompt box, then Send or Ctrl+Enter. While running, Steer interrupts and resumes with your instruction; Queue adds a later request.']
+]}}
+const stage=document.getElementById('stage'),shot=document.getElementById('screenshot'),pins=document.getElementById('pins'),legend=document.getElementById('legend'),tip=document.getElementById('tooltip');
+let current='main',selected=1,dismissed=false;
+function explain(point){selected=point[0];document.getElementById('detail-title').textContent=point[0]+' · '+point[3];document.getElementById('detail-text').textContent=point[4];document.querySelectorAll('[data-point]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.point)===selected)));}
+function hideTip(){tip.hidden=true;}
+function showTip(point,button){if(dismissed)return;tip.querySelector('strong').textContent=point[0]+' · '+point[3];tip.querySelector('p').textContent=point[4];tip.hidden=false;const b=button.getBoundingClientRect(),r=tip.getBoundingClientRect();tip.style.left=Math.max(12,Math.min(innerWidth-r.width-12,b.left-24))+'px';tip.style.top=(b.bottom+r.height+16<innerHeight?b.bottom+10:Math.max(8,b.top-r.height-10))+'px';}
+function show(view){current=view;hideTip();const data=views[view];shot.src='screenshots/'+data.image;shot.alt=data.alt;pins.replaceChildren();legend.replaceChildren();document.querySelector('.viewport').scrollLeft=0;document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===view)));for(const point of data.points){for(const container of [pins,legend]){const b=document.createElement('button');b.type='button';b.dataset.point=point[0];b.setAttribute('aria-label',point[0]+' · '+point[3]);b.setAttribute('aria-controls','detail-text');b.textContent=container===pins?point[0]:point[0]+' · '+point[3];if(container===pins){b.className='pin';b.style.setProperty('--x',point[1]);b.style.setProperty('--y',point[2]);}b.addEventListener('mouseenter',()=>{dismissed=false;showTip(point,b);});b.addEventListener('mouseleave',hideTip);b.addEventListener('focus',()=>{dismissed=false;showTip(point,b);});b.addEventListener('blur',hideTip);b.addEventListener('click',()=>{explain(point);hideTip();});container.append(b);}}explain(data.points[0]);}
+document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>show(b.dataset.view)));document.addEventListener('keydown',e=>{if(e.key==='Escape'){dismissed=true;hideTip();}});addEventListener('resize',hideTip);addEventListener('scroll',hideTip,true);
+const params=new URLSearchParams(location.search);
+const initialView=Object.hasOwn(views,params.get('view'))?params.get('view'):'main';
+if(params.get('only')===initialView) document.querySelector('.views').hidden=true;
+show(initialView);
+// Fit the embedded tour to its contents; the standalone page needs no parent.
+function fitEmbed() {
+  try {
+    if (window.frameElement) {
+      window.frameElement.style.height = Math.ceil(document.body.getBoundingClientRect().height + 24) + 'px';
     }
-    document.querySelectorAll('[data-note]').forEach(button => button.addEventListener('click', () => explain(button.dataset.note)));
-    function show(analysis) {
-      document.getElementById('main-map').hidden = analysis;
-      document.getElementById('analysis-map').hidden = !analysis;
-      document.getElementById('show-main').setAttribute('aria-pressed', String(!analysis));
-      document.getElementById('show-analysis').setAttribute('aria-pressed', String(analysis));
-      explain(analysis ? 'sources' : 'runs');
-    }
-    document.getElementById('show-main').addEventListener('click', () => show(false));
-    document.getElementById('show-analysis').addEventListener('click', () => show(true));
-    explain('runs');
-  </script>
+  } catch (_) { /* A cross-origin embed keeps its declared height. */ }
+}
+new ResizeObserver(fitEmbed).observe(document.body);
+shot.addEventListener('load', fitEmbed);
+fitEmbed();
+</script>
 </body>
 </html>

@@ -1,16 +1,37 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.config import AiConfig, active_ai_profile_public, load_config, select_ai_profile
+from backend.config import AiConfig, McpConfig, active_ai_profile_public, load_config, select_ai_profile
 
 
 class CockpitConfigTests(unittest.TestCase):
+    def test_default_mcp_reuses_running_python_environment(self):
+        with patch.dict("os.environ", {}, clear=True):
+            cfg = load_config(raw_config={"ai": {"external_files_enabled": False}})
+        self.assertEqual(McpConfig().command, sys.executable)
+        self.assertEqual(cfg.mcp.command, sys.executable)
+        self.assertEqual(cfg.mcp.args, [
+            "-m", "droplogic.mcp.server", "--transport", "stdio",
+            "--allow-real-hardware", "--config", "config.json",
+        ])
+
+    def test_explicit_mcp_interpreter_and_hardware_config_are_preserved(self):
+        args = ["-m", "droplogic.mcp.server", "--config", "/lab/device.json"]
+        with patch.dict("os.environ", {}, clear=True):
+            cfg = load_config(raw_config={
+                "mcp": {"command": "/lab/venv/bin/python", "args": args},
+                "ai": {"external_files_enabled": False},
+            })
+        self.assertEqual(cfg.mcp.command, "/lab/venv/bin/python")
+        self.assertEqual(cfg.mcp.args, args)
+
     def test_private_toml_migration_preserves_profiles_and_keys(self):
         from scripts.migrate_config_to_toml import migrate
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
@@ -113,6 +134,8 @@ external_files_enabled = false
         self.assertFalse(cfg.ai.external_files_enabled)
         self.assertFalse(hasattr(cfg.mcp, "auxiliary_servers"))
         self.assertEqual(cfg.ai.active_profile, "gpt-6-sol")
+        self.assertEqual(cfg.mcp.command, sys.executable)
+        self.assertEqual(cfg.mcp.args, McpConfig().args)
 
     def test_legacy_filesystem_settings_cannot_enable_servers(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):

@@ -238,5 +238,58 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError): validate_settings(raw, self.path)
 
 
+    async def test_telegram_save_masks_token_and_restarts_only_its_adapter(self):
+        from backend.telegram_bridge import TelegramBridge
+        message = self.message()
+        self.assertFalse(message["config"]["telegram"]["enabled"])
+        message["config"]["telegram"].update(enabled=True, bot_token="fixture-bot-token", chat_id="123")
+        old_bridge = self.app.telegram
+        old_bridge.close = AsyncMock()
+        self.app._telegram_running = True
+        with patch.object(TelegramBridge, "start") as start:
+            await self.app.handle_settings_message(None, message)
+            self.assertTrue(self.sent[-1]["ok"], self.sent[-1])
+            start.assert_called_once()
+            old_bridge.close.assert_awaited_once()
+            self.assertIsNot(self.app.telegram, old_bridge)
+            self.assertIsNone(self.app.settings_state()["config"]["telegram"]["bot_token"])
+            self.assertNotIn("fixture-bot-token", json.dumps(self.sent))
+            self.assertEqual(load_config(str(self.path), apply_environment=False).telegram.bot_token,
+                             "fixture-bot-token")
+            bridge = self.app.telegram
+            start.reset_mock()
+            await self.app.handle_settings_message(None, self.message())
+            self.assertIs(self.app.telegram, bridge)
+            start.assert_not_called()
+        self.app.mcp.start.assert_not_awaited()
+        self.app.mcp.stop.assert_not_awaited()
+
+    async def test_telegram_test_uses_unsaved_credentials_without_persisting(self):
+        from backend.telegram_bridge import TelegramBridge
+        message = self.message("settings_test")
+        message["target"] = "telegram"
+        message["config"]["telegram"].update(bot_token="unsaved-fixture-token", chat_id="123")
+        before = self.path.read_bytes()
+        received = []
+        async def test_connection(bridge):
+            received.append(bridge.config)
+            return {"ok": True, "message": "Simulated Telegram response"}
+        with patch.object(TelegramBridge, "test_connection", test_connection):
+            await self.app.handle_settings_message(None, message)
+        self.assertTrue(self.sent[-1]["ok"])
+        self.assertEqual(received[0].bot_token, "unsaved-fixture-token")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.app.telegram.enabled)
+
+    def test_enabled_telegram_requires_positive_private_chat_and_token(self):
+        for chat_id, token in (("", "fixture"), ("-123", "fixture"),
+                               ("0", "fixture"), ("abc", "fixture"), ("123", "")):
+            with self.subTest(chat_id=chat_id, token=token):
+                raw = effective_document(self.app.config)
+                raw["telegram"].update(enabled=True, chat_id=chat_id, bot_token=token)
+                with self.assertRaisesRegex(ValueError, "private chat ID"):
+                    validate_settings(raw, self.path)
+
+
 if __name__ == '__main__':
     unittest.main()

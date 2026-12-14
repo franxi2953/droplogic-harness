@@ -10,6 +10,17 @@ validation:
     not_found: warn
     unrecognized_links: warn
     anchors: warn
+# Retired chapters remain in source; their current explanations live in the new guides.
+exclude_docs: |
+  providers-and-caching/
+  runs-and-analysis/
+  model-context/model-context-contract.md
+  model-context/model-context-budget.md
+  model-context/context-import-and-model-handoff.md
+not_in_nav: |
+  model-context/event-observers.md
+  model-context/researcher-context.md
+  getting-started/results-analysis.md
 theme:
   name: material
   language: en
@@ -32,31 +43,29 @@ markdown_extensions:
   - md_in_html
   - pymdownx.details
   - pymdownx.superfences
+  - pymdownx.arithmatex:
+      generic: true
+extra_javascript:
+  - javascripts/context-diagrams.js
+  - javascripts/context-tabs.js
+  - assets/katex/katex.min.js
+  - javascripts/math.js
 extra_css:
+  - assets/katex/katex.min.css
   - stylesheets/extra.css
 nav:
   - Home: index.md
   - Getting started:
-      - Installation and first run: getting-started/installation.md
+      - Installation and first steps: getting-started/installation.md
       - Visual user guide: getting-started/visual-user-guide.md
-      - Navigation and history: getting-started/harness-navigation.md
       - Configuration: getting-started/configuration.md
       - Output paths: getting-started/output-paths.md
-  - Model context:
-      - Visual context guide: model-context/visual-context.md
-      - Context contract: model-context/model-context-contract.md
-      - Context budget: model-context/model-context-budget.md
-      - Imports and model handoff: model-context/context-import-and-model-handoff.md
-      - Event observers: model-context/event-observers.md
-  - Providers and caching:
-      - Model selection: providers-and-caching/provider-model-selection.md
-      - Conversation contract: providers-and-caching/provider-conversation-contract.md
-      - Cache settings: providers-and-caching/prompt-cache-settings.md
-      - Claude prompt caching: providers-and-caching/anthropic-prompt-caching.md
-  - Runs and analysis:
-      - Run reports: runs-and-analysis/reporting.md
-      - Report generation: runs-and-analysis/report-mcp.md
-      - Results Analysis: runs-and-analysis/results-analysis.md
-      - Recording batch runs: runs-and-analysis/dgx-primitive-batch-howto.md
-  - Maintenance:
-      - Preparing a release: maintenance/publication.md
+  - Context construction:
+      - Overview: model-context/visual-context.md
+      - Guide and tool selection: model-context/guide-and-tool-selection.md
+      - Context construction: model-context/context-construction.md
+      - Context compaction: model-context/context-compaction.md
+      - Prompt caching: model-context/prompt-caching.md
+  - Other settings:
+      - Webhooks and Telegram: other-settings/notifications.md
+      - Harness MCP tools: other-settings/harness-tools.md

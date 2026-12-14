@@ -1,4 +1,5 @@
 .top-menu { gap: 6px; z-index: 20; }
+.researcher-availability { margin: 8px 0; padding: 9px 12px; border: 1px solid #a26051; border-left: 3px solid #e79d73; border-radius: 6px; background: #352722; color: #ffe2d0; font-size: 12px; }
 .top-menu > .tabs { padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-3); }
 .top-menu > .tabs button { border-color: transparent; background: transparent; border-radius: 7px; }
 .top-menu > .tabs button.active { background: #29343e; color: #b5e7ff; }

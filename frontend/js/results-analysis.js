@@ -26,6 +26,21 @@
     return node;
   };
   function error(message = '') { $('analysisError').textContent = message; $('analysisError').hidden = !message; }
+  let availabilityChecking = false;
+  async function checkAvailability() {
+    if (availabilityChecking) return;
+    availabilityChecking = true;
+    try {
+      await json('/analysis/api/status');
+      $('researcherAvailability').hidden = true;
+    } catch (exc) {
+      const banner = $('researcherAvailability');
+      banner.textContent = 'Results Analysis unavailable: ' + exc.message;
+      banner.hidden = !active;
+    } finally {
+      availabilityChecking = false;
+    }
+  }
   function persist(name, value) { try { localStorage.setItem('analysis.' + name, value); } catch {} }
   function saved(name) { try { return localStorage.getItem('analysis.' + name); } catch { return null; } }
   function clearPreview() {
@@ -56,7 +71,11 @@
     error(); clearPreview(); conversationReset();
     if (active) { loadFiles(); poll(); }
   }
-  function setActive(value) { active = value; if (value) { loadFiles(); poll(); } }
+  function setActive(value) {
+    active = value;
+    if (value) { loadFiles(); poll(); checkAvailability(); }
+    else $('researcherAvailability').hidden = true;
+  }
   function preferredModel(defaultProfile) {
     const current = $('analysisModel').value;
     if (modelOverridden && models.some(p => p.id === current && p.configured)) return current;
@@ -379,6 +398,7 @@
   document.addEventListener('click', e => document.querySelectorAll('.menu-category[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('button')) d.open = false; }));
   document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('.menu-category[open]').forEach(d => d.open = false); });
   setInterval(() => { if (active && !document.hidden) poll(); }, 2000);
+  setInterval(() => { if (active && !document.hidden) checkAvailability(); }, 10000);
   window.ResultsAnalysis = {setRun, setActive, setHarnessModel, setDashboardModel: setHarnessModel, notification};
   renderGoal(); controls();
 })();

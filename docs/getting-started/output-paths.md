@@ -1,105 +1,88 @@
-# Output configuration
+# Output paths
 
-`config.toml` is the preferred private harness configuration. JSON remains
-supported. Discovery order: explicit `--config`/`COCKPIT_CONFIG`, `config.toml`,
-`config.local.json`, then `config.example.toml`. Never commit private credentials.
-Copy `config.example.toml` for a new installation. Existing installations must
-preserve their model profiles/keys and choose the existing data paths when migrating.
+By default, experiments are saved under **Documents/DropLogic**. To choose another location, open **Tools → Settings → Folders**, change **Root folder**, then **Save & apply**. See the [Settings screenshot](configuration.md).
 
-New installations use the system Documents folder automatically. To choose a different shared root, set:
+## Find an experiment's files
 
-```toml
-[paths]
-root = '~/LabData/DropLogic'
-```
-
-`~` expands to the user's home directory on Windows, macOS and Linux. Without an explicit root, `platformdirs` resolves the real Documents folder, including Windows redirection and Linux XDG/translated directories. Install DropLogic in the same Python environment as Harness; its dependencies include `platformdirs`. The default layout is:
+Each experiment has its own folder under `Runs`. Its name combines a timestamp, an experiment title and a unique suffix.
 
 ```text
 Documents/DropLogic/
-  Runs/
-    <run-id>/
-      run.json
-      events.jsonl
-      captures/                  # images, plans, recordings and exports
-      logs/                      # DropLogic logs, MCP stderr/lifecycle
-      analysis/<session-id>/artifacts/  # completed Researcher deliverables
-  .researcher/runs/              # Docker workspaces and task database
-  Runtime/Harness/               # shared live scene and service state
-  .runtime/                      # shared hardware recovery/Researcher credentials
+└── Runs/
+    └── <run-id>/
+        ├── run.json                  Experiment details
+        ├── events.jsonl              Recorded events and tool calls
+        ├── captures/                 Images, plans, recordings and exports
+        ├── logs/                     Library and MCP logs
+        └── analysis/
+            └── <session-id>/artifacts/  Finished analysis outputs
 ```
 
-The Runs panel accepts an experiment name. Its folder name combines a timestamp,
-a short title and a random suffix, using DropLogic's run-ID generator when the current library is installed, so repeated titles stay unique. The full
-name and creation time are also stored in `run.json`. Harness events, contexts,
-state and reports live in that run folder. Before each MCP tool call, the
-Harness routes generated captures and logs to the originating run without
-reinitializing BoxMini. Agent turns stay bound to that run even if the operator
-selects another run. Researcher mounts `Runs` read-only and publishes
-finished artifacts back into the originating run; its writable workspace stays
-outside that tree.
+Other records, such as model context and checkpoints, are also saved in the experiment folder. Files appear as the corresponding features are used.
 
-Harness passes the active run's `DROPLOGIC_OUTPUT_ROOT`, capture and log directories to its DropLogic child, so the library does not allocate a second default run. MCP stderr follows the run owning each call, including work pinned to an earlier run. Restarting MCP uses the selected run again. Hardware recovery state and the shared live scene stay in stable runtime storage across run changes.
+| I want to find… | In the interface | On disk |
+| --- | --- | --- |
+| A saved experiment | **Runs** | `Runs/<run-id>/` |
+| Images and recordings | Open the experiment's recorded artifacts | `captures/` inside its folder |
+| Analysis figures, tables and reports | **Results Analysis → Session outputs** | Working outputs in the analysis session; finished deliverables are copied to the experiment's `analysis/<session-id>/artifacts/` |
+| Exact configured locations | **Settings → Folders → All folder mappings** | Paths shown in Settings |
 
-Existing `Experiments` folders remain available in the history catalog; files are not moved.
+Analysis workspaces are separate from acquisition records. Core Researcher reads experiment sources through read-only mounts; the Harness copies finished deliverables back to the originating experiment. See [Results Analysis](../getting-started/results-analysis.md).
 
-Older installations can keep separate destinations:
+## Change the storage folder
 
-```toml
-[paths.harness]
-root = 'D:\Experiments\harness'
+- New experiments use the saved destination. Existing files are **not moved or deleted**.
+- Existing runs remain in the current session's catalog after a Settings change. For older folders that must remain available after a restart, see the note below.
+- MCP launch/runtime changes need an explicit MCP restart. Changes to analysis mounts need an analysis-container restart. [When settings take effect](configuration.md#when-do-changes-take-effect).
 
-[paths.droplogic]
-root = 'D:\Experiments\droplogic'
-captures = 'E:\MicroscopeImages'
-```
+??? note "Keep older experiments available"
 
-Roots supply subdirectories; optional per-directory keys override them.
-Harness accepts `runs`, `logs`, `runtime`. DropLogic accepts `captures`, `logs`,
-`runtime`. Relative values resolve beside the TOML/JSON file, including individual
-overrides (not relative to `root`). Explicit path-table settings override legacy
-output environment variables. Existing configurations with explicit separate destinations and no `[paths].root`
-retain their harness runs and DropLogic capture/log/runtime locations. Activating
-the shared root does not move historical runs or import their hardware state;
-back up and migrate those separately. Explicit absolute output filenames can
-still write outside an experiment folder.
+    Older `Experiments` folders under the selected data root are detected automatically. To include another historical runs folder, add `history_runs_dirs` before any TOML table in your private `config.toml`:
 
-| Destination | Contents |
-| --- | --- |
-| Harness runs | events, frames/scenes, model context, API conversation/cache state, audio, checkpoints, event observers, per-run reports and artifacts |
-| Harness logs | MCP stderr (defaults to runs when unspecified) |
-| Harness runtime | shared live scene JSON, used by both MCP producer and harness reader |
-| DropLogic captures | microscope/camera images, melting series and metadata, snapshots, videos, vision diagnostics, analysis and protocol exports |
-| DropLogic logs | library debug log, planning log, front-panel trace |
-| DropLogic runtime | persistent matrix state (when explicitly configured), temporary panel bitmaps and EQ settings |
+    ```toml
+    history_runs_dirs = ["/path/to/previous/Runs"]
+    ```
 
-The lab recovery module also stores the latest complete experiment in the
-configured DropLogic runtime directory. Checkpoint exports and reads of relative
-filenames use `captures/plans`; absolute checkpoint paths remain unchanged.
+    Restart the Harness to load this list. The catalog reads those folders without moving their files. Keep a backup before manually relocating experiment data.
 
-The harness passes resolved paths to its DropLogic child process. It does not
-import or initialize BoxMini to configure directories. Configured capture files
-remain viewable via `/run-artifact` only when referenced by that run's log.
+??? note "Runtime state and analysis workspaces"
 
-Filesystem MCP integration has been removed. Output path configuration grants
-no host filesystem or terminal tool to the control agent. The constrained
-run-summary generator and recorded artifact downloads remain available.
-[Results Analysis](../runs-and-analysis/results-analysis.md) adds a separate Docker agent with
-read-only source mounts, a writable analysis directory, and a file browser.
+    These folders also live under the data root with the default layout:
 
-Restart the harness to apply configuration changes. Configure DropLogic before
-constructing the system; active objects keep their destinations. No old run,
-capture or checkpoint is moved or deleted automatically. When changing the runs
-folder, old runs are visible only if copied there or the old setting is restored.
-Choosing a new DropLogic runtime directory starts a new state store; it does not
-automatically import a legacy matrix sidecar or energize electrodes.
+    | Folder | Contents |
+    | --- | --- |
+    | `Runtime/Harness/` | Shared live scene and Harness service state. |
+    | `Logs/Harness/` | Shared Harness logs. |
+    | `.runtime/` | Hardware recovery state and private Researcher configuration. |
+    | `.researcher/runs/` | Writable analysis sessions, intermediate files and task records. |
 
-For an existing installation, `python scripts/migrate_config_to_toml.py --source
-config.local.json --output config.toml` merges resolved model profiles and
-credentials into a private TOML and keeps the current output folders. It refuses to overwrite an existing destination.
+    Keep runtime state if you need recovery, and keep analysis sessions if you need to resume their conversations. A new hardware runtime folder does not import the previous state automatically. These directories can contain credentials, model context or private experiment data.
 
-Hardware calibration, DLL/model inputs and vendor assets remain in their existing
-input locations. The machine-wide hardware ownership lock remains in the OS temp
-directory so two configs cannot evade the single-hardware-owner check. Console
-redirection by a Windows scheduled task/launcher and third-party package caches
-are controlled by those external programs, not by these output settings.
+    Existing installations may retain `Dashboard` in place of `Harness` in their runtime/log paths. Use Settings to inspect the actual locations.
+
+??? note "Set paths manually or use separate destinations"
+
+    For one shared data root, edit your private `config.toml`:
+
+    ```toml
+    [paths]
+    root = '~/LabData/DropLogic'
+    ```
+
+    `~` expands to your home folder. Relative paths resolve beside the configuration file, including individual overrides.
+
+    Separate destinations can be configured when needed:
+
+    ```toml
+    [paths.harness]
+    runs = '/data/experiments'
+
+    [paths.droplogic]
+    captures = '/data/camera-images'
+    ```
+
+    `[paths.harness]` accepts `root`, `runs`, `logs` and `runtime`. `[paths.droplogic]` accepts `root`, `captures`, `logs` and `runtime` for the [DropLogic library](https://github.com/franxi2953/DropLogic/tree/main). Individual paths override their section's root. Explicit path settings override legacy output environment variables.
+
+    Existing configurations with separate destinations keep them unless changed. Absolute filenames supplied to tools can write outside the experiment folder. Changing output paths does not relocate hardware calibration, drivers, models or vendor assets.
+
+    Restart the Harness after editing its configuration file directly. For an older installation, see [configuration migration](configuration.md).

@@ -4,4 +4,4 @@ The dashboard groups configured profiles by API service. A model can be availabl
 
 Open **Tools → Settings** to add profiles and configure credentials, then select the profile for the next turn. Choose an `api_key_env` environment variable or a named private key from `ai.api_keys`. Keep values and private gateway URLs outside version control. Testing a profile submits a model request and can incur charges.
 
-For offline regression coverage, run `python -m pytest -q tests/test_provider_profiles.py tests/test_settings.py tests/test_responses_session_routing.py`. [Configuration and profile examples](../getting-started/configuration.md) · [Provider conversation contract](provider-conversation-contract.md)
+For offline regression coverage, run `python -m pytest -q tests/test_provider_profiles.py tests/test_settings.py tests/test_responses_session_routing.py`. [Configuration](../getting-started/configuration.md) · [Provider conversation contract](provider-conversation-contract.md)

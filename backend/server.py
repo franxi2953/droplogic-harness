@@ -77,7 +77,7 @@ if __package__ in {None, ""}:
     from backend.output_layout import run_capture_dir, run_log_dir
     from backend.runtime_utils import safe_filename, websocket_closed_ok
     from backend.webhook import ProtocolWebhook
-    from backend.optional_telegram import TelegramBridge
+    from backend.telegram_bridge import TelegramBridge
     from backend.reporting import generate_run_report
     from backend.settings import SettingsMixin
     from backend.researcher import ResearcherBridge, tools as researcher_tools
@@ -143,7 +143,7 @@ else:
     from .output_layout import run_capture_dir, run_log_dir
     from .runtime_utils import safe_filename, websocket_closed_ok
     from .webhook import ProtocolWebhook
-    from .optional_telegram import TelegramBridge
+    from .telegram_bridge import TelegramBridge
     from .reporting import generate_run_report
     from .settings import SettingsMixin
     from .researcher import ResearcherBridge, tools as researcher_tools
@@ -624,7 +624,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "active_run_id": self._selected_recorder.run_id,
             "active_run_busy": self.run_switch_blocker() is not None,
             "read_only": recorder.run_id != self._selected_recorder.run_id,
-            **({"runs": recorder.list_runs(),
+            **({"runs": recorder.list_runs(cached=True),
                 "goal": self.goal_status(run_id=recorder.run_id, recorder=recorder)} if include_history else {}),
             "now": self.now,
             "calibration": self.calibration.state() if self.calibration else {"active": False},
@@ -733,7 +733,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             reason="auto_start_for_tool",
             tool=tool,
         )
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
         return True
 
     @staticmethod
@@ -3592,7 +3592,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             task.add_done_callback(self._dashboard_tasks.discard)
             return
         if msg_type == "get_status":
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.send_dashboard_status(websocket)
             return
         if msg_type == "get_live":
             # The dedicated live socket is preferred, but deployments behind a
@@ -3633,7 +3633,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 enabled=self.context_capture_enabled,
                 source="dashboard_ui",
             )
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await websocket.send(json.dumps({"type": "status", "status": await asyncio.to_thread(self.status)}))
             return
 
         if msg_type == "new_run":
@@ -3757,7 +3757,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 await self.broadcast_run_loaded()
             else:
                 await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "delete_runs":
@@ -3770,10 +3770,10 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if current_run_id in run_ids and remaining:
                 self._switch_run(self.recorder.open_run(str(remaining[0]["run_id"])))
                 await self.broadcast_run_loaded()
-                await self.safe_send(websocket, {"type": "status", "status": self.status()})
+                await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
                 return
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "rename_run":
@@ -3781,7 +3781,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             name = str(message.get("name", "")).strip()
             self.recorder.rename_run(run_id, name)
             await websocket.send(json.dumps({"type": "runs", "runs": self.recorder.list_runs()}))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_set":
@@ -3814,7 +3814,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             # Publish the authoritative goal state before starting model work.
             # Agent startup can take several seconds (or fail), and the UI
             # should not remain in the grey "No goal" state while that happens.
-            await self.broadcast_json({"type": "status", "status": self.status()})
+            await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
             if message.get("start_agent"):
                 await self.start_agent_task(
                     websocket,
@@ -3823,7 +3823,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     run_id=requested_run_id,
                 )
                 return
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_pause":
@@ -3833,7 +3833,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal paused"
             await self.record("goal_paused", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_resume":
@@ -3843,7 +3843,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 raise RuntimeError("No goal is set.")
             self.now = "Goal active"
             await self.record("goal_resumed", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "goal_clear":
@@ -3851,7 +3851,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             goal = self.goal_status()
             self.now = "Goal cleared"
             await self.record("goal_cleared", objective=goal.get("objective"))
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "auto_name_run":
@@ -3881,7 +3881,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                             "run_id": run_id,
                             "name": name,
                             "runs": self.recorder.list_runs(),
-                            "status": self.status(),
+                            "status": await asyncio.to_thread(self.status),
                         }
                     )
                 )
@@ -3894,7 +3894,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             self.ensure_live_polling()
             self.now = "MCP server running"
             event = await self.record("mcp_started", command=self.mcp.command_line())
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "stop_mcp":
@@ -3902,7 +3902,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             await self.mcp.stop()
             self.now = "MCP server stopped"
             await self.record("mcp_stopped")
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "presets_get":
@@ -3959,7 +3959,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running and result.get("ok") is not False:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "reveal_artifact":
@@ -4167,7 +4167,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if stage_command:
                 self._stage_command_inflight = False
             else:
-                await self.safe_send(websocket, {"type": "status", "status": self.status()})
+                await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "transcribe_audio":
@@ -4268,7 +4268,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "calibration_set_speed":
@@ -4543,7 +4543,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     ensure_ascii=True,
                 )
             )
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "calibration_save":
@@ -4570,7 +4570,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             if self.mcp.running:
                 self.live = await self.collect_live_snapshot(include_state=True)
                 await self.broadcast_live_json({"type": "live", "live": self.live})
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         if msg_type == "paint_matrix_rect":
@@ -4862,7 +4862,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                     "max_width": max_width,
                     "max_height": max_height,
                 }
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.send_dashboard_status(websocket)
             return
 
         if msg_type == "set_streamer_snapshot_demand":
@@ -4914,7 +4914,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 live = await self.collect_live_snapshot(include_state=True)
                 self.live = live
                 await self.broadcast_live_json({"type": "live", "live": live})
-            await websocket.send(json.dumps({"type": "status", "status": self.status()}))
+            await websocket.send(json.dumps({"type": "status", "status": await asyncio.to_thread(self.status)}))
             return
 
         if msg_type == "ask_agent":
@@ -4950,7 +4950,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self.recorder.run_id, reason="stopped_by_user"
             )
             await self.cancel_agent("Cancelled by user")
-            await self.safe_send(websocket, {"type": "status", "status": self.status()})
+            await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
             return
 
         await self.record("unknown_message", level="warning", message=message)
@@ -5053,7 +5053,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             live = await self.collect_live_snapshot(include_state=True)
             self.live = live
             await self.broadcast_live_json({"type": "live", "live": live})
-        await self.safe_send(websocket, {"type": "status", "status": self.status()})
+        await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def read_stage_motion_params(self) -> dict[str, float] | None:
         payload = compact_tool_payload(await self.safe_tool("stage_motion_params", {}))
@@ -5978,7 +5978,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             via="agent",
         )
         self.now = "Goal complete"
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
         return {
             "ok": True,
             "status": "complete",
@@ -6053,7 +6053,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
         self._agent_task = asyncio.create_task(
             self.run_agent_prompt(websocket, prompt, event_type, run_id=agent_run_id)
         )
-        await self.safe_send(websocket, {"type": "status", "status": self.status()})
+        await self.safe_send(websocket, {"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def queue_agent_prompt(
         self,
@@ -6084,7 +6084,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             queued_run_id=run_id,
             queue_length=len(self._agent_queue),
         )
-        await self.broadcast_json({"type": "status", "status": self.status()})
+        await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
 
     async def start_next_queued_agent_prompt(self) -> bool:
         while self._agent_queue:
@@ -7018,7 +7018,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 self._agent_task = None
                 self._agent_run_id = None
                 await self.start_next_queued_agent_prompt()
-                await self.broadcast_json({"type": "status", "status": self.status()})
+                await self.broadcast_json({"type": "status", "status": await asyncio.to_thread(self.status)})
 
     def _auxiliary_values(self, run_id: str) -> dict[str, str]:
         run_dir = self._selected_recorder.open_run(run_id, remember_active=False).run_dir
@@ -7942,7 +7942,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
                 task.add_done_callback(self._dashboard_tasks.discard)
             else:
                 await self.send_dashboard_status(client)
-                await self.safe_send(client, {"type": "runs", "runs": self._selected_recorder.list_runs()})
+                await self.safe_send(client, {"type": "runs", "runs": self._selected_recorder.list_runs(cached=True)})
 
     def run_loaded_payload(self, *, recorder=None, recent_only: bool = False) -> dict[str, Any]:
         recorder = recorder or self._selected_recorder
@@ -7986,7 +7986,7 @@ class CockpitApp(AudioHandlersMixin, LiveSnapshotMixin, ContextMemoryMixin, Stat
             "timeline_photo_events": recorder.timeline_photo_events_for_run(recorder.run_id),
             "temperature_history": temperature_history,
             "historical_scene": historical_scene,
-            "runs": recorder.list_runs(),
+            "runs": recorder.list_runs(cached=True),
         }
 
     def historical_scene_for_run(self, run_id: str) -> dict[str, Any] | None:

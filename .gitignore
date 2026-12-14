@@ -28,6 +28,7 @@ runtime/
 .runtime/
 output/
 /benchmarks/results/
+# Telar orchestration state, sessions, reports and managed worktrees
 /.telar/
 
 # Local analyses, deployment backups and experiment evidence

@@ -146,3 +146,34 @@ class SessionLifetimeTests(unittest.IsolatedAsyncioTestCase):
         client._session = Session()
         with self.assertRaisesRegex(RuntimeError, r"MCP executor_status failed: AssertionError"):
             await client.call_tool("executor_status")
+
+
+class LateResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def check_response(self, *, close_sender=False, close_receiver=False):
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from mcp.types import JSONRPCMessage, JSONRPCResponse
+        send, receive = anyio.create_memory_object_stream(1)
+        self.addAsyncCleanup(send.aclose)
+        self.addAsyncCleanup(receive.aclose)
+        session = mcp_client_module.ClientSession(None, None)
+        session._response_streams[7] = send
+        if close_sender:
+            await send.aclose()
+        if close_receiver:
+            await receive.aclose()
+        message = SessionMessage(JSONRPCMessage(JSONRPCResponse(jsonrpc="2.0", id=7, result={})))
+        await session._handle_response(message)
+        return receive
+
+    async def test_response_for_cancelled_receiver_does_not_end_session(self):
+        await self.check_response(close_receiver=True)
+
+    async def test_other_closed_transport_errors_are_not_swallowed(self):
+        from anyio import ClosedResourceError
+        with self.assertRaises(ClosedResourceError):
+            await self.check_response(close_sender=True)
+
+    async def test_response_for_open_receiver_is_delivered(self):
+        receive = await self.check_response()
+        self.assertEqual((await receive.receive()).result, {})

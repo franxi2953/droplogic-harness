@@ -106,7 +106,7 @@ def effective_document(config: CockpitConfig) -> dict:
     raw = load_json(path)
     result = copy.deepcopy(raw)
     effective = asdict(config)
-    for key in ("host", "port", "live_frame_interval_seconds", "live_scene_interval_seconds", "live_streamer_interval_seconds", "live_state_interval_seconds", "mcp", "speech", "protocol_webhook"):
+    for key in ("host", "port", "live_frame_interval_seconds", "live_scene_interval_seconds", "live_streamer_interval_seconds", "live_state_interval_seconds", "mcp", "speech", "protocol_webhook", "telegram"):
         result[key] = effective[key]
     result["ai"] = {**result.get("ai", {}), **effective["ai"]}
     for key in ("external_files_enabled", "ai_config_file", "ai_auth_file"):
@@ -168,6 +168,11 @@ def validate_settings(raw: dict, path: Path) -> CockpitConfig:
         url = urlparse(hook["url"])
         if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
             raise ValueError("The protocol webhook requires an HTTPS URL without embedded credentials.")
+    telegram = raw.get("telegram", {})
+    if telegram.get("enabled") and (
+        not telegram.get("bot_token") or not re.fullmatch(r"[1-9]\d*", str(telegram.get("chat_id", "")))
+    ):
+        raise ValueError("Telegram needs a bot token and a positive private chat ID.")
     def finite(value):
         if isinstance(value, dict):
             for v in value.values(): finite(v)
@@ -205,6 +210,9 @@ class SettingsMixin:
         return {"config": masked, "secret_paths": secrets,
                 "configured_secret_paths": [p for p in secrets if at_path(document, p)],
                 "revision": revision_for(path, document), "config_path": str(path),
+                "telegram_status": {"running": bool(getattr(getattr(self, "telegram", None), "task", None)
+                                        and not self.telegram.task.done()),
+                                    "error": getattr(getattr(self, "telegram", None), "last_error", "")},
                 "profile_template": asdict(AiProfile(id="new-model", label="New model", wire_api="responses")),
                 "restart_fields": ["host", "port", "mcp", "researcher.port", "researcher.private_dir"],
                 "message": "Save applies APIs, models, notifications and output folders without restarting hardware. Connection ports and the MCP launch command apply on their next explicit start."}
@@ -279,6 +287,10 @@ class SettingsMixin:
 
     async def test_settings_connection(self, candidate: CockpitConfig, message: dict) -> dict:
         target = message.get("target")
+        if target == "telegram":
+            from .telegram_bridge import TelegramBridge
+            bridge = TelegramBridge(candidate.telegram, Path(candidate.runtime_dir), self.handle_telegram_message)
+            return await bridge.test_connection()
         if target == "webhook":
             from .webhook import ProtocolWebhook
             hook = candidate.protocol_webhook
@@ -319,6 +331,7 @@ class SettingsMixin:
 
     async def apply_live_settings(self, candidate: CockpitConfig, raw: dict) -> dict:
         from .ai_provider import AiProvider
+        from .telegram_bridge import TelegramBridge
         from .webhook import ProtocolWebhook
         previous = self.config
         old_ai = self.ai
@@ -336,6 +349,14 @@ class SettingsMixin:
         self.protocol_webhook = ProtocolWebhook(url=hook.url if hook.enabled else "", secret=hook.secret,
             secret_env=hook.secret_env, timeout_seconds=hook.timeout_seconds,
             max_image_bytes=hook.max_image_bytes, allowed_roots=roots)
+        if previous.telegram != candidate.telegram or previous.runtime_dir != candidate.runtime_dir:
+            await self.telegram.close()
+            self.telegram = TelegramBridge(
+                candidate.telegram, Path(candidate.runtime_dir), self.handle_telegram_message,
+                self.handle_telegram_callback,
+            )
+            if self._telegram_running:
+                self.telegram.start()
         # Preserve append-only live runs in their original folder; new runs
         # use the saved destination, while the catalog can still read both.
         self._settings_run_roots = tuple(dict.fromkeys([Path(candidate.runs_dir),

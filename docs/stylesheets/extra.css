@@ -150,3 +150,146 @@ summary:focus-visible, iframe:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
 }
+
+/* Model context: light diagrams with the Harness stack and inspector layout. */
+.dl-context-route { border-top: 1px solid #d9ddd6; margin: 1.5rem 0; }
+.dl-context-route p { margin: 0; padding: 1rem 0; border-bottom: 1px solid #d9ddd6; }
+.dl-context-route strong { letter-spacing: .025em; }
+.md-typeset iframe.dl-context-construction { height: 54rem; border-color: #d9ddd6; }
+.md-typeset iframe.dl-context-compaction { height: 58rem; border-color: #d9ddd6; }
+.md-typeset iframe.dl-context-caching { height: 39rem; border-color: #d9ddd6; }
+@media screen and (max-width: 44rem) {
+  .md-typeset iframe.dl-context-construction { height: 77rem; }
+  .md-typeset iframe.dl-context-compaction { height: 75rem; }
+  .md-typeset iframe.dl-context-caching { height: 54rem; }
+}
+
+/* Full context explanations, one block per tab; plain sections without JS. */
+.dl-context-tabs {
+  border: 1px solid #bcc6bc;
+  margin: 1rem 0 2rem;
+  background: #fff;
+}
+.dl-context-tab-list:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  border-bottom: 1px solid #d9ddd6;
+  margin-top: 0;
+  padding: 0.45rem 0.5rem;
+  background: #f5f6f2;
+}
+.dl-context-tab-list button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #333;
+  padding: 0.55rem 0.7rem;
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.dl-context-tab-list button:hover { background: #f5f6f2; }
+.dl-context-tab-list button[aria-selected="true"] {
+  border-color: #d9ddd6;
+  border-bottom: 2px solid #365e4d;
+  background: #f0f4ee;
+  color: #202923;
+}
+.dl-context-tab-panel[hidden] { display: none; }
+.dl-context-tab-panel { padding: 0.25rem 1.1rem 0.8rem; }
+.dl-context-panel-title {
+  margin: 0.9rem 0;
+  font-size: 1.1rem;
+  font-weight: 400;
+  letter-spacing: 0.025em;
+  text-transform: uppercase;
+  scroll-margin-top: 4rem;
+}
+@media screen and (max-width: 44rem) {
+  .dl-context-tab-panel { padding: 0.2rem 0.75rem 0.6rem; }
+}
+
+/* Selection tabs reuse the framed context explanations. */
+.dl-selection-label {
+  margin: 0.9rem 0 0;
+  color: #5b665e;
+  font-size: 0.65rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.md-typeset .dl-selection-tabs h2 { margin-top: 0.5rem; padding-top: 0; border-top: 0; font-size: 1.15rem; }
+.md-typeset .dl-selection-tabs pre,
+.md-typeset .dl-selection-tabs pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Configuration is supporting information, separate from the main explanation. */
+.md-typeset .dl-context-config .admonition.info {
+  border-color: #b7ccdd;
+  background: #f7fafc;
+}
+.md-typeset .dl-context-config .admonition.info > .admonition-title {
+  border-bottom-color: #b7ccdd;
+  background: #eaf2f8;
+  color: #294c67;
+}
+.md-typeset .dl-context-config .admonition.info > .admonition-title::before {
+  background-color: #3e6078;
+}
+
+/* Long display equations scroll inside their own block on narrow screens. */
+.md-typeset div.arithmatex { overflow-x: auto; padding: 0.35rem 0; }
+.md-typeset .katex { font-size: 1.05em; }
+.md-typeset .katex-display { margin: 0.5em 0; }
+
+/* Home: an introduction, a real workspace image and the two software roles. */
+.dl-home-intro { max-width: 48rem; padding: 0.5rem 0 0.75rem; }
+.dl-home-intro .dl-home__eyebrow,
+.dl-home-component .dl-home__eyebrow {
+  color: #5b665e;
+  font-size: 0.65rem;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.dl-home-intro h1 { margin: 0.45rem 0 0.9rem; }
+.md-typeset .dl-home-preview { margin: 1.25rem 0 1.75rem; }
+.dl-home-preview img {
+  display: block;
+  width: 100%;
+  border: 1px solid #c6cdc5;
+  box-shadow: 0 8px 24px #17261b12;
+}
+.dl-home-preview figcaption { margin-top: 0.6rem; font-size: 0.7rem; color: #5b665e; line-height: 1.5; }
+.dl-home-components { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin: 1rem 0 1.5rem; }
+.dl-home-component { border-top: 2px solid #365e4d; padding-top: 0.7rem; }
+.dl-home-component:nth-child(2) { border-top-color: #3e6078; }
+.md-typeset .dl-home-component h2 { border: 0; padding: 0; margin: 0.4rem 0 0.8rem; }
+.dl-home-component p:last-child { margin-bottom: 0; }
+@media screen and (max-width: 44rem) {
+  .dl-home-components { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .dl-home-intro .dl-home__actions .md-button { flex: 1 1 auto; }
+}
+
+/* Short process summaries in optional integrations. */
+.dl-settings-flow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.9rem;
+  margin: 1.2rem 0;
+  border: 1px solid #bcc6bc;
+  background: #f7faf6;
+  font-size: 0.78rem;
+}
+.dl-settings-flow span:not([aria-hidden]) { padding: 0.3rem 0.45rem; }
+.dl-settings-flow span[aria-hidden] { color: #365e4d; }
+@media screen and (max-width: 44rem) {
+  .dl-harness-tools table,
+  .dl-harness-tools tbody,
+  .dl-harness-tools tr,
+  .dl-harness-tools td { display: block; width: 100%; }
+  .dl-harness-tools thead { display: none; }
+  .md-typeset .dl-harness-tools table:not([class]) { min-width: 0; }
+  .md-typeset .dl-harness-tools table:not([class]) td { border: 0; padding: 0.65rem; }
+  .md-typeset .dl-harness-tools table:not([class]) tr + tr { border-top: 1px solid #bbb; }
+  .md-typeset .dl-harness-tools table:not([class]) td:first-child { padding-bottom: 0; }
+  .dl-harness-tools td code { overflow-wrap: anywhere; }
+}

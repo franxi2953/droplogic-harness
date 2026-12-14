@@ -9,7 +9,7 @@ state suffix after each tool round. See
 ## Authoritative state refresh
 
 Immediately before each model inference, the dashboard awaits an independent,
-read-only DropLogic polling pass. It works for every provider and both context
+read-only [DropLogic](https://github.com/franxi2953/DropLogic/tree/main) polling pass. It works for every provider and both context
 engines. These reads are silent: no agent tool event, result message or full
 payload is appended to the conversation. Only the selected CURRENT_STATE fields
 are sent. MCP is not started automatically by observation.

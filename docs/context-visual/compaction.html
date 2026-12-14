@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compacting the HEAP · DropLogic context</title>
+  <link rel="stylesheet" href="explorer.css">
+  <script src="explorer.js" defer></script>
+</head>
+<body data-demo="compaction">
+<main>
+  <header>
+    <p class="eyebrow">Context compaction / transformation</p>
+    <h1>How the HEAP is rebuilt</h1>
+    <p class="intro">Read each stack from the bottom upward. Only the outlined HEAP is rebuilt.</p>
+  </header>
+  <div class="compact-transform">
+    <section class="transform-stack" aria-labelledby="before-title">
+      <h2 id="before-title">Before</h2>
+      <div class="block muted">Current state</div>
+      <div class="block muted">Long-term memory</div>
+      <div class="heap-outline">
+        <p class="eyebrow">Growing HEAP · newest at the top</p>
+        <div class="block protected">Recent complete exchanges</div>
+        <div class="old-history">
+          <div class="block">Earlier tool call + result</div>
+          <div class="block resource">Temperature guide · 1 vote</div>
+          <div class="block">User correction</div>
+          <div class="block resource">Imaging guide · 4 votes</div>
+          <div class="block resource">Tool schema · 5 votes</div>
+          <div class="block">Earlier calls, messages and results…</div>
+          <div class="block resource">Planning guide · required</div>
+        </div>
+      </div>
+      <div class="block constant-block">Constant context</div>
+      <p class="direction">BASE · READ FROM HERE ↑</p>
+    </section>
+    <div class="compact-function" aria-label="Apply compaction to the HEAP">
+      <code>compact(HEAP)</code>
+      <span aria-hidden="true">→</span>
+      <small>Select resources<br>Summarize older work</small>
+    </div>
+    <section class="transform-stack" aria-labelledby="after-title">
+      <h2 id="after-title">After</h2>
+      <div class="block muted">Fresh current state</div>
+      <div class="block muted">Latest long-term memory</div>
+      <div class="heap-outline compacted-heap">
+        <p class="eyebrow">Compacted HEAP · newest at the top</p>
+        <div class="block protected">The same recent complete exchanges</div>
+        <div class="block checkpoint-block"><strong>Checkpoint</strong><br>Summary of older work:<br>constraints, results and unresolved tasks</div>
+        <div class="block resource"><strong>Retained guides</strong><br>Required + selected by votes</div>
+        <div class="block resource"><strong>Retained tool schemas</strong><br>Required + selected by votes</div>
+      </div>
+      <div class="block constant-block">The same constant context</div>
+      <p class="direction">BASE · READ FROM HERE ↑</p>
+    </section>
+  </div>
+  <p class="status">The HEAP becomes: retained tool schemas → retained guides → checkpoint → recent history.</p>
+  <p class="caption">Resource definitions stay complete. The checkpoint summarizes historical interactions. Memory and live state remain outside the compacted HEAP.</p>
+</main>
+<footer>Synthetic illustration · no model or hardware requests</footer>
+</body>
+</html>

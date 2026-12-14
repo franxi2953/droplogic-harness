@@ -1,0 +1,28 @@
+Harness visual user guide — capture provenance
+
+These PNGs are captures of the actual frontend served by backend/server.py,
+not illustrations or HTML mockups. Viewport: 1440 × 1000, scale factor 1.
+Captured from the fran/corrections-docs working tree on 2026-12-11.
+
+The server uses disposable data and a separate configuration, with AI,
+speech and Researcher disabled. MCP is not started. The server creates its
+normal empty experiment record. No private configuration, experiment data,
+camera images or credentials are included. The offline/empty state is intentional.
+
+To refresh all four captures:
+  python -m pip install playwright
+  python -m playwright install chromium
+  python scripts/capture_docs_ui.py
+
+The capture server uses port 38740 temporarily. Numbered annotations are HTML
+buttons over the original PNGs in ../interface-map.html; they are not baked
+into the images. Check their positions when the application's layout changes.
+
+Home image: harness-lab.webp
+Captured from the running laboratory Harness on 2026-12-14, at 1920 x 1160.
+The screenshot shows the actual microscope, matrix, temperature, machine state
+and recorded conversation. Only browser view zoom/scroll were adjusted.
+The run identifier and any local filesystem arguments were visually blurred
+for documentation. No experimental values or tool results were substituted.
+No hardware commands or model requests were issued to prepare the capture.
+Converted to WebP at quality 92 for the documentation Home.

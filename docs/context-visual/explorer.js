@@ -1,161 +1,143 @@
-/* Offline teaching examples only. No runtime code, storage, network or dispatch. */
+/* Local teaching examples. No network, storage, provider or hardware calls. */
 (() => {
   'use strict';
   const byId = id => document.getElementById(id);
-  const format = value => Number(value).toLocaleString('en-US');
-  const links = [...document.querySelectorAll('[data-view]')];
-  const sections = [...document.querySelectorAll('main > section')];
-  function showView() {
-    const wanted = location.hash.slice(1);
-    const selected = sections.some(section => section.id === wanted) ? wanted : 'layers';
-    sections.forEach(section => { section.hidden = section.id !== selected; });
-    links.forEach(link => {
-      if (link.dataset.view === selected) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
-    });
-  }
-  window.addEventListener('hashchange', showView);
-  showView();
-
-  const layers = {
-    tools: ['01 / TOOLS', 'Small catalog, explicit discovery.', 'Normal HEAP starts with available base tools and search_tools/call_tool. Discovered definitions are appended to the HEAP.', 'DGX supplies the full catalog and fixed guides at run start.'],
-    system: ['02 / SYSTEM', 'Stable operating inputs, one active goal.', 'Harness instructions and permanent pinned context are captured at run start. The active goal slot refreshes after goal lifecycle changes.', 'The initial goal contributes to the fixed SYSTEM budget. Shared memory has its own tail position.'],
-    heap: ['03 / MESSAGES · HEAP', 'History grows within an epoch.', 'Retained schemas and guides precede a checkpoint when present, then native recent history. User corrections, model output and paired tool calls/results append in order.', 'At compaction, old causal evidence becomes a bounded checkpoint while the latest five causal groups remain intact.'],
-    memory: ['04 / LONG-TERM MEMORY', 'Replaceable, durable, bounded.', 'The current scratchpad is re-read for every model round. Its content is limited to 1,000 characters, excluding its metadata envelope.', 'It follows HEAP and precedes CURRENT_STATE. Cache endpoints stay before this mutable tail.'],
-    state: ['05 / CURRENT_STATE', 'Fresh observation has the last word.', 'The host obtains current state before inference. Observation freshness and objective references belong in this temporary suffix.', 'In HEAP mode, duplicated latest-tool-result and completed-step bodies are omitted; paired results remain in history.']
+  const demo = document.body.dataset.demo;
+  const reportHeight = () => {
+    if (window.parent !== window) window.parent.postMessage({type:'dl-context-height', height:document.body.getBoundingClientRect().height}, location.origin);
   };
-  document.querySelectorAll('[data-layer]').forEach(button => {
-    button.addEventListener('click', () => {
-      document.querySelectorAll('[data-layer]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-      const [label, title, body, note] = layers[button.dataset.layer];
-      const nodes = [['p', label, 'eyebrow'], ['h3', title], ['p', body], ['p', note]].map(([tag, text, className]) => {
-        const node = document.createElement(tag);
-        node.textContent = text;
-        if (className) node.className = className;
-        return node;
-      });
-      byId('layer-detail').replaceChildren(...nodes);
-    });
+  new ResizeObserver(reportHeight).observe(document.body);
+  window.addEventListener('message', event => {
+    if (event.origin === location.origin && event.source === window.parent && event.data?.type === 'dl-context-measure') reportHeight();
   });
-
-  function curate() {
-    const budget = Number(byId('resource-budget').value);
-    byId('resource-budget-value').textContent = format(budget);
-    const definitions = [
-      { name: 'read_artifact', cost: 200, score: 1, required: true },
-      { name: 'summarize_sample', cost: 400, score: 5 },
-      { name: 'inspect_sample', cost: 300, score: byId('resource-used').checked ? 6 : 3 },
-      { name: 'export_sample', cost: 500, score: 2 }
-    ];
-    let used = 200;
-    definitions[0].disposition = 'Retain · required by recent call';
-    const optional = definitions.slice(1).sort((a, b) => b.score - a.score || a.cost - b.cost || a.name.localeCompare(b.name));
-    optional.forEach(resource => {
-      const retain = used + resource.cost <= budget;
-      resource.disposition = retain ? 'Retain · optional' : 'Leave out · rediscover if needed';
-      if (retain) used += resource.cost;
+  if (demo === 'construction') {
+    let round = 1;
+    const viewer = document.querySelector('.viewer');
+    const inspector = byId('context-inspector');
+    const toggleInspector = byId('toggle-inspector');
+    toggleInspector.hidden = false;
+    byId('close-inspector').hidden = false;
+    function setInspectorExpanded(expanded) {
+      inspector.hidden = !expanded;
+      viewer.classList.toggle('inspector-collapsed', !expanded);
+      toggleInspector.setAttribute('aria-expanded', String(expanded));
+      toggleInspector.textContent = expanded ? 'Hide explanations ‹' : 'Show explanations ›';
+      if (!expanded) inspector.style.marginTop = '0px';
+    }
+    toggleInspector.addEventListener('click', () => setInspectorExpanded(inspector.hidden));
+    byId('close-inspector').addEventListener('click', () => {
+      setInspectorExpanded(false);
+      toggleInspector.focus({preventScroll: true});
     });
-    byId('resource-rows').replaceChildren(...definitions.map(resource => {
-      const row = document.createElement('tr');
-      [resource.name, resource.cost, resource.score, resource.disposition].forEach((value, index) => {
-        const cell = document.createElement(index === 0 ? 'th' : 'td');
-        if (index === 0) cell.scope = 'row';
-        cell.textContent = value;
-        row.append(cell);
+    const sections = {
+      constant: {
+        title: 'Constant context', anchor: 'constant-context', label: '01 / Stable base',
+        description: 'The base holds the initial tools, Harness instructions, permanent operating inputs and the active goal slot.',
+        paragraphs: ['Tools and system instructions use separate API fields. The diagram groups them as the beginning of the request because they normally remain stable during work.', 'The active goal contains the full objective and completion criteria. A goal lifecycle change refreshes that slot. Ordinary user prompts enter the HEAP instead.'],
+        example: 'TOOLS\nBase tools + search_tools + call_tool\n\nSYSTEM\nHarness instructions + main operating guides\nStable configuration + active goal',
+        note: 'Detailed guides discovered during work enter the HEAP. DGX instead supplies the full catalog and detailed guides at run start.'
+      },
+      heap: {
+        title: 'Growing HEAP', anchor: 'growing-heap', label: '02 / History in arrival order',
+        description: 'Messages, model output, calls and results, detailed guides and discovered tool schemas share one chronological history.',
+        paragraphs: ['Different entry types interleave as they arrive. They are not collected into separate schema, guide or message sections during ordinary rounds. The newest entries appear at the top of this stack.', 'Earlier entries stay in place when new evidence is added. Resource votes affect what survives compaction, not ordinary history order. Compaction can rebuild the older prefix into selected resources and a checkpoint, while preserving recent exchanges.'],
+        example: 'Read upward ↑\n\nTool call → recorded result     newest\nAnother discovered schema\nDetailed operating guide\nUser correction\nTool call → recorded result\nDiscovered tool schema\nUser prompt                    oldest',
+        note: 'This is an example sequence, not a fixed pattern. Model messages and imported operator evidence can appear between these entries too.'
+      },
+      memory: {
+        title: 'Memory', anchor: 'memory', label: '03 / Current shared scratchpad',
+        description: 'The latest saved LONG_TERM_MEMORY block carries short durable facts between runs using the same runs directory.',
+        paragraphs: ['Its content is limited to 1,000 characters. Confirmed calculations and operator preferences can belong here; live positions, temporary plans and transcripts belong in state or history.', 'The agent replaces the block using long_term_memory_edit(content, expected_revision). The revision prevents a stale write from replacing newer notes. Empty content clears it.'],
+        example: 'LONG_TERM_MEMORY · revision 3\nUse artifact IDs when citing sample results.',
+        note: 'Memory follows the HEAP in the request, so it appears above it here. It is different from pinned instructions and a run checkpoint. Newer user instructions and live state take precedence.'
+      },
+      state: {
+        title: 'State', anchor: 'state', label: '04 / Fresh ending',
+        description: 'The host obtains an independent read-only observation before each inference and rebuilds the final CURRENT_STATE block.',
+        paragraphs: ['It contains selected hardware values, plan and execution information, droplets, and references to the pending objective and event waits.', 'The new snapshot replaces the old one. Failed observations remain unknown rather than falling back to old results or a synthetic empty inventory. Applied droplet footprints describe the digital twin, not camera-confirmed liquid positions.'],
+        example: '',
+        note: 'State is the last part of the request and appears at the top of the stack. The example fields illustrate selection and freshness, not the full runtime schema.'
+      }
+    };
+    const entries = {
+      tools: ['constant', 'Base tools + discovery', 'The model starts with a small callable catalog. Other schemas are discovered as needed and appended to the HEAP.', 'TOOLS\nload_system\nemergency_stop\nsearch_tools(query)\ncall_tool(name, arguments)\n…', 'DGX supplies the full available catalog at run start.'],
+      instructions: ['constant', 'Instructions and main guides', 'Harness instructions, permanent pinned operating inputs and stable configuration establish how the agent should work.', 'SYSTEM\nHarness operating rules\nPermanent operating guidance\nCartridge configuration', 'Detailed guides selected during work enter the HEAP in normal mode.'],
+      goal: ['constant', 'One active objective', 'The full objective and completion criteria occupy one system slot. Goal lifecycle changes can refresh it.', 'ACTIVE_GOAL\nPrepare the requested conditions, acquire\nthe measurements and submit the analysis.', 'Ordinary user prompts append to history. A goal change can alter the earlier prefix.'],
+      prompt: ['heap', 'A user prompt enters history', 'User messages append when they arrive. In this example the request comes before schema discovery, not after a fixed group of resources.', 'USER\nInspect the saved measurement artifact\nbefore choosing the next operation.', 'Future prompts and corrections can appear between tools, guides and schemas too.'],
+      'schema-a': ['heap', 'A discovered schema enters next', 'search_tools loads a versioned definition after the user prompt in this example. It stays at that position in the history.', 'TOOL_SCHEMA: read_artifact\narguments: { artifact_id: string }\nversion: content hash', 'Repeated discovery of an active version returns a reference instead of another full definition.'],
+      'call-a': ['heap', 'A call and its recorded result', 'A tool exchange follows discovery here. It records an attempted action and its reported outcome, linked by the same call ID.', 'CALL demo-7\nread_artifact({ artifact_id: "sample-A" })\n\nRESULT demo-7\n{ ok: true, artifact: "sample-A" }', 'This exchange is followed by a user correction, showing how different types interleave.'],
+      correction: ['heap', 'A correction arrives between exchanges', 'A newer operator instruction appends where it arrives. Earlier messages, definitions and results keep their positions.', 'USER\nInclude sample B in the inspection as well.', 'The next entries in this example are a detailed guide and another discovered schema.'],
+      'guide-a': ['heap', 'A guide joins the same history', 'The selected detailed procedure enters after the correction in this example. Guides are not gathered into a separate block during ordinary rounds.', 'HARNESS_GUIDE\nagent-guide/06-planning-execution-rhythm.md\n[Complete operating procedure]', 'Loading a guide supplies instructions, not evidence that any operation happened.'],
+      'schema-b': ['heap', 'Another schema, later in the stack', 'A second discovered definition appends above the guide. The earlier schema remains at its original position below the correction.', 'TOOL_SCHEMA: inspect_sample\narguments: { sample_id: string }\nversion: content hash', 'Votes influence later resource retention at compaction, not where this entry sits today.'],
+      'call-b': ['heap', 'Another complete exchange', 'The model can now use the newly discovered tool. Its call and result append at the current end of the HEAP.', 'CALL demo-8\ninspect_sample({ sample_id: "sample-B" })\n\nRESULT demo-8\n{ ok: true, artifact: "inspection-B" }', 'A future message, guide, schema or tool exchange will append above this one.'],
+      'next-prompt': ['heap', 'A new prompt in round 2', 'A new user request appends above the previously recorded tool result.', 'USER\nCheck the analysis requirements before continuing.', 'The earlier HEAP is unchanged; the next entry is another detailed guide.'],
+      'next-guide': ['heap', 'A new guide in round 2', 'A newly selected guide appends after the new prompt, keeping both in arrival order.', 'HARNESS_GUIDE\n[Newly selected analysis requirements]', 'This is not inserted beside the older guide elsewhere in the stack.'],
+      'next-call': ['heap', 'A new exchange in round 2', 'A complete call and result append after the newly loaded guide. Messages, guides and exchanges have interleaved again.', 'CALL demo-9\nread_artifact({ artifact_id: "requirements" })\n\nRESULT demo-9\n{ ok: true, artifact: "requirements" }', 'The current memory and fresh state still follow all of the HEAP in the request.'],
+      memory: ['memory', 'Latest durable notes', 'The latest saved scratchpad is read again each round. An edit replaces this block instead of appending another memory snapshot.', 'LONG_TERM_MEMORY · revision 3\nUse artifact IDs when citing sample results.', 'An explicit edit uses the expected revision and does not rewrite the HEAP.'],
+      state: ['state', 'Fresh state before inference', 'An independent read-only observation rebuilds this final block. Old tool outputs do not act as fallback state.', '', 'This example illustrates selection and freshness, not the complete runtime state schema.']
+    };
+    const stateExample = () => `CURRENT_STATE · round ${round}\ncurrent_time: refreshed before inference\nHARDWARE: selected live values\nTIMELINE: plan and applied cursor\nPENDING_OBJECTIVE: active goal reference`;
+    function alignInspector(control, reveal) {
+      const panel = document.querySelector('.inspector');
+      panel.style.marginTop = '0px';
+      requestAnimationFrame(() => {
+        if (matchMedia('(min-width: 601px)').matches) {
+          const vessel = document.querySelector('.vessel');
+          const offset = control.getBoundingClientRect().top - vessel.getBoundingClientRect().top;
+          const limit = Math.max(0, vessel.offsetHeight - panel.offsetHeight);
+          panel.style.marginTop = `${Math.max(0, Math.min(offset, limit))}px`;
+        }
+        if (reveal) panel.scrollIntoView({block: 'nearest', behavior: 'instant'});
       });
-      return row;
-    }));
-    byId('resource-result').textContent = `${format(used)} / ${format(budget)} synthetic units retained, including the required definition. Scores select optional resources; ordinary history order does not change. This demo omits prior-base hysteresis and version tie-breaks.`;
+    }
+    function render(sectionKey, entryKey, reveal = false) {
+      if (reveal) setInspectorExpanded(true);
+      const section = sections[sectionKey];
+      const entry = entryKey ? entries[entryKey] : null;
+      document.querySelectorAll('[data-entry]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.entry === entryKey)));
+      document.querySelectorAll('[data-region]').forEach(button => button.setAttribute('aria-pressed', String(!entryKey && button.dataset.region === sectionKey)));
+      byId('detail-label').textContent = section.label;
+      byId('detail-title').textContent = entry ? entry[1] : section.title;
+      byId('detail-description').textContent = entry ? entry[2] : section.description;
+      byId('detail-explanation').replaceChildren(...(entry ? [] : section.paragraphs).map(text => {
+        const paragraph = document.createElement('p'); paragraph.textContent = text; return paragraph;
+      }));
+      byId('detail-example').textContent = sectionKey === 'state' ? stateExample() : entry ? entry[3] : section.example;
+      if (sectionKey === 'heap' && !entry) {
+        const region = document.querySelector('[data-region="heap"]').closest('.region');
+        const labels = [...region.querySelectorAll('[data-entry]')]
+          .filter(button => !button.closest('[hidden]'))
+          .map(button => button.children[1].textContent);
+        byId('detail-example').textContent = `Read upward ↑\nNewest entry at the top\n\n${labels.join('\n')}\n\nOldest entry at the bottom`;
+      }
+      byId('detail-note').textContent = entry ? entry[4] : section.note;
+      byId('detail-section-link').href = `../model-context/context-construction/#${section.anchor}`;
+      byId('detail-section-link').textContent = `Read the full ${section.title} section ↗`;
+      byId('detail-compaction-link').hidden = sectionKey !== 'heap';
+      const control = entryKey ? document.querySelector(`[data-entry="${entryKey}"]`) : document.querySelector(`[data-region="${sectionKey}"]`);
+      alignInspector(control, reveal);
+    }
+    document.querySelectorAll('[data-region]').forEach(button => button.addEventListener('click', () => render(button.dataset.region, null, true)));
+    document.querySelectorAll('[data-entry]').forEach(button => button.addEventListener('click', () => render(entries[button.dataset.entry][0], button.dataset.entry, true)));
+    byId('next-round').addEventListener('click', () => {
+      round = 2;
+      byId('new-history').hidden = false;
+      document.querySelector('[data-entry="state"] > span:nth-child(2)').textContent = 'CURRENT_STATE · round 2';
+      byId('round-label').textContent = 'Round 2 · before inference';
+      byId('next-round').disabled = true;
+      byId('round-status').textContent = 'A user prompt, a detailed guide and a tool exchange were stacked above the earlier HEAP, in arrival order. Memory was read again and state was refreshed.';
+      render('heap', null, true);
+    });
+    byId('reset-round').addEventListener('click', () => {
+      round = 1;
+      byId('new-history').hidden = true;
+      document.querySelector('[data-entry="state"] > span:nth-child(2)').textContent = 'CURRENT_STATE · round 1';
+      byId('round-label').textContent = 'Round 1 · before inference';
+      byId('next-round').disabled = false;
+      byId('round-status').textContent = 'The constant base stays below. Within the HEAP, new entries stack above older ones in arrival order.';
+      render('constant', null, true);
+    });
+    // Start with the region nearest the top of the visible stack.
+    render('state', null);
   }
-  ['resource-budget', 'resource-used'].forEach(id => byId(id).addEventListener('input', curate));
-  curate();
-
-  function budget() {
-    const capacity = Number(byId('capacity').value);
-    const size = Number(byId('request-size').value);
-    const reserve = Math.min(16000, Math.max(4000, Math.floor(capacity / 8)));
-    const threshold = Math.min(100000, capacity - reserve);
-    byId('size-value').textContent = format(size);
-    byId('budget-result').textContent = `R = ${format(reserve)}. T = min(100,000, ${format(capacity)} − ${format(reserve)}) = ${format(threshold)} tokens. Request ${format(size)} ${size >= threshold ? 'reaches the trigger: compact before inference.' : 'is below the trigger.'} Estimates include the full request and live tail.`;
-    return { size, threshold };
-  }
-  function resetCompaction() {
-    byId('epoch-diagram').classList.remove('compacted');
-    byId('epoch-diagram').setAttribute('aria-label', 'Synthetic HEAP epoch before compaction');
-    byId('old-label').textContent = 'Old prefix';
-    byId('old-description').textContent = 'Earlier user constraints, calls and confirmed results.';
-    byId('compact-result').textContent = 'Epoch 0 · Preview only. The real compactor also validates the rebuilt full request.';
-  }
-  ['capacity', 'request-size'].forEach(id => byId(id).addEventListener('input', () => { budget(); resetCompaction(); }));
-  byId('pending').addEventListener('change', resetCompaction);
-  byId('reset-compact').addEventListener('click', resetCompaction);
-  byId('compact').addEventListener('click', () => {
-    const { size, threshold } = budget();
-    resetCompaction();
-    if (byId('pending').checked) {
-      byId('compact-result').textContent = 'Blocked: pending tool calls cannot be compacted. Epoch 0 stays intact. No calls are replayed.';
-      return;
-    }
-    if (size < threshold) {
-      byId('compact-result').textContent = 'Below the trigger: this ordinary round does not need a new epoch.';
-      return;
-    }
-    byId('epoch-diagram').classList.add('compacted');
-    byId('epoch-diagram').setAttribute('aria-label', 'Synthetic epoch 1: selected resources and checkpoint, protected recent suffix, fresh tail');
-    byId('old-label').textContent = 'Selected base + checkpoint';
-    byId('old-description').textContent = 'Retained schemas → guides → validated historical checkpoint.';
-    byId('compact-result').textContent = 'Epoch 1 preview · The protected suffix remains unchanged. This assumes a valid bounded summary and a fitting rebuilt request; no token saving is predicted. The real host stops if protected context still cannot fit.';
-  });
-  budget();
-
-  let revision = 1;
-  let savedMemory = byId('memory-text').value;
-  // Count Unicode code points like Python len(), rather than UTF-16 units.
-  const memoryLength = text => [...text].length;
-  function countMemory() { byId('memory-count').textContent = format(memoryLength(byId('memory-text').value)); }
-  function replaceMemory(clear) {
-    if (byId('stale-memory').checked) {
-      byId('memory-result').textContent = 'Rejected: expected revision is stale. The saved local block and revision are unchanged. Use the revision from the latest memory block.';
-      return;
-    }
-    const text = clear ? '' : byId('memory-text').value;
-    if (memoryLength(text) > 1000) {
-      byId('memory-result').textContent = 'Rejected: content exceeds 1,000 characters. The saved local block is unchanged.';
-      return;
-    }
-    if (text !== savedMemory) revision += 1;
-    savedMemory = text;
-    byId('memory-text').value = text;
-    byId('memory-revision').textContent = revision;
-    countMemory();
-    byId('memory-result').textContent = `${clear ? 'Cleared' : 'Replaced'} the local block · ${format(memoryLength(text))} characters · demo revision ${revision}. HEAP history and live state are unchanged. Nothing is persisted beyond this page.`;
-  }
-  byId('memory-text').addEventListener('input', countMemory);
-  byId('save-memory').addEventListener('click', () => replaceMemory(false));
-  byId('clear-memory').addEventListener('click', () => replaceMemory(true));
-  countMemory();
-
-  function handoff() {
-    if (byId('handoff-pending').checked) {
-      byId('handoff-result').textContent = 'Transfer blocked: the source has an unresolved call. The authoritative run snapshot must be reconciled before switching; the adapter never executes recorded actions.';
-      byId('wire-preview').textContent = 'No destination snapshot replaces the source.';
-      return;
-    }
-    const transport = byId('transport').value;
-    const args = { id: 'sample-A' };
-    const result = { ok: true, artifact: 'sample-A' };
-    let wire;
-    if (transport === 'responses') {
-      wire = [{ type: 'function_call', call_id: 'demo-7', name: 'read_artifact', arguments: JSON.stringify(args) }, { type: 'function_call_output', call_id: 'demo-7', output: JSON.stringify(result) }];
-    } else if (transport === 'chat_completions') {
-      wire = [{ role: 'assistant', content: '', tool_calls: [{ id: 'demo-7', type: 'function', function: { name: 'read_artifact', arguments: JSON.stringify(args) } }] }, { role: 'tool', tool_call_id: 'demo-7', content: JSON.stringify(result) }];
-    } else {
-      wire = [{ role: 'assistant', content: [{ type: 'tool_use', id: 'demo-7', name: 'read_artifact', input: args }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'demo-7', content: JSON.stringify(result), is_error: false }] }];
-    }
-    byId('wire-preview').textContent = JSON.stringify(wire, null, 2);
-    byId('handoff-result').textContent = `${byId('transport').selectedOptions[0].textContent}: demo-7 links the same call to its recorded result. Checkpoint, epoch and resources carry over from the latest run snapshot. Native provider signatures stay in the handoff archive. This is a local format preview.`;
-  }
-  byId('transport').addEventListener('change', handoff);
-  byId('handoff-pending').addEventListener('change', handoff);
-  handoff();
 })();

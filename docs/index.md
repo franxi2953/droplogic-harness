@@ -3,52 +3,55 @@ hide:
   - toc
 ---
 
-<div class="dl-home" markdown>
+<div class="dl-home-intro" markdown="1">
 
-![DropLogic mark](assets/droplets-mark-light.svg){ .dl-home__mark }
-
-<p class="dl-home__eyebrow">A local console for DropLogic experiments</p>
+<p class="dl-home__eyebrow">An agent harness for DropLogic</p>
 
 # DropLogic Harness
 
-Watch the state of an experiment, follow tool calls and conversations, and inspect the context available to a model. Keep the timeline, captures, and reports together in a local run.
+DropLogic Harness connects language-model agents to the [DropLogic library](https://github.com/franxi2953/DropLogic) for digital microfluidics. It combines a shared interface for human operators and agents with a backend that manages the agent's execution loop, context and model API connections.
 
-<div class="dl-home__actions" markdown>
+<div class="dl-home__actions" markdown="1">
 
-[Get started](getting-started/installation.md){ .md-button }
-[Explore the interface](getting-started/visual-user-guide.md){ .md-button }
-[Understand model context](model-context/visual-context.md){ .md-button }
-
-</div>
+[Installation](getting-started/installation.md){ .md-button }
+[Interface guide](getting-started/visual-user-guide.md){ .md-button }
+[Context construction](model-context/visual-context.md){ .md-button }
 
 </div>
 
-## Follow an experiment
+</div>
 
-The Harness brings the browser interface, a Python backend, and an optional DropLogic MCP connection into one workflow. Begin with [installation and a first local run](getting-started/installation.md), then use the [visual user guide](getting-started/visual-user-guide.md) to find the main controls. The [navigation guide](getting-started/harness-navigation.md) explains the timeline and conversation history.
+<figure class="dl-home-preview">
+  <img src="user-guide-assets/screenshots/harness-lab.webp" alt="DropLogic Harness interface with camera, matrix, machine state and agent conversation panels" width="1920" height="1160">
+  <figcaption>DropLogic Harness connected to BoxMini: live microscopy, electrode matrix, temperature, machine state and recorded agent tool calls.</figcaption>
+</figure>
 
-You can explore the interface with MCP stopped and provider credentials empty. Hardware control requires a separately configured DropLogic installation. Model inference and Docker analysis are optional integrations.
+<div class="dl-home-components" markdown="1">
 
-## Know what the model sees
+<section class="dl-home-component" markdown="1">
 
-The [visual context guide](model-context/visual-context.md) introduces how observations, conversation history, and retained resources fit together. For the exact behavior, read the [context contract](model-context/model-context-contract.md), [budget rules](model-context/model-context-budget.md), and [import and handoff guide](model-context/context-import-and-model-handoff.md).
+<p class="dl-home__eyebrow">Shared workspace</p>
 
-## Keep useful records
+## Frontend
 
-Choose where local files are written with [output configuration](getting-started/output-paths.md), inspect [run reports](runs-and-analysis/reporting.md), or open a completed run in [Results Analysis](runs-and-analysis/results-analysis.md). Runs may contain credentials in configuration, model requests, and private experiment captures; review the files before sharing them.
+Human operators and agents work through the same browser interface. Camera images, experiment and machine state, and the actions being planned and executed appear together in real time. Operators can follow the work, provide instructions and intervene during an experiment.
 
-## Documentation map
+[Explore the interface](getting-started/visual-user-guide.md)
 
-| Find | Start here |
-| --- | --- |
-| Local setup and settings | [Installation](getting-started/installation.md) · [Configuration](getting-started/configuration.md) |
-| Interface and run history | [Visual user guide](getting-started/visual-user-guide.md) · [Navigation](getting-started/harness-navigation.md) |
-| Context and observations | [Visual context](model-context/visual-context.md) · [Event observers](model-context/event-observers.md) |
-| Models and request behavior | [Model selection](providers-and-caching/provider-model-selection.md) · [Provider contract](providers-and-caching/provider-conversation-contract.md) |
-| Prompt caching | [Cache settings](providers-and-caching/prompt-cache-settings.md) · [Claude caching](providers-and-caching/anthropic-prompt-caching.md) |
-| Reports and analysis | [Run reports](runs-and-analysis/reporting.md) · [Results Analysis](runs-and-analysis/results-analysis.md) |
-| Release preparation | [Publication checklist](maintenance/publication.md) |
+</section>
 
-Use the search field to find a setting, tool name, or topic across all guides.
+<section class="dl-home-component" markdown="1">
 
-Source code and contribution guidelines are available in the [GitHub repository](https://github.com/franxi2953/droplogic-harness).
+<p class="dl-home__eyebrow">Agent runtime</p>
+
+## Backend
+
+The backend runs the agent loop between model APIs and DropLogic's MCP tools. It builds and curates context, incorporates observations and tool results, and manages compaction and cache reuse to keep the agent focused on its objective. Requests, actions and results are recorded with the experiment.
+
+[How context is managed](model-context/visual-context.md)
+
+</section>
+
+</div>
+
+DropLogic provides the instrument-control library and MCP server; the Harness provides the agent runtime and shared interface. See [installation](getting-started/installation.md) to connect them, and [configuration](getting-started/configuration.md) to set up models and storage.

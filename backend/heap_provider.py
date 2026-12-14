@@ -36,8 +36,10 @@ def dgx_context_rejection(error: Any) -> bool:
 DGX_EAGER_TOOL_INSTRUCTIONS = (
     '\n\nDGX tool routing for this provider: The API tools field already contains every currently available function and its complete schema. '
     'There is no deferred discovery. The Reasoner and the independent Tool Caller receive the complete catalog. '
-    'Describe the single pending action with its exact function and argument values, or the final answer. '
-    'The Caller serializes the selected operation. Use direct function calls for this provider; '
+    'Select up to the configured maximum number of tool actions, giving each exact function and argument values, or give the final answer. '
+    'Actions in one response must be compatible: each must be safe to issue in order without waiting for an earlier action to finish or inspecting its result. '
+    'If an action depends on an earlier result or asynchronous completion, request it in a later model turn after checking that result. '
+    'The Caller serializes the selected actions. Use direct function calls for this provider; '
     'search_tools and the call_tool discovery wrapper are not part of this API catalog. '
     'All detailed Harness guides are already supplied in the fixed SYSTEM prefix. '
     'Use their operating rules and the supplied cartridge configuration before selecting an action. '
@@ -769,8 +771,11 @@ async def ask_heap(provider, prompt, events, tools, call_tool, **options):
                     summary_payload['messages'].insert(0, {'role': 'system', 'content': checkpoint_instructions})
             else:
                 instructions = ('Produce a factual checkpoint of the retired Harness history, maximum 2500 tokens. Preserve user constraints, confirmed outcomes, failures, uncertainties, entity IDs and artifact locations. '
-                                'Merge the previous checkpoint with this next chronological history chunk. Label incomplete serialized entry fragments as partial evidence until their remaining parts arrive. '
-                                'Never treat a plan as physical completion or historical state as current. Do not copy Harness instructions, guides or schemas. Do not invent facts or next actions. Return only the checkpoint.\n' + compact_json(evidence))
+                                'Merge the previous checkpoint with this next chronological history chunk. Summarize confirmed executed operations, successful unexecuted plans, failed or rolled-back attempts, and the latest known obstacle. '
+                                'Prefer terminal tool results over assistant intentions or summaries. Distinguish active entities from historical or inactive records; do not count products from inactive entries. '
+                                'A failed or rolled-back plan does not change the last executed frame. Before answering, check every claimed completion and absence against the evidence; omit unsupported claims and state uncertainty when evidence conflicts. '
+                                'Label incomplete serialized entry fragments as partial evidence until their remaining parts arrive. Never treat a plan as physical completion or historical state as current. '
+                                'Do not copy Harness instructions, guides or schemas. Do not invent facts or next actions. Return only the checkpoint.\n' + compact_json(evidence))
                 summary_payload = {'model': config.model, 'input' if transport == 'responses' else 'messages': text_wire(transport, instructions),
                                    'max_output_tokens' if transport == 'responses' else 'max_tokens': completion_budget}
             if dgx_checkpoint:

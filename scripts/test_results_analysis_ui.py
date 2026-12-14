@@ -23,10 +23,12 @@ from researcher.service import Runtime, handler
 def main():
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        cfg = CockpitConfig(runs_dir=str(root / "dashboard"), captures_dir=str(root / "captures"))
+        cfg = CockpitConfig(runs_dir=str(root / "dashboard"), captures_dir=str(root / "captures"),
+                            runtime_dir=str(root / "runtime"), logs_dir=str(root / "logs"))
         cfg.speech.enabled = False
         cfg.ai.enabled = False
-        cfg.researcher = resolve_settings({}, root, cfg)
+        cfg.researcher = resolve_settings({"runs_dir": str(root / "research-workspaces"),
+                                          "private_dir": str(root / "research-private")}, root, cfg)
         for rid in ("synthetic-melting", "synthetic-other"):
             (Path(cfg.runs_dir) / rid).mkdir(parents=True)
             (Path(cfg.runs_dir) / rid / "measurements.csv").write_text("temperature,fluorescence\n40,0.98\n50,0.91\n60,0.56\n70,0.12\n")
@@ -49,6 +51,7 @@ def main():
         app = CockpitApp(cfg)
         app.recorder = app.recorder.open_run("synthetic-melting")
         bridge = ResearcherBridge(cfg, cfg.runs_dir)
+        bridge.publish_artifacts("synthetic-melting", sid)
         httpd = start_http_server("127.0.0.1", 0, Path(cfg.runs_dir), researcher=bridge)
         try:
             with sync_playwright() as p:
@@ -61,8 +64,9 @@ def main():
                         message = json.loads(raw)
                         if message.get("type") == "get_status":
                             ws.send(json.dumps({"type": "status", "status": app.status()}))
-                        elif message.get("type") == "select_run":
-                            app.recorder = app.recorder.open_run(message["run_id"])
+                        elif message.get("type") in {"select_run", "get_run_loaded"}:
+                            if message.get("run_id"):
+                                app.recorder = app.recorder.open_run(message["run_id"])
                             ws.send(json.dumps({"type": "run_loaded", "status": app.status(), "runs": app.recorder.list_runs(), "events": []}))
                     ws.on_message(receive)
                 page.route_web_socket("**/*", websocket)
@@ -119,11 +123,11 @@ def main():
                 page.get_by_role("button", name="Cancel", exact=True).last.click()
                 expect(page.locator("#analysisJobs")).to_contain_text("cancelled")
                 # Simulate selection delivery, then ensure old conversation/preview disappears.
-                page.evaluate("send({type: 'select_run', run_id: 'synthetic-other'})")
+                page.evaluate("beginRunHistoryLoad('synthetic-other'); send({type: 'select_run', run_id: 'synthetic-other'})")
                 expect(page.locator("#analysisRun")).to_contain_text("synthetic-other")
                 expect(page.locator("#analysisConversation")).not_to_contain_text("demonstration dataset")
                 expect(page.locator("#analysisPreview iframe")).to_have_count(0)
-                page.evaluate("send({type: 'select_run', run_id: 'synthetic-melting'})")
+                page.evaluate("beginRunHistoryLoad('synthetic-melting'); send({type: 'select_run', run_id: 'synthetic-melting'})")
                 expect(page.locator("#analysisConversation")).to_contain_text("demonstration dataset")
                 page.set_viewport_size({"width": 760, "height": 1000})
                 page.screenshot(path=str(screenshot.with_stem("droplogic-results-analysis-narrow")))

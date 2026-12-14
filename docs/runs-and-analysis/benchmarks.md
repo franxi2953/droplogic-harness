@@ -81,7 +81,7 @@ Use `--system boxmini` only when controlling real BoxMini hardware is intentiona
 
 ## 5. Five-droplet move benchmark
 
-This measures the path from high-level `AdvancedDrop` operations to `PlanExecutor` timing. By default it uses the DropLogic simulator, so it is safe for development and CI.
+This measures the path from high-level `AdvancedDrop` operations to `PlanExecutor` timing. By default it uses the [DropLogic](https://github.com/franxi2953/DropLogic/tree/main) simulator, so it is safe for development and CI.
 
 ```powershell
 py -3 scripts\bench_random_droplet_move.py --frame-delay 1

@@ -97,7 +97,7 @@ class ResearcherBridge:
             raise ValueError("Results Analysis is disabled in config.toml")
         token_path = Path(self.settings["private_dir"]) / "token"
         if not token_path.is_file():
-            raise ValueError("Researcher has not started. Run start.ps1 with Docker Desktop running.")
+            raise ValueError("Researcher has not started. Start Docker and run python scripts/start_researcher.py from the Harness repository root.")
         token = token_path.read_text().strip()
         req = urllib.request.Request(f"http://127.0.0.1:{self.settings['port']}{path}",
                                      data=json.dumps(body).encode() if body is not None else None, method=method,
@@ -112,7 +112,7 @@ class ResearcherBridge:
                 message = "Researcher request failed"
             raise ValueError(message) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
-            raise ValueError("Researcher is offline. Start Docker Desktop and run start.ps1.") from None
+            raise ValueError("Researcher is offline. Start Docker and run python scripts/start_researcher.py from the Harness repository root.") from None
 
     def validate_run(self, rid):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", str(rid)) or not (self.runs_dir / rid).is_dir():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,10 +40,11 @@ def load_json(path: Path) -> dict[str, Any]:
 
 @dataclass
 class McpConfig:
-    command: str = "py"
+    # Reuse the Harness environment so the installed MCP package is available
+    # on every platform without a separate launcher or interpreter setting.
+    command: str = field(default_factory=lambda: sys.executable)
     args: list[str] = field(
         default_factory=lambda: [
-            "-3.13",
             "-m",
             "droplogic.mcp.server",
             "--transport",
@@ -286,7 +288,7 @@ def load_config(path: str | None = None, *, raw_config: dict[str, Any] | None = 
         live_streamer_interval_seconds=float(raw.get("live_streamer_interval_seconds", 0.12)),
         live_state_interval_seconds=float(raw.get("live_state_interval_seconds", 1.0)),
         mcp=McpConfig(
-            command=str(mcp_raw.get("command", "py")),
+            command=str(mcp_raw.get("command", McpConfig().command)),
             args=[str(item) for item in mcp_raw.get("args", McpConfig().args)],
             env={str(k): str(v) for k, v in mcp_raw.get("env", McpConfig().env).items()},
         ),

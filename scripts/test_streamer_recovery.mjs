@@ -118,8 +118,15 @@ try {
       rawVisibility: getComputedStyle(document.getElementById("streamerFrame")).visibility,
     };
   });
-  assert.equal(waiting.statusVisible, true);
-  assert.equal(waiting.rawVisibility, "hidden");
+  // Until the processed canvas is ready, keep a healthy raw feed visible.
+  assert.equal(waiting.statusVisible, false);
+  assert.equal(waiting.rawVisibility, "visible");
+  const withoutSource = await page.evaluate(() => {
+    state.streamerView.directLoaded = false;
+    updateStreamerLevelsDisplayMode();
+    return !document.getElementById("streamerProcessingStatus").hidden;
+  });
+  assert.equal(withoutSource, true);
   console.log("Streamer processing and reconnection passed");
 } finally {
   await browser.close();
